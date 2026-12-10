@@ -1,8 +1,9 @@
-# darkroom
-
-[English](README.md) | **简体中文**
-
-原生 macOS 胶片暗房应用，专为相机 RAW 原片提供选片、胶片调色与冲印导出体验。
+<div align="center">
+  <img src="Sources/darkroom/Resources/AppIcon.png" width="128" height="128" alt="darkroom icon" />
+  <h1>darkroom</h1>
+  <p><a href="README.md">English</a> | <strong>简体中文</strong></p>
+  <p>原生 macOS 胶片暗房应用，专为相机 RAW 原片提供选片、胶片调色与冲印导出体验。</p>
+</div>
 
 ---
 

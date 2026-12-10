@@ -1,8 +1,9 @@
-# darkroom
-
-**English** | [简体中文](README_ZH.md)
-
-A native macOS film darkroom for camera RAW photography — combining lightweight culling, film color & optical developing, and analog-inspired JPEG printing.
+<div align="center">
+  <img src="Sources/darkroom/Resources/AppIcon.png" width="128" height="128" alt="darkroom icon" />
+  <h1>darkroom</h1>
+  <p><strong>English</strong> | <a href="README_ZH.md">简体中文</a></p>
+  <p>A native macOS film darkroom for camera RAW photography — combining lightweight culling, film color &amp; optical developing, and analog-inspired JPEG printing.</p>
+</div>
 
 ---
 
