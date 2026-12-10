@@ -2,88 +2,77 @@
 
 **English** | [简体中文](README_ZH.md)
 
-A native macOS analog darkroom RAW photo editor & culling workbench built with **SwiftUI**, **Metal**, and **Core Image (`CIRAWFilter`)**.
+A native macOS analog darkroom RAW photo editor & culling workbench, designed to bring the calm, tactile ritual of film developing to your digital RAW workflow.
 
 ---
 
-## Philosophy
+## Why darkroom?
 
-Most modern photo editors are either bloated all-in-one catalogs or sterile filter wrappers. **darkroom** is designed around how film photographers actually work:
+Most photo editors today are either heavy, lifelong asset-management suites or one-click filter toys. **darkroom** is built around a clean, lightweight darkroom session:
 
-1. **RAW-Only, Linear-Light Pipeline**: Accepts only genuine camera RAW negatives (`NEF`, `ARW`, `CR2`, `CR3`, `RAF`, `DNG`, `ORF`, `RW2`, `PEF`, etc.) decoded at 16-bit half-float linear precision with full Extended Dynamic Range highlight headroom. Non-RAW files (`JPEG`, `PNG`, `HEIC`) are rejected.
-2. **Curated Film Catalog (Zero Clutter)**: Instead of asking you to hunt for and manage hundreds of LUT files, `darkroom` ships with **46 hand-curated classic film stocks** across 7 brands (`Kodak`, `Fuji`, `Ilford`, `Agfa`, `Polaroid`, `Rollei`, `Lomography`) baked into self-contained 48³ 16-bit `.dlut` tables.
-3. **Session-Based Darkroom Bench**: Import a travel folder, cull duplicates, safely send rejects to the macOS Trash, develop your keepers in the darkroom, print JPEGs, and close out the roll when you archive your originals elsewhere.
-
----
-
-## Core Features
-
-### 1. Light Table & Active Rolls Workbench
-- **Persistent Active Rolls**: Remembers your in-progress RAW folders (`rolls.json`) and restores your last session automatically on launch. Supports custom roll labels (without touching disk folders), rescanning, and clean close-out when finished.
-- **Fast Culling**: Grid & Loupe views with keyboard shortcuts (`←/→` navigate, `P` Pick, `X` Reject, `U` Unflag, `1–5` Stars, `Return` enter Darkroom).
-- **3-Layer Safe Reject Deletion**:
-  1. Mark rejects with `X` (non-destructive).
-  2. Click **Clean Rejected** to open a review grid showing total count & disk space, with one-click **Keep** recovery for any mis-flagged frame.
-  3. Final confirmation dialog moves rejected RAWs strictly to the **macOS Trash** (`FileManager.trashItem`) — never silent permanent erasure.
-- **Print Status Tracking**: Automatically distinguishes **`Ready to Print`** (edited, not yet exported) and **`Printed`** (exported; reverts to `Ready to Print` if re-edited).
-
-### 2. 4-Stage Darkroom Lab Bench
-- **Film**: 46 curated color & B&W film stocks (B&W stocks enforce strict neutral monochrome), Developer Strength, GPU **Halation** (Red-Orange film base bounce / Natural Bloom / B&W Silver), and **Film Grain** (`Fine ISO 100`, `Classic ISO 400`, `Coarse ISO 800`, `B&W Grain 400`).
-- **Develop**: Linear-light Exposure (`±4 EV`), Contrast (HDR-safe filmic S-curve around 0.18 gray), **HDR Highlights** (monotonically recovers overexposed snow/clouds with local micro-contrast), **Shadows** (deep shadow lift with local contrast preservation), **CMY Dichroic Enlarger Head** (default) or **Temp / Tint** (luminance-normalized), gamut-aware Saturation, plus **Clarity**, **Sharpness / De-sharpening**, **Gaussian Black Mist**, and **Lens Vignette**.
-- **Tone**: Interactive `RGB / R / G / B` Monotone Cubic Spline **Tone Curve**, **Film Fade** (matte black toe lift), and black/white-guarded **Split Toning**.
-- **Crop**: Zero-lag 8-handle crop overlay (L-brackets + edge bars, locked aspect ratios, live output pixel dimensions), 90° rotation, and **3×3 + 6×6 Straighten Calibration Grid** while dragging.
-- **Progressive Full-Res Metal Canvas**: Instant 2048px proxy preview with seamless background upgrade to native full sensor resolution for crisp **12× zoom & pan** inspection.
-
-### 3. Smart Print & Export
-- Configurable **Export Folder** (ask every time or save directly to a chosen directory).
-- Duplicate file handling: **Keep Both (Add Suffix)** or **Replace Existing**.
-- **Quality-First File Size Limit (MB)**: Losslessly strips proprietary maker blobs, binary-searches JPEG quality above a `78%` visually lossless floor, and uses `CILanczosScaleTransform` only if needed — avoiding blocky low-quality compression.
-- **Simultaneous Second Copy**: Export a full-resolution master and a smaller copy (e.g., `_2048px`, `_1200px`, `_4k`) in one pass.
+1. **RAW-Only Focus**: Built specifically for camera RAW files (`NEF`, `ARW`, `CR2`, `CR3`, `RAF`, `DNG`, `ORF`, `RW2`, `PEF`, etc.) so every exposure, highlight recovery, and color adjustment starts from full sensor data.
+2. **46 Built-In Classic Film Stocks**: Instead of hunting down and managing external LUT folders, `darkroom` comes with **46 curated film stocks** across 7 iconic brands (`Kodak`, `Fuji`, `Ilford`, `Agfa`, `Polaroid`, `Rollei`, `Lomography`), ready out of the box.
+3. **Import → Cull → Develop → Close Out**: Bring in a trip folder, pick your keepers, safely clean up rejects, print your JPEGs, and remove the roll from the bench once you've archived your files elsewhere.
 
 ---
 
-## Signature Features
+## Features
 
-### Kodak-Inspired Emulsion Grain Physics Engine
-Inspired by Kodak's technical publications (*Print Grain Index E-58*, *Color Grain Ruler*, and *Crowded Emulsions*), `darkroom` models 4 physical behaviors on the GPU (each individually toggleable in **Settings `⌘,`**):
-1. **Multi-Layer Dye Cloud NPS**: Independent spatial frequencies for Green/Magenta (finest), Red/Cyan (medium), and Blue/Yellow (coarsest).
-2. **Crowded Emulsions Density Curve**: Asymmetric RMS granularity peaking in upper shadows/midtones and compacting cleanly in dense highlights.
-3. **Emulsion MTF Micro-Softening**: Subtle linear-space optical scatter before grain synthesis to soften harsh digital pixel edges.
-4. **Push-Exposure Grain Coupling**: Pushing Exposure or lifting Shadows selectively amplifies shadow-region grain.
+### Light Table & Active Rolls
+- **Session Persistence**: Automatically remembers your active RAW folders and restores where you left off on next launch. Rename rolls freely inside `darkroom` without touching your folders on disk.
+- **Fast Keyboard Culling**: Switch between Grid and Loupe views (`←/→` navigate, `P` Pick, `X` Reject, `U` Unflag, `1–5` Stars, `Return` develop in Darkroom).
+- **Safe 3-Step Reject Cleanup**: Review all rejected RAWs in a dedicated grid with disk-space preview, rescue any mis-flagged shots with one click, and move confirmed rejects strictly to the **macOS Trash** — never silent permanent deletion.
+- **Print Status Tracking**: Clearly marks frames as **`Ready to Print`** (edited, not yet exported) or **`Printed`** (exported; automatically resets to `Ready to Print` if you tweak the edit later).
 
-### Analog Lab Print (模拟真实冲印)
-Toggleable at export time (default OFF, zero live preview, unrepeatable): uses a deterministic SplitMix64 seed to introduce **5 orthogonal random analog imperfections** — 4 linear-light light leak styles, microscopic dust specks, 4 organic morphologies of tapered micro-fibers/hairs, 3 uneven development patterns, and intermittent transport scratches — stamped with an Edition number (`#0001`) and Seed in EXIF.
+### 4-Stage Darkroom Bench
+- **Film**: 46 curated color and B&W film stocks, Film Strength, Highlight **Halation** (Red Glow / Soft Bloom / B&W Silver), and **Film Grain** presets (`Fine ISO 100`, `Classic ISO 400`, `Coarse ISO 800`, `B&W Grain 400`) with customizable grain physics options in **Settings (`⌘,`)**.
+- **Develop**: Exposure, Contrast, Highlights (recovers overexposed skies and snow smoothly), Shadows, **Darkroom CMY Color Head** or **Temp / Tint**, Saturation, plus **Clarity**, **Sharpness / De-sharpening**, **Black Mist**, and **Lens Vignette**.
+- **Tone**: Interactive `RGB / R / G / B` **Tone Curve**, **Film Fade**, and **Split Toning**.
+- **Crop**: Smooth 8-handle crop frame with classic film aspect ratios, 90° rotation, and a **3×3 alignment grid** while straightening.
+- **Instant Zoom & Compare**: Fast 12× zoom & pan inspection and one-click Original / Developed comparison (`\`).
+
+### Print & Export
+- **Flexible Destination**: Choose a default export folder for one-click printing, or pick a location each time.
+- **Duplicate Handling**: Automatically keep both (`_1`, `_2`) or replace existing files.
+- **Smart File Size Limit**: Cap output file size in MB while prioritizing visual quality so social platforms don't aggressively re-compress your photos.
+- **Second Copy Export**: Optionally export a smaller copy alongside your full-resolution print (e.g., `_2048px`, `_1200px`, `_4k`) in a single pass.
+- **Analog Lab Print (Optional)**: Turn on at export for unrepeatable, no-preview analog imperfections — random light leaks, dust, micro-fibers, uneven development, and film scratches — stamped with a unique Edition number in EXIF.
 
 ---
 
-## Installation & Building
+## Tech Stack
 
-### Download Release
-Download `darkroom-v0.0.1-macos-arm64.zip` from [GitHub Releases](https://github.com/knwgo/darkroom/releases), unzip `darkroom.app`, and move it to `/Applications`.
+- **Swift & SwiftUI** — Native macOS interface, bilingual (`English` / `简体中文`) localization, zero third-party runtime dependencies.
+- **Metal** — Hardware-accelerated GPU image processing, live 12× canvas zoom/pan, halation, film grain, and analog print effects.
+- **Core Image (`CIRAWFilter`)** — Native Apple camera RAW decoding and high-precision color space & JPEG export.
 
-> **Note**: Builds are currently ad-hoc signed. If macOS Gatekeeper blocks the first launch, run:
+---
+
+## Installation
+
+### Download
+Download the latest macOS archive (`darkroom-v*-macos-arm64.zip`) from the [**Latest GitHub Release**](https://github.com/knwgo/darkroom/releases/latest), unzip it, and drag `darkroom.app` to `/Applications`.
+
+> **First Launch Note**: Releases are ad-hoc signed. If macOS Gatekeeper blocks opening the app for the first time, run:
 > ```bash
 > xattr -cr /Applications/darkroom.app
 > ```
 
 ### Build from Source
-**Requirements**: macOS 14.0+ (Sonoma or later), Swift 5.10+ (Xcode or Apple Command Line Tools).
+Requires **macOS 14.0+** and **Swift 5.10+** (Xcode or Apple Command Line Tools).
 
 ```bash
 git clone https://github.com/knwgo/darkroom.git
 cd darkroom
 
-# Run the 11-check verification suite (LUTs, HDR recovery, GPU pipeline, export, etc.)
-swift run darkroom-verify
-
-# Build Release binary and package darkroom.app
+# Build Release app bundle
 ./scripts/build-app.sh
 open darkroom.app
 ```
 
 ---
 
-## License & Acknowledgments
+## License & Credits
 
-- **Source Code**: Licensed under the **MIT License** — see [LICENSE](LICENSE).
-- **Bundled Film LUTs (`Sources/DarkroomCore/Resources/FilmLUTs/*.dlut`)**: 48³ 16-bit resampled derivatives of the **RawTherapee Film Simulation Collection (2015-09-20)**, licensed under **CC BY-SA 4.0** (Pat David, Pavlov Dmitry, Michael Ezra). See [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) for full attribution and trademark fair-use disclaimer.
+- **Source Code**: [MIT License](LICENSE)
+- **Bundled Film Simulation LUTs**: Based on the **RawTherapee Film Simulation Collection (2015-09-20)** under **CC BY-SA 4.0** (Pat David, Pavlov Dmitry, Michael Ezra). See [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) for attribution and trademark disclaimer.
