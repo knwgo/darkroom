@@ -25,7 +25,7 @@ struct CurveEditorView: View {
     @State private var selectedChannel: CurveChannel = .master
     @State private var activePointID: UUID?
 
-    private let size: CGFloat = 240
+    private let size: CGFloat = 248
 
     private var currentPoints: [CurvePoint] {
         switch selectedChannel {
@@ -47,30 +47,32 @@ struct CurveEditorView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                Picker("Channel", selection: $selectedChannel) {
-                    ForEach(CurveChannel.allCases) { ch in
-                        Text(ch.rawValue).tag(ch)
-                    }
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                DarkroomSegmentedControl(
+                    selection: $selectedChannel,
+                    options: CurveChannel.allCases.map {
+                        DarkroomSegmentOption(value: $0, title: $0.rawValue)
+                    },
+                    accentColor: selectedChannel.color,
+                    compact: true
+                )
 
-                Button(settings.t(.reset)) {
+                DarkroomPillButton(
+                    settings.t(.reset),
+                    style: .ghost,
+                    compact: true
+                ) {
                     setPoints([CurvePoint(x: 0, y: 0), CurvePoint(x: 1, y: 1)])
                 }
-                .buttonStyle(.borderless)
-                .font(.caption)
-                .foregroundStyle(DarkroomTheme.warmStone)
             }
 
             ZStack {
-                RoundedRectangle(cornerRadius: 6)
-                    .fill(DarkroomTheme.obsidianBg)
+                RoundedRectangle(cornerRadius: 8)
+                    .fill(DarkroomTheme.recessBg)
                     .overlay(
-                        RoundedRectangle(cornerRadius: 6)
-                            .stroke(DarkroomTheme.hairline, lineWidth: 1)
+                        RoundedRectangle(cornerRadius: 8)
+                            .stroke(Color.white.opacity(0.05), lineWidth: 0.75)
                     )
 
                 Canvas { ctx, canvasSize in
@@ -86,13 +88,13 @@ struct CurveEditorView: View {
                         gridPath.move(to: CGPoint(x: 0, y: h * f))
                         gridPath.addLine(to: CGPoint(x: w, y: h * f))
                     }
-                    ctx.stroke(gridPath, with: .color(.white.opacity(0.06)), lineWidth: 1)
+                    ctx.stroke(gridPath, with: .color(.white.opacity(0.045)), lineWidth: 0.75)
 
                     // Diagonal reference
                     var diag = Path()
                     diag.move(to: CGPoint(x: 0, y: h))
                     diag.addLine(to: CGPoint(x: w, y: 0))
-                    ctx.stroke(diag, with: .color(.white.opacity(0.14)), style: StrokeStyle(lineWidth: 1, dash: [4, 4]))
+                    ctx.stroke(diag, with: .color(.white.opacity(0.11)), style: StrokeStyle(lineWidth: 0.75, dash: [4, 4]))
 
                     // Spline curve
                     let pts = currentPoints
@@ -108,15 +110,17 @@ struct CurveEditorView: View {
                             curvePath.addLine(to: pt)
                         }
                     }
-                    ctx.stroke(curvePath, with: .color(selectedChannel.color), lineWidth: 2)
+                    ctx.stroke(curvePath, with: .color(selectedChannel.color), lineWidth: 1.75)
 
-                    // Control points
+                    // Control points with subtle halo ring
                     for p in pts {
                         let cx = CGFloat(p.x) * w
                         let cy = (1.0 - CGFloat(p.y)) * h
-                        let rect = CGRect(x: cx - 4.5, y: cy - 4.5, width: 9, height: 9)
+                        let haloRect = CGRect(x: cx - 6, y: cy - 6, width: 12, height: 12)
+                        ctx.fill(Path(ellipseIn: haloRect), with: .color(selectedChannel.color.opacity(0.22)))
+                        let rect = CGRect(x: cx - 4, y: cy - 4, width: 8, height: 8)
                         ctx.fill(Path(ellipseIn: rect), with: .color(selectedChannel.color))
-                        ctx.stroke(Path(ellipseIn: rect), with: .color(DarkroomTheme.obsidianBg), lineWidth: 1.5)
+                        ctx.stroke(Path(ellipseIn: rect), with: .color(DarkroomTheme.paperIvory.opacity(0.85)), lineWidth: 1)
                     }
                 }
                 .gesture(
@@ -174,7 +178,7 @@ struct CurveEditorView: View {
 
             Text(settings.t(.curveHint))
                 .font(.caption2)
-                .foregroundStyle(DarkroomTheme.warmStone)
+                .foregroundStyle(DarkroomTheme.warmStone.opacity(0.8))
         }
     }
 }

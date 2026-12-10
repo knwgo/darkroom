@@ -6,18 +6,23 @@ struct ContactSheetView: View {
     @ObservedObject var settings: AppSettings
 
     @FocusState private var isFocused: Bool
+    @State private var hoveredItemURL: URL?
 
     var body: some View {
         HStack(spacing: 0) {
             if viewModel.showRollsSidebar && !viewModel.rolls.isEmpty {
                 RollsSidebarView(viewModel: viewModel, settings: settings)
-                Divider().overlay(DarkroomTheme.hairline)
+                Rectangle()
+                    .fill(DarkroomTheme.hairline)
+                    .frame(width: 1)
             }
 
             VStack(spacing: 0) {
                 cullingToolbar
 
-                Divider().overlay(DarkroomTheme.hairline)
+                Rectangle()
+                    .fill(DarkroomTheme.hairline)
+                    .frame(height: 1)
 
                 if let roll = viewModel.activeRoll, !roll.isAvailable {
                     offlineRollState(roll)
@@ -29,7 +34,9 @@ struct ContactSheetView: View {
                     contactSheetGrid
                 }
 
-                Divider().overlay(DarkroomTheme.hairline)
+                Rectangle()
+                    .fill(DarkroomTheme.hairline)
+                    .frame(height: 1)
 
                 bottomHintBar
             }
@@ -86,19 +93,17 @@ struct ContactSheetView: View {
         return ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 8) {
                 if !viewModel.rolls.isEmpty {
-                    Button {
+                    DarkroomPillButton(
+                        nil,
+                        icon: "sidebar.left",
+                        style: .ghost,
+                        isActive: viewModel.showRollsSidebar,
+                        compact: true
+                    ) {
                         withAnimation(.easeInOut(duration: 0.16)) {
                             viewModel.showRollsSidebar.toggle()
                         }
-                    } label: {
-                        Image(systemName: "sidebar.left")
-                            .font(.system(size: 12))
-                            .foregroundStyle(viewModel.showRollsSidebar ? DarkroomTheme.safelightAmber : DarkroomTheme.warmStone)
-                            .frame(width: 26, height: 24)
-                            .background(DarkroomTheme.cardBg, in: RoundedRectangle(cornerRadius: 6))
-                            .overlay(RoundedRectangle(cornerRadius: 6).stroke(DarkroomTheme.hairline, lineWidth: 1))
                     }
-                    .buttonStyle(.plain)
                     .help(settings.t(.toggleSidebar))
                 }
 
@@ -119,21 +124,14 @@ struct ContactSheetView: View {
                         }
                     }
                 } label: {
-                    HStack(spacing: 4) {
-                        Image(systemName: "star.fill")
-                            .font(.system(size: 10))
-                            .foregroundStyle(viewModel.filter.minRating > 0 ? DarkroomTheme.safelightAmber : DarkroomTheme.warmStone)
-                        Text(viewModel.filter.minRating > 0 ? "≥ \(viewModel.filter.minRating)★" : settings.t(.minRatingAll))
-                            .font(.system(size: 11, weight: .medium))
-                            .lineLimit(1)
-                    }
-                    .padding(.horizontal, 8)
-                    .padding(.vertical, 5)
-                    .background(DarkroomTheme.cardBg)
-                    .clipShape(RoundedRectangle(cornerRadius: 6))
-                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(DarkroomTheme.hairline, lineWidth: 1))
+                    DarkroomMenuLabel(
+                        title: viewModel.filter.minRating > 0 ? "≥ \(viewModel.filter.minRating)★" : settings.t(.minRatingAll),
+                        icon: "star.fill",
+                        isActive: viewModel.filter.minRating > 0
+                    )
                 }
                 .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
                 .fixedSize()
 
                 // Search box
@@ -156,22 +154,27 @@ struct ContactSheetView: View {
                         .buttonStyle(.plain)
                     }
                 }
-                .padding(.horizontal, 8)
+                .padding(.horizontal, 9)
                 .padding(.vertical, 5)
-                .background(DarkroomTheme.cardBg)
-                .clipShape(RoundedRectangle(cornerRadius: 6))
-                .overlay(RoundedRectangle(cornerRadius: 6).stroke(DarkroomTheme.hairline, lineWidth: 1))
+                .background(DarkroomTheme.recessBg, in: RoundedRectangle(cornerRadius: 7))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 7)
+                        .stroke(Color.white.opacity(0.05), lineWidth: 0.75)
+                )
 
                 Spacer(minLength: 8)
 
                 // Grid / Loupe toggle
-                Picker("", selection: $viewModel.isLoupeMode) {
-                    Label(settings.t(.gridView), systemImage: "square.grid.3x3").tag(false)
-                    Label(settings.t(.loupeView), systemImage: "magnifyingglass.circle").tag(true)
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .frame(width: 152)
+                DarkroomSegmentedControl(
+                    selection: $viewModel.isLoupeMode,
+                    options: [
+                        DarkroomSegmentOption(value: false, title: settings.t(.gridView), icon: "square.grid.3x3"),
+                        DarkroomSegmentOption(value: true, title: settings.t(.loupeView), icon: "magnifyingglass.circle")
+                    ],
+                    accentColor: DarkroomTheme.safelightAmber,
+                    compact: true
+                )
+                .frame(width: 158)
                 .onChange(of: viewModel.isLoupeMode) { _, newVal in
                     if newVal, let url = viewModel.selectedItemURL {
                         viewModel.loadLoupePreview(for: url)
@@ -179,52 +182,32 @@ struct ContactSheetView: View {
                 }
 
                 if !viewModel.isLoupeMode {
-                    Slider(value: $viewModel.gridColumnSize, in: 150...340)
-                        .frame(width: 72)
-                        .controlSize(.small)
+                    DarkroomMiniSlider(value: $viewModel.gridColumnSize, range: 150...340)
+                        .frame(width: 74)
                 }
 
                 // Clean Rejected RAWs button (3-layer safe trash)
                 if counts.rejected > 0 {
-                    Button {
+                    DarkroomPillButton(
+                        "\(settings.t(.cleanRejectedBtn)) (\(counts.rejected))",
+                        icon: "trash",
+                        style: .destructive,
+                        compact: true
+                    ) {
                         viewModel.showRejectReviewSheet = true
-                    } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: "trash")
-                            Text("\(settings.t(.cleanRejectedBtn)) (\(counts.rejected))")
-                                .lineLimit(1)
-                        }
-                        .font(.system(size: 11, weight: .semibold))
-                        .padding(.horizontal, 9)
-                        .padding(.vertical, 5)
-                        .background(DarkroomTheme.safelightCrimson.opacity(0.18))
-                        .foregroundStyle(DarkroomTheme.safelightCrimson)
-                        .clipShape(RoundedRectangle(cornerRadius: 6))
-                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(DarkroomTheme.safelightCrimson.opacity(0.45), lineWidth: 1))
                     }
-                    .buttonStyle(.plain)
-                    .fixedSize()
                 }
 
                 // Batch Print Picked button
-                Button {
+                DarkroomPillButton(
+                    "\(settings.t(.printPicked)) (\(counts.picked))",
+                    icon: "printer.filled.and.paper",
+                    style: .prominent,
+                    isDisabled: counts.picked == 0,
+                    compact: true
+                ) {
                     viewModel.showBatchExportSheet = true
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: "printer.filled.and.paper")
-                        Text("\(settings.t(.printPicked)) (\(counts.picked))")
-                            .lineLimit(1)
-                    }
-                    .font(.system(size: 11, weight: .semibold))
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 5)
-                    .background(counts.picked > 0 ? DarkroomTheme.safelightAmber : DarkroomTheme.cardBg)
-                    .foregroundStyle(counts.picked > 0 ? DarkroomTheme.obsidianBg : DarkroomTheme.warmStone)
-                    .clipShape(RoundedRectangle(cornerRadius: 6))
                 }
-                .buttonStyle(.plain)
-                .fixedSize()
-                .disabled(counts.picked == 0)
             }
             .padding(.horizontal, 12)
             .padding(.vertical, 8)
@@ -240,14 +223,14 @@ struct ContactSheetView: View {
             Text(title)
                 .font(.system(size: 11, weight: active ? .semibold : .medium))
                 .lineLimit(1)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
-                .background(active ? accent.opacity(0.22) : DarkroomTheme.cardBg)
+                .padding(.horizontal, 9)
+                .padding(.vertical, 5)
+                .background(active ? accent.opacity(0.18) : DarkroomTheme.cardBg.opacity(0.75))
                 .foregroundStyle(active ? accent : DarkroomTheme.warmStone)
-                .clipShape(RoundedRectangle(cornerRadius: 6))
+                .clipShape(RoundedRectangle(cornerRadius: 7))
                 .overlay(
-                    RoundedRectangle(cornerRadius: 6)
-                        .stroke(active ? accent.opacity(0.6) : DarkroomTheme.hairline, lineWidth: 1)
+                    RoundedRectangle(cornerRadius: 7)
+                        .stroke(active ? accent.opacity(0.45) : Color.clear, lineWidth: 0.75)
                 )
         }
         .buttonStyle(.plain)
@@ -258,29 +241,24 @@ struct ContactSheetView: View {
 
     private var contactSheetGrid: some View {
         ScrollView {
-            VStack(spacing: 0) {
-                FilmSprocketStrip()
-                    .padding(.horizontal, 16)
-                    .padding(.top, 8)
-
-                LazyVGrid(
-                    columns: [GridItem(.adaptive(minimum: viewModel.gridColumnSize, maximum: viewModel.gridColumnSize + 60), spacing: 16)],
-                    spacing: 16
-                ) {
-                    ForEach(viewModel.filteredItems) { item in
-                        contactSheetCard(item)
-                    }
+            LazyVGrid(
+                columns: [GridItem(.adaptive(minimum: viewModel.gridColumnSize, maximum: viewModel.gridColumnSize + 60), spacing: 16)],
+                spacing: 16
+            ) {
+                ForEach(viewModel.filteredItems) { item in
+                    contactSheetCard(item)
                 }
-                .padding(16)
             }
+            .padding(18)
         }
     }
 
     private func contactSheetCard(_ item: FilmFrame) -> some View {
         let isSelected = viewModel.selectedItemURL == item.url
+        let isHovered = hoveredItemURL == item.url
         let thumb = viewModel.thumbnails[item.url]
 
-        return VStack(alignment: .leading, spacing: 6) {
+        return VStack(alignment: .leading, spacing: 7) {
             // 35mm Slide Mount Header
             HStack {
                 Text(item.frameCode)
@@ -292,17 +270,17 @@ struct ContactSheetView: View {
                 if item.isPrinted {
                     Text(settings.t(.printedBadge))
                         .font(.system(size: 9, weight: .medium))
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1)
-                        .background(DarkroomTheme.pickEmerald.opacity(0.2))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1.5)
+                        .background(DarkroomTheme.pickEmerald.opacity(0.18))
                         .foregroundStyle(DarkroomTheme.pickEmerald)
                         .clipShape(Capsule())
                 } else if item.hasEdits {
                     Text(settings.t(.editedBadge))
                         .font(.system(size: 9, weight: .medium))
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 1)
-                        .background(DarkroomTheme.safelightAmber.opacity(0.2))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 1.5)
+                        .background(DarkroomTheme.safelightAmber.opacity(0.18))
                         .foregroundStyle(DarkroomTheme.safelightAmber)
                         .clipShape(Capsule())
                 }
@@ -332,44 +310,52 @@ struct ContactSheetView: View {
                 }
             }
             .aspectRatio(3.0 / 2.0, contentMode: .fit)
-            .clipShape(RoundedRectangle(cornerRadius: 3))
-            .overlay(
-                RoundedRectangle(cornerRadius: 3)
-                    .stroke(Color.white.opacity(0.08), lineWidth: 0.5)
-            )
+            .clipShape(RoundedRectangle(cornerRadius: 6))
 
             // Filename + Star Rating + Quick Culling
             HStack(spacing: 4) {
                 Text(item.fileName)
-                    .font(.system(size: 10, design: .monospaced))
-                    .foregroundStyle(DarkroomTheme.paperIvory.opacity(0.85))
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(DarkroomTheme.paperIvory.opacity(0.84))
                     .lineLimit(1)
 
                 Spacer()
 
-                HStack(spacing: 2) {
-                    ForEach(1...5, id: \.self) { star in
-                        Image(systemName: star <= item.rating ? "star.fill" : "star")
-                            .font(.system(size: 9))
-                            .foregroundStyle(star <= item.rating ? DarkroomTheme.safelightAmber : DarkroomTheme.warmStone.opacity(0.4))
-                            .onTapGesture {
-                                viewModel.setRating(item.rating == star ? 0 : star, for: item.url)
-                            }
+                if item.rating > 0 || isHovered {
+                    HStack(spacing: 2) {
+                        ForEach(1...5, id: \.self) { star in
+                            Image(systemName: star <= item.rating ? "star.fill" : "star")
+                                .font(.system(size: 9))
+                                .foregroundStyle(star <= item.rating ? DarkroomTheme.safelightAmber : DarkroomTheme.warmStone.opacity(0.45))
+                                .onTapGesture {
+                                    viewModel.setRating(item.rating == star ? 0 : star, for: item.url)
+                                }
+                        }
                     }
                 }
             }
         }
-        .padding(8)
-        .background(DarkroomTheme.cardBg)
-        .clipShape(RoundedRectangle(cornerRadius: 6))
-        .overlay(
-            RoundedRectangle(cornerRadius: 6)
-                .stroke(
-                    isSelected ? DarkroomTheme.safelightAmber : DarkroomTheme.hairline,
-                    lineWidth: isSelected ? 2 : 1
+        .padding(9)
+        .background(
+            RoundedRectangle(cornerRadius: 10)
+                .fill(
+                    isSelected
+                        ? DarkroomTheme.elevatedBg
+                        : (isHovered ? DarkroomTheme.cardBg.opacity(0.85) : DarkroomTheme.cardBg.opacity(0.42))
                 )
         )
-        .contentShape(Rectangle())
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .stroke(
+                    isSelected ? DarkroomTheme.safelightAmber : Color.white.opacity(isHovered ? 0.08 : 0.0),
+                    lineWidth: isSelected ? 1.5 : 0.75
+                )
+        )
+        .shadow(color: isSelected ? DarkroomTheme.safelightAmber.opacity(0.14) : .black.opacity(0.28), radius: isSelected ? 8 : 4, y: 2)
+        .contentShape(RoundedRectangle(cornerRadius: 10))
+        .onHover { hovering in
+            hoveredItemURL = hovering ? item.url : (hoveredItemURL == item.url ? nil : hoveredItemURL)
+        }
         .onTapGesture(count: 2) {
             viewModel.openInDarkroom(item.url)
         }
@@ -424,44 +410,49 @@ struct ContactSheetView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
             if let item = viewModel.selectedLibraryItem {
-                HStack(spacing: 14) {
+                HStack(spacing: 10) {
                     Text("\(item.frameCode)  •  \(item.fileName)")
                         .font(.system(size: 12, weight: .medium, design: .monospaced))
                         .foregroundStyle(DarkroomTheme.paperIvory)
 
                     Spacer()
 
-                    Button {
+                    DarkroomPillButton(
+                        settings.t(.pickAction),
+                        icon: "flag.fill",
+                        style: .subtle,
+                        isActive: item.flag == .picked,
+                        compact: true
+                    ) {
                         viewModel.setFlag(.picked, for: item.url)
-                    } label: {
-                        Label(settings.t(.pickAction), systemImage: "flag.fill")
-                            .foregroundStyle(item.flag == .picked ? DarkroomTheme.pickEmerald : DarkroomTheme.warmStone)
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
 
-                    Button {
+                    DarkroomPillButton(
+                        settings.t(.rejectAction),
+                        icon: "xmark.circle",
+                        style: item.flag == .rejected ? .destructive : .subtle,
+                        compact: true
+                    ) {
                         viewModel.setFlag(.rejected, for: item.url)
-                    } label: {
-                        Label(settings.t(.rejectAction), systemImage: "xmark.circle")
-                            .foregroundStyle(item.flag == .rejected ? DarkroomTheme.safelightCrimson : DarkroomTheme.warmStone)
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
 
-                    Button {
+                    DarkroomPillButton(
+                        settings.t(.openInDarkroom),
+                        icon: "wand.and.stars",
+                        style: .prominent,
+                        compact: true
+                    ) {
                         viewModel.openInDarkroom(item.url)
-                    } label: {
-                        Label(settings.t(.openInDarkroom), systemImage: "wand.and.stars")
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(DarkroomTheme.safelightAmber)
-                    .controlSize(.small)
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 8)
                 .background(DarkroomTheme.panelBg)
             }
+
+            Rectangle()
+                .fill(DarkroomTheme.hairline)
+                .frame(height: 1)
 
             FilmstripView(viewModel: viewModel, settings: settings)
         }
@@ -480,10 +471,12 @@ struct ContactSheetView: View {
                 .foregroundStyle(DarkroomTheme.warmStone)
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: 360)
-            Button(settings.t(.finishRoll), role: .destructive) {
+            DarkroomPillButton(
+                settings.t(.finishRoll),
+                style: .destructive
+            ) {
                 viewModel.closeRoll(roll.id)
             }
-            .buttonStyle(.bordered)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
@@ -504,11 +497,11 @@ struct ContactSheetView: View {
         HStack {
             Text(settings.t(.cullingShortcutsHint))
                 .font(.system(size: 10, design: .monospaced))
-                .foregroundStyle(DarkroomTheme.warmStone)
+                .foregroundStyle(DarkroomTheme.warmStone.opacity(0.8))
             Spacer()
         }
         .padding(.horizontal, 14)
-        .padding(.vertical, 5)
+        .padding(.vertical, 6)
         .background(DarkroomTheme.panelBg)
     }
 }

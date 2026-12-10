@@ -77,6 +77,7 @@ struct DarkroomApp: App {
                     }
                 }
         }
+        .windowStyle(.hiddenTitleBar)
         .commands {
             CommandGroup(replacing: .newItem) {
                 Button(settings.t(.openRAW)) {

@@ -7,9 +7,9 @@ struct FilmstripView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            FilmSprocketStrip(holeWidth: 8, holeHeight: 5, spacing: 10)
-                .padding(.horizontal, 8)
-                .padding(.top, 3)
+            FilmSprocketStrip(holeWidth: 8, holeHeight: 4.5, spacing: 11)
+                .padding(.horizontal, 10)
+                .padding(.top, 4)
 
             ScrollViewReader { proxy in
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -20,7 +20,7 @@ struct FilmstripView: View {
                         }
                     }
                     .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
+                    .padding(.vertical, 4)
                 }
                 .onChange(of: viewModel.selectedItemURL) { _, newURL in
                     if let url = newURL {
@@ -31,9 +31,9 @@ struct FilmstripView: View {
                 }
             }
 
-            FilmSprocketStrip(holeWidth: 8, holeHeight: 5, spacing: 10)
-                .padding(.horizontal, 8)
-                .padding(.bottom, 3)
+            FilmSprocketStrip(holeWidth: 8, holeHeight: 4.5, spacing: 11)
+                .padding(.horizontal, 10)
+                .padding(.bottom, 4)
         }
         .frame(height: 104)
         .background(DarkroomTheme.panelBg)
@@ -84,14 +84,15 @@ struct FilmstripView: View {
                 }
                 .padding(3)
             }
-            .clipShape(RoundedRectangle(cornerRadius: 2))
+            .clipShape(RoundedRectangle(cornerRadius: 4))
             .overlay(
-                RoundedRectangle(cornerRadius: 2)
+                RoundedRectangle(cornerRadius: 4)
                     .stroke(
-                        isSelected ? DarkroomTheme.safelightAmber : Color.white.opacity(0.12),
-                        lineWidth: isSelected ? 2 : 0.75
+                        isSelected ? DarkroomTheme.safelightAmber : Color.white.opacity(0.08),
+                        lineWidth: isSelected ? 1.75 : 0.75
                     )
             )
+            .shadow(color: isSelected ? DarkroomTheme.safelightAmber.opacity(0.22) : .clear, radius: 4)
 
             HStack(spacing: 4) {
                 Text(item.frameCode)

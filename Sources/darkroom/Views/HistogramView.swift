@@ -7,9 +7,8 @@ struct HistogramView: View {
     var body: some View {
         let hist = data ?? .empty
         ZStack(alignment: .top) {
-            RoundedRectangle(cornerRadius: 6)
-                .fill(DarkroomTheme.obsidianBg)
-                .overlay(RoundedRectangle(cornerRadius: 6).stroke(DarkroomTheme.hairline, lineWidth: 1))
+            RoundedRectangle(cornerRadius: 8)
+                .fill(DarkroomTheme.recessBg)
 
             Canvas { ctx, size in
                 let w = size.width
@@ -22,28 +21,40 @@ struct HistogramView: View {
                     grid.move(to: CGPoint(x: x, y: 0))
                     grid.addLine(to: CGPoint(x: x, y: h))
                 }
-                ctx.stroke(grid, with: .color(.white.opacity(0.05)), lineWidth: 0.75)
+                ctx.stroke(grid, with: .color(.white.opacity(0.04)), lineWidth: 0.75)
 
-                drawChannel(hist.red, color: Color(red: 0.90, green: 0.30, blue: 0.28).opacity(0.32), in: ctx, size: size)
-                drawChannel(hist.green, color: Color(red: 0.30, green: 0.78, blue: 0.45).opacity(0.30), in: ctx, size: size)
-                drawChannel(hist.blue, color: Color(red: 0.32, green: 0.58, blue: 0.92).opacity(0.32), in: ctx, size: size)
-                drawChannel(hist.luma, color: DarkroomTheme.paperIvory.opacity(0.22), strokeColor: DarkroomTheme.paperIvory.opacity(0.55), in: ctx, size: size)
+                drawChannel(hist.red, color: Color(red: 0.90, green: 0.30, blue: 0.28).opacity(0.28), in: ctx, size: size)
+                drawChannel(hist.green, color: Color(red: 0.30, green: 0.78, blue: 0.45).opacity(0.26), in: ctx, size: size)
+                drawChannel(hist.blue, color: Color(red: 0.32, green: 0.58, blue: 0.92).opacity(0.28), in: ctx, size: size)
+                drawChannel(
+                    hist.luma,
+                    color: DarkroomTheme.paperIvory.opacity(0.18),
+                    strokeColor: DarkroomTheme.paperIvory.opacity(0.62),
+                    in: ctx,
+                    size: size
+                )
             }
-            .clipShape(RoundedRectangle(cornerRadius: 6))
+            .clipShape(RoundedRectangle(cornerRadius: 8))
 
             // Shadow / Highlight Clipping Indicators
             HStack {
                 Circle()
-                    .fill(hist.shadowClipped ? DarkroomTheme.safelightAmber : Color.white.opacity(0.12))
-                    .frame(width: 5, height: 5)
+                    .fill(hist.shadowClipped ? DarkroomTheme.safelightAmber : Color.white.opacity(0.10))
+                    .frame(width: 4.5, height: 4.5)
+                    .shadow(color: hist.shadowClipped ? DarkroomTheme.safelightAmber.opacity(0.6) : .clear, radius: 3)
                 Spacer()
                 Circle()
-                    .fill(hist.highlightClipped ? DarkroomTheme.safelightCrimson : Color.white.opacity(0.12))
-                    .frame(width: 5, height: 5)
+                    .fill(hist.highlightClipped ? DarkroomTheme.safelightCrimson : Color.white.opacity(0.10))
+                    .frame(width: 4.5, height: 4.5)
+                    .shadow(color: hist.highlightClipped ? DarkroomTheme.safelightCrimson.opacity(0.6) : .clear, radius: 3)
             }
-            .padding(6)
+            .padding(7)
         }
-        .frame(height: 66)
+        .frame(height: 54)
+        .overlay(
+            RoundedRectangle(cornerRadius: 8)
+                .stroke(Color.white.opacity(0.05), lineWidth: 0.75)
+        )
     }
 
     private func drawChannel(
@@ -62,7 +73,7 @@ struct HistogramView: View {
         area.move(to: CGPoint(x: 0, y: h))
         for (i, v) in values.enumerated() {
             let x = CGFloat(i) * step
-            let y = h - CGFloat(max(0, min(1, v))) * (h - 4)
+            let y = h - CGFloat(max(0, min(1, v))) * (h - 5)
             area.addLine(to: CGPoint(x: x, y: y))
         }
         area.addLine(to: CGPoint(x: w, y: h))
@@ -73,7 +84,7 @@ struct HistogramView: View {
             var line = Path()
             for (i, v) in values.enumerated() {
                 let x = CGFloat(i) * step
-                let y = h - CGFloat(max(0, min(1, v))) * (h - 4)
+                let y = h - CGFloat(max(0, min(1, v))) * (h - 5)
                 if i == 0 {
                     line.move(to: CGPoint(x: x, y: y))
                 } else {

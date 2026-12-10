@@ -11,7 +11,9 @@ struct MainView: View {
         VStack(spacing: 0) {
             topBar
 
-            Divider().overlay(DarkroomTheme.hairline)
+            Rectangle()
+                .fill(DarkroomTheme.hairline)
+                .frame(height: 1)
 
             if viewModel.rolls.isEmpty && viewModel.libraryItems.isEmpty && viewModel.metadata == nil {
                 emptyStateView
@@ -22,6 +24,7 @@ struct MainView: View {
             }
         }
         .background(DarkroomTheme.obsidianBg)
+        .ignoresSafeArea(.container, edges: .top)
         .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
             let group = DispatchGroup()
             var urls: [URL] = []
@@ -71,59 +74,57 @@ struct MainView: View {
 
     private static let appIconImage: NSImage? = AppResources.appIconImage()
 
-    // MARK: - Top Darkroom Chrome
+    // MARK: - Unified Titlebar & Darkroom Chrome
+
+    private var workspaceModeBinding: Binding<WorkspaceMode> {
+        Binding(
+            get: { viewModel.workspaceMode },
+            set: { newMode in
+                if newMode == .darkroom,
+                   viewModel.metadata == nil,
+                   let url = viewModel.selectedItemURL ?? viewModel.libraryItems.first?.url {
+                    viewModel.openInDarkroom(url)
+                } else {
+                    viewModel.workspaceMode = newMode
+                }
+            }
+        )
+    }
 
     private var topBar: some View {
         HStack(spacing: 12) {
-            // Wordmark with darkroom film cassette icon
+            // Wordmark with darkroom film cassette icon (inset past traffic lights)
             HStack(spacing: 7) {
                 if let icon = Self.appIconImage {
                     Image(nsImage: icon)
                         .resizable()
                         .aspectRatio(contentMode: .fit)
-                        .frame(width: 22, height: 22)
+                        .frame(width: 20, height: 20)
                 } else {
                     Circle()
                         .fill(DarkroomTheme.safelightAmber)
                         .frame(width: 8, height: 8)
-                        .shadow(color: DarkroomTheme.safelightAmber.opacity(0.6), radius: 4)
                 }
                 Text("darkroom")
-                    .font(.system(size: 16, weight: .semibold, design: .serif))
+                    .font(.system(size: 14.5, weight: .semibold, design: .serif))
                     .foregroundStyle(DarkroomTheme.paperIvory)
             }
 
             if !viewModel.libraryItems.isEmpty {
-                Divider()
-                    .frame(height: 16)
-                    .overlay(DarkroomTheme.hairline)
+                Rectangle()
+                    .fill(DarkroomTheme.hairline)
+                    .frame(width: 1, height: 14)
 
-                // Central Workspace Mode Switcher
-                HStack(spacing: 2) {
-                    modeTab(
-                        title: settings.t(.contactSheet),
-                        icon: "square.grid.3x3",
-                        active: viewModel.workspaceMode == .contactSheet
-                    ) {
-                        viewModel.workspaceMode = .contactSheet
-                    }
-
-                    modeTab(
-                        title: settings.t(.darkroom),
-                        icon: "wand.and.stars",
-                        active: viewModel.workspaceMode == .darkroom
-                    ) {
-                        if viewModel.metadata == nil, let url = viewModel.selectedItemURL ?? viewModel.libraryItems.first?.url {
-                            viewModel.openInDarkroom(url)
-                        } else {
-                            viewModel.workspaceMode = .darkroom
-                        }
-                    }
-                }
-                .padding(3)
-                .background(DarkroomTheme.cardBg)
-                .clipShape(RoundedRectangle(cornerRadius: 7))
-                .overlay(RoundedRectangle(cornerRadius: 7).stroke(DarkroomTheme.hairline, lineWidth: 1))
+                DarkroomSegmentedControl(
+                    selection: workspaceModeBinding,
+                    options: [
+                        DarkroomSegmentOption(value: WorkspaceMode.contactSheet, title: settings.t(.contactSheet), icon: "square.grid.3x3"),
+                        DarkroomSegmentOption(value: WorkspaceMode.darkroom, title: settings.t(.darkroom), icon: "wand.and.stars")
+                    ],
+                    accentColor: DarkroomTheme.safelightAmber,
+                    compact: true
+                )
+                .frame(width: 196)
 
                 if viewModel.workspaceMode == .darkroom, let roll = viewModel.activeRoll {
                     Button {
@@ -137,10 +138,10 @@ struct MainView: View {
                                 .lineLimit(1)
                         }
                         .foregroundStyle(DarkroomTheme.warmStone)
-                        .padding(.horizontal, 8)
+                        .padding(.horizontal, 9)
                         .padding(.vertical, 4)
-                        .background(DarkroomTheme.cardBg.opacity(0.6), in: Capsule())
-                        .overlay(Capsule().stroke(DarkroomTheme.hairline, lineWidth: 1))
+                        .background(DarkroomTheme.cardBg.opacity(0.8), in: Capsule())
+                        .overlay(Capsule().stroke(Color.white.opacity(0.05), lineWidth: 0.75))
                     }
                     .buttonStyle(.plain)
                     .help(settings.t(.contactSheet))
@@ -150,60 +151,49 @@ struct MainView: View {
             Spacer()
 
             if viewModel.workspaceMode == .darkroom && viewModel.metadata != nil {
-                Button {
+                DarkroomPillButton(
+                    viewModel.showBefore ? settings.t(.before) : settings.t(.after),
+                    icon: "eye",
+                    style: .subtle,
+                    isActive: viewModel.showBefore,
+                    compact: true
+                ) {
                     viewModel.showBefore.toggle()
-                } label: {
-                    Label(viewModel.showBefore ? settings.t(.before) : settings.t(.after), systemImage: "eye")
                 }
-                .buttonStyle(.bordered)
-                .tint(viewModel.showBefore ? DarkroomTheme.safelightAmber : .secondary)
-                .controlSize(.small)
 
-                Button {
+                DarkroomPillButton(
+                    settings.t(.reset),
+                    icon: "arrow.counterclockwise",
+                    style: .ghost,
+                    compact: true
+                ) {
                     viewModel.resetAll()
-                } label: {
-                    Label(settings.t(.reset), systemImage: "arrow.counterclockwise")
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-            }
 
-            if viewModel.workspaceMode == .darkroom && viewModel.metadata != nil {
-                Button {
+                DarkroomPillButton(
+                    settings.t(.printExport),
+                    icon: "photo.artframe",
+                    style: .prominent,
+                    compact: true
+                ) {
                     viewModel.showExportSheet = true
-                } label: {
-                    Label(settings.t(.printExport), systemImage: "photo.artframe")
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(DarkroomTheme.safelightAmber)
-                .controlSize(.small)
             }
 
-            Button {
+            DarkroomPillButton(
+                nil,
+                icon: "gearshape",
+                style: .ghost,
+                compact: true
+            ) {
                 viewModel.showSettingsSheet = true
-            } label: {
-                Image(systemName: "gearshape")
             }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
             .help(settings.t(.settings))
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 8)
+        .padding(.leading, 78)
+        .padding(.trailing, 14)
+        .frame(height: 38)
         .background(DarkroomTheme.panelBg)
-    }
-
-    private func modeTab(title: String, icon: String, active: Bool, action: @escaping () -> Void) -> some View {
-        Button(action: action) {
-            Label(title, systemImage: icon)
-                .font(.system(size: 11, weight: active ? .semibold : .medium))
-                .padding(.horizontal, 10)
-                .padding(.vertical, 4)
-                .background(active ? DarkroomTheme.elevatedBg : Color.clear)
-                .foregroundStyle(active ? DarkroomTheme.safelightAmber : DarkroomTheme.warmStone)
-                .clipShape(RoundedRectangle(cornerRadius: 5))
-        }
-        .buttonStyle(.plain)
     }
 
     // MARK: - Darkroom Workspace
@@ -215,33 +205,36 @@ struct MainView: View {
                     ZStack {
                         DarkroomTheme.obsidianBg
 
-                        MetalCanvasView(
-                            texture: viewModel.displayTexture,
-                            renderEngine: viewModel.renderEngine,
-                            isLinearSource: viewModel.showBefore,
-                            zoomScale: $viewModel.zoomScale,
-                            panOffset: $viewModel.panOffset,
-                            isInteractive: !viewModel.isCropping,
-                            renderVersion: viewModel.renderVersion
-                        )
+                        ZStack {
+                            MetalCanvasView(
+                                texture: viewModel.displayTexture,
+                                renderEngine: viewModel.renderEngine,
+                                isLinearSource: viewModel.showBefore,
+                                zoomScale: $viewModel.zoomScale,
+                                panOffset: $viewModel.panOffset,
+                                isInteractive: !viewModel.isCropping,
+                                renderVersion: viewModel.renderVersion
+                            )
 
-                        if viewModel.isCropping, let proxy = viewModel.proxyTexture {
-                            CropOverlayView(
-                                cropRect: $viewModel.draftCrop,
-                                aspectRatio: viewModel.params.geometry.aspectRatio,
-                                rotationSteps90: viewModel.params.geometry.rotationSteps90,
-                                sourceWidth: proxy.width,
-                                sourceHeight: proxy.height,
-                                isStraightening: viewModel.isStraightening,
-                                straightenDegrees: viewModel.params.geometry.straightenDegrees
-                            )
-                        } else if viewModel.isStraightening, let tex = viewModel.displayTexture {
-                            StraightenGridOverlay(
-                                textureWidth: tex.width,
-                                textureHeight: tex.height,
-                                degrees: viewModel.params.geometry.straightenDegrees
-                            )
+                            if viewModel.isCropping, let proxy = viewModel.proxyTexture {
+                                CropOverlayView(
+                                    cropRect: $viewModel.draftCrop,
+                                    aspectRatio: viewModel.params.geometry.aspectRatio,
+                                    rotationSteps90: viewModel.params.geometry.rotationSteps90,
+                                    sourceWidth: proxy.width,
+                                    sourceHeight: proxy.height,
+                                    isStraightening: viewModel.isStraightening,
+                                    straightenDegrees: viewModel.params.geometry.straightenDegrees
+                                )
+                            } else if viewModel.isStraightening, let tex = viewModel.displayTexture {
+                                StraightenGridOverlay(
+                                    textureWidth: tex.width,
+                                    textureHeight: tex.height,
+                                    degrees: viewModel.params.geometry.straightenDegrees
+                                )
+                            }
                         }
+                        .padding(12)
 
                         // Floating Darkroom Zoom HUD
                         if viewModel.metadata != nil && !viewModel.isCropping {
@@ -262,37 +255,41 @@ struct MainView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
 
                     if settings.showFilmstrip && viewModel.libraryItems.count > 1 {
-                        Divider().overlay(DarkroomTheme.hairline)
+                        Rectangle().fill(DarkroomTheme.hairline).frame(height: 1)
                         FilmstripView(viewModel: viewModel, settings: settings)
                     }
                 }
 
-                Divider().overlay(DarkroomTheme.hairline)
+                Rectangle().fill(DarkroomTheme.hairline).frame(width: 1)
 
                 InspectorView(viewModel: viewModel, settings: settings)
             }
 
-            Divider().overlay(DarkroomTheme.hairline)
+            Rectangle().fill(DarkroomTheme.hairline).frame(height: 1)
 
             // Bottom EXIF & Quick Culling Bar
             HStack(spacing: 12) {
                 if let meta = viewModel.metadata {
-                    Image(systemName: "camera.aperture")
-                        .foregroundStyle(DarkroomTheme.warmStone)
-                    Text(meta.summaryLine)
-                        .font(.system(size: 11, design: .monospaced))
-                        .foregroundStyle(DarkroomTheme.warmStone)
+                    HStack(spacing: 6) {
+                        Image(systemName: "camera.aperture")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(DarkroomTheme.warmStone.opacity(0.8))
+                        Text(meta.summaryLine)
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundStyle(DarkroomTheme.warmStone)
+                    }
                 }
 
                 Spacer()
 
                 if let item = viewModel.selectedLibraryItem {
-                    HStack(spacing: 6) {
+                    HStack(spacing: 8) {
                         Button {
                             viewModel.setFlag(item.flag == .picked ? .unflagged : .picked)
                         } label: {
                             Image(systemName: "flag.fill")
-                                .foregroundStyle(item.flag == .picked ? DarkroomTheme.pickEmerald : DarkroomTheme.warmStone)
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(item.flag == .picked ? DarkroomTheme.pickEmerald : DarkroomTheme.warmStone.opacity(0.65))
                         }
                         .buttonStyle(.plain)
 
@@ -300,15 +297,16 @@ struct MainView: View {
                             viewModel.setFlag(item.flag == .rejected ? .unflagged : .rejected)
                         } label: {
                             Image(systemName: "xmark.circle.fill")
-                                .foregroundStyle(item.flag == .rejected ? DarkroomTheme.safelightCrimson : DarkroomTheme.warmStone)
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(item.flag == .rejected ? DarkroomTheme.safelightCrimson : DarkroomTheme.warmStone.opacity(0.65))
                         }
                         .buttonStyle(.plain)
 
-                        HStack(spacing: 2) {
+                        HStack(spacing: 2.5) {
                             ForEach(1...5, id: \.self) { star in
                                 Image(systemName: star <= item.rating ? "star.fill" : "star")
-                                    .font(.system(size: 10))
-                                    .foregroundStyle(star <= item.rating ? DarkroomTheme.safelightAmber : DarkroomTheme.warmStone.opacity(0.45))
+                                    .font(.system(size: 9.5))
+                                    .foregroundStyle(star <= item.rating ? DarkroomTheme.safelightAmber : DarkroomTheme.warmStone.opacity(0.38))
                                     .onTapGesture {
                                         viewModel.setRating(item.rating == star ? 0 : star)
                                     }
@@ -318,9 +316,14 @@ struct MainView: View {
                 }
 
                 if let lut = viewModel.activeLUT {
-                    Text("•  \(lut.title)")
-                        .font(.system(size: 11, design: .monospaced))
-                        .foregroundStyle(DarkroomTheme.safelightAmber)
+                    HStack(spacing: 5) {
+                        Circle()
+                            .fill(DarkroomTheme.safelightAmber)
+                            .frame(width: 4, height: 4)
+                        Text(lut.title)
+                            .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                            .foregroundStyle(DarkroomTheme.safelightAmber)
+                    }
                 }
             }
             .padding(.horizontal, 14)
@@ -329,20 +332,32 @@ struct MainView: View {
         }
     }
 
-    // MARK: - Empty State
+    // MARK: - Empty State (Minimal Gallery)
 
     private var emptyStateView: some View {
         ZStack {
             DarkroomTheme.obsidianBg
 
-            VStack(spacing: 20) {
+            // Soft safelight ambient glow
+            RadialGradient(
+                colors: [
+                    DarkroomTheme.safelightAmber.opacity(isDropTargeted ? 0.14 : 0.06),
+                    DarkroomTheme.obsidianBg.opacity(0)
+                ],
+                center: .center,
+                startRadius: 20,
+                endRadius: 340
+            )
+            .animation(.easeOut(duration: 0.2), value: isDropTargeted)
+
+            VStack(spacing: 18) {
                 if let icon = Self.appIconImage {
                     Image(nsImage: icon)
                         .resizable()
                         .aspectRatio(contentMode: .fit)
-                        .frame(width: 96, height: 96)
-                        .shadow(color: .black.opacity(0.6), radius: 12, y: 4)
-                        .scaleEffect(isDropTargeted ? 1.05 : 1.0)
+                        .frame(width: 92, height: 92)
+                        .shadow(color: .black.opacity(0.65), radius: 18, y: 8)
+                        .scaleEffect(isDropTargeted ? 1.06 : 1.0)
                         .animation(.easeOut(duration: 0.18), value: isDropTargeted)
                 } else {
                     ZStack {
@@ -355,49 +370,45 @@ struct MainView: View {
                     }
                 }
 
-                Text(settings.t(.emptyTitle))
-                    .font(.system(size: 24, weight: .semibold, design: .serif))
-                    .foregroundStyle(DarkroomTheme.paperIvory)
+                VStack(spacing: 8) {
+                    Text(settings.t(.emptyTitle))
+                        .font(.system(size: 25, weight: .semibold, design: .serif))
+                        .foregroundStyle(DarkroomTheme.paperIvory)
 
-                Text(settings.t(.emptySubtitle))
-                    .font(.subheadline)
-                    .foregroundStyle(DarkroomTheme.warmStone)
-                    .multilineTextAlignment(.center)
-                    .lineSpacing(3)
+                    Text(settings.t(.emptySubtitle))
+                        .font(.system(size: 13))
+                        .foregroundStyle(DarkroomTheme.warmStone)
+                        .multilineTextAlignment(.center)
+                        .lineSpacing(4)
+                }
 
-                HStack(spacing: 12) {
-                    Button {
+                HStack(spacing: 10) {
+                    DarkroomPillButton(
+                        settings.t(.openFolderBtn),
+                        icon: "folder.badge.plus",
+                        style: .prominent
+                    ) {
                         viewModel.openFolderDialog()
-                    } label: {
-                        Label(settings.t(.openFolderBtn), systemImage: "folder.badge.plus")
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .tint(DarkroomTheme.safelightAmber)
-                    .controlSize(.large)
 
-                    Button {
+                    DarkroomPillButton(
+                        settings.t(.openSingleRAWBtn),
+                        icon: "photo",
+                        style: .subtle
+                    ) {
                         viewModel.openRAWFilesDialog()
-                    } label: {
-                        Label(settings.t(.openSingleRAWBtn), systemImage: "photo")
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 5)
                     }
-                    .buttonStyle(.bordered)
-                    .controlSize(.large)
+                }
+                .padding(.top, 6)
+            }
+            .padding(48)
+            .overlay {
+                if isDropTargeted {
+                    RoundedRectangle(cornerRadius: 20)
+                        .stroke(DarkroomTheme.safelightAmber.opacity(0.55), lineWidth: 1.5)
+                        .padding(24)
                 }
             }
-            .padding(44)
-            .background(DarkroomTheme.panelBg.opacity(0.65))
-            .clipShape(RoundedRectangle(cornerRadius: 16))
-            .overlay(
-                RoundedRectangle(cornerRadius: 16)
-                    .strokeBorder(
-                        isDropTargeted ? DarkroomTheme.safelightAmber : DarkroomTheme.hairline,
-                        style: StrokeStyle(lineWidth: 1.5, dash: [8, 6])
-                    )
-            )
         }
     }
 
@@ -419,6 +430,7 @@ struct MainView: View {
             } label: {
                 Text(viewModel.zoomScale <= 1.01 ? settings.t(.zoomFit) : "\(Int((viewModel.zoomScale * 100).rounded()))%")
                     .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                    .monospacedDigit()
                     .foregroundStyle(viewModel.zoomScale > 1.01 ? DarkroomTheme.safelightAmber : DarkroomTheme.paperIvory)
                     .frame(minWidth: 44)
             }
@@ -449,17 +461,18 @@ struct MainView: View {
                     .background(DarkroomTheme.pickEmerald.opacity(0.16), in: Capsule())
             }
         }
-        .padding(.horizontal, 6)
-        .padding(.vertical, 3)
+        .padding(.horizontal, 7)
+        .padding(.vertical, 3.5)
         .foregroundStyle(DarkroomTheme.paperIvory)
-        .background(DarkroomTheme.panelBg.opacity(0.85), in: Capsule())
-        .overlay(Capsule().stroke(DarkroomTheme.hairline, lineWidth: 1))
-        .shadow(color: .black.opacity(0.5), radius: 6, y: 2)
+        .background(.ultraThinMaterial, in: Capsule())
+        .background(Color.black.opacity(0.45), in: Capsule())
+        .overlay(Capsule().stroke(Color.white.opacity(0.10), lineWidth: 0.75))
+        .shadow(color: .black.opacity(0.55), radius: 8, y: 3)
     }
 
     private var loadingOverlay: some View {
         ZStack {
-            Color.black.opacity(0.6)
+            Color.black.opacity(0.55)
             VStack(spacing: 10) {
                 ProgressView()
                     .controlSize(.large)
@@ -469,8 +482,9 @@ struct MainView: View {
                     .foregroundStyle(DarkroomTheme.paperIvory)
             }
             .padding(24)
-            .background(DarkroomTheme.cardBg, in: RoundedRectangle(cornerRadius: 12))
-            .overlay(RoundedRectangle(cornerRadius: 12).stroke(DarkroomTheme.hairline, lineWidth: 1))
+            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12))
+            .background(DarkroomTheme.cardBg.opacity(0.7), in: RoundedRectangle(cornerRadius: 12))
+            .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.white.opacity(0.08), lineWidth: 0.75))
         }
     }
 }

@@ -47,42 +47,50 @@ struct InspectorView: View {
                 .padding(.horizontal, 12)
                 .padding(.top, 10)
                 .padding(.bottom, 6)
-                .background(DarkroomTheme.panelBg)
 
-            // 4-Stage Analog Lab Bench Tab Bar
-            HStack(spacing: 4) {
+            // 4-Stage Analog Lab Bench Tab Bar (clean recessed pill bar)
+            HStack(spacing: 3) {
                 ForEach(DarkroomStage.allCases) { stage in
                     let selected = activeStage == stage
                     Button {
-                        activeStage = stage
+                        withAnimation(.easeOut(duration: 0.15)) {
+                            activeStage = stage
+                        }
                     } label: {
                         VStack(spacing: 3) {
                             Image(systemName: stage.icon)
-                                .font(.system(size: 13))
+                                .font(.system(size: 12.5, weight: selected ? .semibold : .regular))
                             Text(stage.title(settings: settings))
                                 .font(.system(size: 10, weight: selected ? .semibold : .medium))
                         }
                         .frame(maxWidth: .infinity)
-                        .padding(.vertical, 8)
-                        .background(selected ? DarkroomTheme.cardBg : Color.clear)
-                        .foregroundStyle(selected ? DarkroomTheme.safelightAmber : DarkroomTheme.warmStone)
-                        .clipShape(RoundedRectangle(cornerRadius: 6))
-                        .overlay(
-                            RoundedRectangle(cornerRadius: 6)
-                                .stroke(selected ? DarkroomTheme.safelightAmber.opacity(0.45) : Color.clear, lineWidth: 1)
+                        .padding(.vertical, 7)
+                        .background(
+                            RoundedRectangle(cornerRadius: 7)
+                                .fill(selected ? Color(red: 0.141, green: 0.141, blue: 0.161) : Color.clear)
+                                .shadow(color: selected ? .black.opacity(0.35) : .clear, radius: 2, y: 1)
                         )
+                        .foregroundStyle(selected ? DarkroomTheme.safelightAmber : DarkroomTheme.warmStone)
+                        .contentShape(RoundedRectangle(cornerRadius: 7))
                     }
                     .buttonStyle(.plain)
                 }
             }
-            .padding(.horizontal, 8)
-            .padding(.bottom, 8)
-            .background(DarkroomTheme.panelBg)
+            .padding(3)
+            .background(DarkroomTheme.recessBg, in: RoundedRectangle(cornerRadius: 9))
+            .overlay(
+                RoundedRectangle(cornerRadius: 9)
+                    .stroke(Color.white.opacity(0.05), lineWidth: 0.75)
+            )
+            .padding(.horizontal, 12)
+            .padding(.bottom, 10)
 
-            Divider().overlay(DarkroomTheme.hairline)
+            Rectangle()
+                .fill(DarkroomTheme.hairline)
+                .frame(height: 1)
 
             ScrollView {
-                VStack(alignment: .leading, spacing: 16) {
+                VStack(alignment: .leading, spacing: 12) {
                     switch activeStage {
                     case .emulsion:
                         emulsionStage
@@ -94,10 +102,10 @@ struct InspectorView: View {
                         easelStage
                     }
                 }
-                .padding(14)
+                .padding(12)
             }
         }
-        .frame(width: 296)
+        .frame(width: 308)
         .background(DarkroomTheme.panelBg)
     }
 
@@ -124,355 +132,297 @@ struct InspectorView: View {
 
     private var emulsionStage: some View {
         VStack(alignment: .leading, spacing: 12) {
-            sectionTitle(settings.t(.filmStock))
+            DarkroomSectionCard(title: settings.t(.filmStock)) {
+                DarkroomSegmentedControl(
+                    selection: $shelfFilter,
+                    options: [
+                        DarkroomSegmentOption(value: FilmShelfFilter.all, title: settings.t(.haldCategoryAll)),
+                        DarkroomSegmentOption(value: FilmShelfFilter.favorites, title: "★ \(settings.t(.favoritesFilter))"),
+                        DarkroomSegmentOption(value: FilmShelfFilter.color, title: settings.t(.haldCategoryColor)),
+                        DarkroomSegmentOption(value: FilmShelfFilter.bw, title: settings.t(.haldCategoryBW))
+                    ],
+                    accentColor: DarkroomTheme.safelightAmber,
+                    compact: true
+                )
 
-            // Clean Film Shelf Filter
-            Picker("", selection: $shelfFilter) {
-                Text(settings.t(.haldCategoryAll)).tag(FilmShelfFilter.all)
-                Text("★ \(settings.t(.favoritesFilter))").tag(FilmShelfFilter.favorites)
-                Text(settings.t(.haldCategoryColor)).tag(FilmShelfFilter.color)
-                Text(settings.t(.haldCategoryBW)).tag(FilmShelfFilter.bw)
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
+                // Natural RAW (No Emulsion)
+                FilmBoxCard(
+                    code: "RAW",
+                    title: settings.t(.naturalRAW),
+                    accent: DarkroomTheme.warmStone,
+                    isMonochrome: false,
+                    isSelected: viewModel.params.filmLUT.selectedPresetID == nil,
+                    isFavorite: nil,
+                    onSelect: { viewModel.selectStock(nil) },
+                    onToggleFavorite: nil
+                )
 
-            // Natural RAW (No Emulsion)
-            filmBoxCard(
-                code: "RAW",
-                title: settings.t(.naturalRAW),
-                accent: DarkroomTheme.warmStone,
-                isMonochrome: false,
-                isSelected: viewModel.params.filmLUT.selectedPresetID == nil,
-                isFavorite: nil,
-                onSelect: { viewModel.selectStock(nil) },
-                onToggleFavorite: nil
-            )
+                // Brand-Grouped Film Stock List
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 10) {
+                        ForEach(groupedStocks, id: \.brand) { group in
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack(spacing: 6) {
+                                    Circle()
+                                        .fill(DarkroomTheme.brandAccentColor(for: group.brand))
+                                        .frame(width: 4.5, height: 4.5)
+                                    Text(group.brand.uppercased())
+                                        .font(.system(size: 9, weight: .bold, design: .monospaced))
+                                        .tracking(1.1)
+                                        .foregroundStyle(DarkroomTheme.warmStone.opacity(0.85))
+                                }
+                                .padding(.top, 2)
+                                .padding(.leading, 2)
 
-            // Brand-Grouped Film Stock List
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 10) {
-                    ForEach(groupedStocks, id: \.brand) { group in
-                        VStack(alignment: .leading, spacing: 5) {
-                            HStack(spacing: 6) {
-                                Circle()
-                                    .fill(DarkroomTheme.brandAccentColor(for: group.brand))
-                                    .frame(width: 5, height: 5)
-                                Text(group.brand.uppercased())
-                                    .font(.system(size: 9, weight: .bold, design: .monospaced))
-                                    .tracking(1.0)
-                                    .foregroundStyle(DarkroomTheme.warmStone)
-                            }
-                            .padding(.top, 2)
-
-                            ForEach(group.stocks) { stock in
-                                let isBW = stock.category == .blackAndWhite
-                                let cardAccent = isBW ? Color(white: 0.78) : DarkroomTheme.brandAccentColor(for: stock.brand)
-                                filmBoxCard(
-                                    code: stock.code,
-                                    title: stock.name,
-                                    accent: cardAccent,
-                                    isMonochrome: isBW,
-                                    isSelected: viewModel.params.filmLUT.selectedPresetID == stock.id,
-                                    isFavorite: settings.favoriteStockIDs.contains(stock.id),
-                                    onSelect: { viewModel.selectStock(stock) },
-                                    onToggleFavorite: { settings.toggleFavorite(stock.id) }
-                                )
+                                ForEach(group.stocks) { stock in
+                                    let isBW = stock.category == .blackAndWhite
+                                    let cardAccent = isBW ? Color(white: 0.78) : DarkroomTheme.brandAccentColor(for: stock.brand)
+                                    FilmBoxCard(
+                                        code: stock.code,
+                                        title: stock.name,
+                                        accent: cardAccent,
+                                        isMonochrome: isBW,
+                                        isSelected: viewModel.params.filmLUT.selectedPresetID == stock.id,
+                                        isFavorite: settings.favoriteStockIDs.contains(stock.id),
+                                        onSelect: { viewModel.selectStock(stock) },
+                                        onToggleFavorite: { settings.toggleFavorite(stock.id) }
+                                    )
+                                }
                             }
                         }
                     }
                 }
-            }
-            .frame(height: 280)
+                .frame(height: 244)
 
-            if viewModel.activeLUT != nil {
-                DarkroomSlider(
-                    title: settings.t(.developerStrength),
-                    value: $viewModel.params.filmLUT.intensity,
-                    range: 0...1,
-                    defaultValue: 1.0,
-                    format: "%.0f%%",
-                    multiplier: 100
-                )
-            }
-
-            Divider().overlay(DarkroomTheme.hairline)
-
-            // Film Halation
-            sectionTitle(settings.t(.halation))
-
-            DarkroomSlider(
-                title: settings.t(.halationAmount),
-                value: $viewModel.params.halation.intensity,
-                range: 0...1,
-                defaultValue: 0,
-                format: "%.0f%%",
-                multiplier: 100
-            )
-            if viewModel.params.halation.intensity > 0.001 {
-                let isBW = CuratedFilmCatalog.stock(for: viewModel.params.filmLUT.selectedPresetID)?.category == .blackAndWhite
-                if !isBW {
-                    Picker("", selection: $viewModel.params.halation.mode) {
-                        Text(settings.t(.halationModeClassic)).tag(HalationMode.halation)
-                        Text(settings.t(.halationModeBloom)).tag(HalationMode.bloom)
-                    }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
+                if viewModel.activeLUT != nil {
+                    DarkroomSlider(
+                        title: settings.t(.developerStrength),
+                        value: $viewModel.params.filmLUT.intensity,
+                        range: 0...1,
+                        defaultValue: 1.0,
+                        format: "%.0f%%",
+                        multiplier: 100
+                    )
                 }
+            }
+
+            DarkroomSectionCard(title: settings.t(.halation)) {
                 DarkroomSlider(
-                    title: settings.t(.halationThreshold),
-                    value: $viewModel.params.halation.threshold,
-                    range: 0.5...0.98,
-                    defaultValue: 0.80,
+                    title: settings.t(.halationAmount),
+                    value: $viewModel.params.halation.intensity,
+                    range: 0...1,
+                    defaultValue: 0,
                     format: "%.0f%%",
                     multiplier: 100
                 )
-                DarkroomSlider(
-                    title: settings.t(.halationRadius),
-                    value: $viewModel.params.halation.radius,
-                    range: 0.5...3.0,
-                    defaultValue: 1.5,
-                    format: "%.2fx"
-                )
+                if viewModel.params.halation.intensity > 0.001 {
+                    let isBW = CuratedFilmCatalog.stock(for: viewModel.params.filmLUT.selectedPresetID)?.category == .blackAndWhite
+                    if !isBW {
+                        DarkroomSegmentedControl(
+                            selection: $viewModel.params.halation.mode,
+                            options: [
+                                DarkroomSegmentOption(value: HalationMode.halation, title: settings.t(.halationModeClassic)),
+                                DarkroomSegmentOption(value: HalationMode.bloom, title: settings.t(.halationModeBloom))
+                            ],
+                            accentColor: DarkroomTheme.safelightAmber,
+                            compact: true
+                        )
+                    }
+                    DarkroomSlider(
+                        title: settings.t(.halationThreshold),
+                        value: $viewModel.params.halation.threshold,
+                        range: 0.5...0.98,
+                        defaultValue: 0.80,
+                        format: "%.0f%%",
+                        multiplier: 100
+                    )
+                    DarkroomSlider(
+                        title: settings.t(.halationRadius),
+                        value: $viewModel.params.halation.radius,
+                        range: 0.5...3.0,
+                        defaultValue: 1.5,
+                        format: "%.2fx"
+                    )
+                }
             }
 
-            Divider().overlay(DarkroomTheme.hairline)
-
-            // Silver Halide Grain
-            HStack {
-                sectionTitle(settings.t(.silverGrain))
-                Spacer()
-                Picker("", selection: Binding(
-                    get: { viewModel.params.grain.profile },
-                    set: { viewModel.selectGrainProfile($0) }
-                )) {
+            DarkroomSectionCard(title: settings.t(.silverGrain)) {
+                Menu {
                     ForEach(GrainProfile.allCases) { p in
-                        Text(grainProfileLabel(p)).tag(p)
+                        Button {
+                            viewModel.selectGrainProfile(p)
+                        } label: {
+                            if viewModel.params.grain.profile == p {
+                                Label(grainProfileLabel(p), systemImage: "checkmark")
+                            } else {
+                                Text(grainProfileLabel(p))
+                            }
+                        }
                     }
+                } label: {
+                    DarkroomMenuLabel(
+                        title: grainProfileLabel(viewModel.params.grain.profile),
+                        isActive: viewModel.params.grain.profile != .none
+                    )
                 }
-                .labelsHidden()
-                .frame(width: 135)
-                .controlSize(.small)
-            }
-
-            if viewModel.params.grain.profile != .none {
-                DarkroomSlider(
-                    title: settings.t(.grainAmount),
-                    value: $viewModel.params.grain.intensity,
-                    range: 0...1,
-                    defaultValue: viewModel.params.grain.profile.defaultSettings.intensity,
-                    format: "%.0f%%",
-                    multiplier: 100
-                )
-                DarkroomSlider(
-                    title: settings.t(.grainSize),
-                    value: $viewModel.params.grain.size,
-                    range: 0.5...3.0,
-                    defaultValue: viewModel.params.grain.profile.defaultSettings.size,
-                    format: "%.2fx"
-                )
-                DarkroomSlider(
-                    title: settings.t(.grainRoughness),
-                    value: $viewModel.params.grain.roughness,
-                    range: 0...1,
-                    defaultValue: viewModel.params.grain.profile.defaultSettings.roughness,
-                    format: "%.0f%%",
-                    multiplier: 100
-                )
-                DarkroomSlider(
-                    title: settings.t(.grainChroma),
-                    value: $viewModel.params.grain.chromaAmount,
-                    range: 0...1,
-                    defaultValue: viewModel.params.grain.profile.defaultSettings.chromaAmount,
-                    format: "%.0f%%",
-                    multiplier: 100
-                )
+                .menuStyle(.borderlessButton)
+                .menuIndicator(.hidden)
+                .fixedSize()
+            } content: {
+                if viewModel.params.grain.profile != .none {
+                    DarkroomSlider(
+                        title: settings.t(.grainAmount),
+                        value: $viewModel.params.grain.intensity,
+                        range: 0...1,
+                        defaultValue: viewModel.params.grain.profile.defaultSettings.intensity,
+                        format: "%.0f%%",
+                        multiplier: 100
+                    )
+                    DarkroomSlider(
+                        title: settings.t(.grainSize),
+                        value: $viewModel.params.grain.size,
+                        range: 0.5...3.0,
+                        defaultValue: viewModel.params.grain.profile.defaultSettings.size,
+                        format: "%.2fx"
+                    )
+                    DarkroomSlider(
+                        title: settings.t(.grainRoughness),
+                        value: $viewModel.params.grain.roughness,
+                        range: 0...1,
+                        defaultValue: viewModel.params.grain.profile.defaultSettings.roughness,
+                        format: "%.0f%%",
+                        multiplier: 100
+                    )
+                    DarkroomSlider(
+                        title: settings.t(.grainChroma),
+                        value: $viewModel.params.grain.chromaAmount,
+                        range: 0...1,
+                        defaultValue: viewModel.params.grain.profile.defaultSettings.chromaAmount,
+                        format: "%.0f%%",
+                        multiplier: 100
+                    )
+                } else {
+                    Text(grainProfileLabel(.none))
+                        .font(.system(size: 11))
+                        .foregroundStyle(DarkroomTheme.warmStone.opacity(0.75))
+                }
             }
         }
-    }
-
-    private func filmBoxCard(
-        code: String,
-        title: String,
-        accent: Color,
-        isMonochrome: Bool,
-        isSelected: Bool,
-        isFavorite: Bool?,
-        onSelect: @escaping () -> Void,
-        onToggleFavorite: (() -> Void)?
-    ) -> some View {
-        HStack(spacing: 0) {
-            Rectangle()
-                .fill(accent)
-                .frame(width: 4)
-
-            Button(action: onSelect) {
-                HStack(spacing: 8) {
-                    Text(code)
-                        .font(.system(size: 9, weight: .bold, design: .monospaced))
-                        .foregroundStyle(isSelected ? DarkroomTheme.obsidianBg : accent)
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 3)
-                        .frame(minWidth: 42)
-                        .background(isSelected ? accent : accent.opacity(0.14))
-                        .clipShape(RoundedRectangle(cornerRadius: 4))
-
-                    Text(title)
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(isSelected ? DarkroomTheme.paperIvory : DarkroomTheme.paperIvory.opacity(0.88))
-                        .lineLimit(1)
-
-                    Spacer(minLength: 4)
-
-                    if isMonochrome {
-                        Text("B&W")
-                            .font(.system(size: 8, weight: .bold, design: .monospaced))
-                            .foregroundStyle(Color(white: 0.72))
-                            .padding(.horizontal, 4)
-                            .padding(.vertical, 2)
-                            .background(Color.white.opacity(0.08))
-                            .clipShape(RoundedRectangle(cornerRadius: 3))
-                    }
-                }
-                .padding(.leading, 8)
-                .padding(.vertical, 7)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-
-            if let fav = isFavorite, let toggleFav = onToggleFavorite {
-                Button(action: toggleFav) {
-                    Image(systemName: fav ? "star.fill" : "star")
-                        .font(.system(size: 10))
-                        .foregroundStyle(fav ? DarkroomTheme.safelightAmber : DarkroomTheme.warmStone.opacity(0.45))
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 8)
-                }
-                .buttonStyle(.plain)
-            }
-        }
-        .background(isSelected ? DarkroomTheme.elevatedBg : DarkroomTheme.cardBg)
-        .clipShape(RoundedRectangle(cornerRadius: 6))
-        .overlay(
-            RoundedRectangle(cornerRadius: 6)
-                .stroke(isSelected ? accent : DarkroomTheme.hairline, lineWidth: isSelected ? 1.5 : 1)
-        )
     }
 
     // MARK: - Stage 2: Develop (Linear Light)
 
     private var developStage: some View {
         VStack(alignment: .leading, spacing: 12) {
-            sectionTitle(settings.t(.stageDevelop))
-
-            DarkroomSlider(title: settings.t(.exposure), value: $viewModel.params.exposure, range: -4...4, defaultValue: 0, format: "%+.2f EV")
-            DarkroomSlider(title: settings.t(.contrast), value: $viewModel.params.contrast, range: -1...1, defaultValue: 0, format: "%+.2f")
-            DarkroomSlider(title: settings.t(.highlights), value: $viewModel.params.highlights, range: -1...1, defaultValue: 0, format: "%+.2f")
-            DarkroomSlider(title: settings.t(.shadows), value: $viewModel.params.shadows, range: -1...1, defaultValue: 0, format: "%+.2f")
-
-            Divider().overlay(DarkroomTheme.hairline)
-
-            sectionTitle(settings.t(.colorBalanceSection))
-
-            Picker("", selection: $viewModel.params.colorBalanceMode) {
-                Text(settings.t(.colorBalanceModeCMY)).tag(ColorBalanceMode.cmy)
-                Text(settings.t(.colorBalanceModeTempTint)).tag(ColorBalanceMode.tempTint)
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-
-            if viewModel.params.colorBalanceMode == .cmy {
-                DarkroomSlider(
-                    title: settings.t(.filterC),
-                    value: $viewModel.params.filterC,
-                    range: -1...1,
-                    defaultValue: 0,
-                    format: "%+.0f CC",
-                    multiplier: 100,
-                    accentColor: Color(red: 0.25, green: 0.78, blue: 0.88),
-                    negativeAccentColor: Color(red: 0.92, green: 0.34, blue: 0.32)
-                )
-                DarkroomSlider(
-                    title: settings.t(.filterM),
-                    value: $viewModel.params.filterM,
-                    range: -1...1,
-                    defaultValue: 0,
-                    format: "%+.0f CC",
-                    multiplier: 100,
-                    accentColor: Color(red: 0.88, green: 0.36, blue: 0.74),
-                    negativeAccentColor: Color(red: 0.34, green: 0.82, blue: 0.48)
-                )
-                DarkroomSlider(
-                    title: settings.t(.filterY),
-                    value: $viewModel.params.filterY,
-                    range: -1...1,
-                    defaultValue: 0,
-                    format: "%+.0f CC",
-                    multiplier: 100,
-                    accentColor: Color(red: 0.94, green: 0.80, blue: 0.24),
-                    negativeAccentColor: Color(red: 0.34, green: 0.56, blue: 0.94)
-                )
-            } else {
-                DarkroomSlider(
-                    title: settings.t(.temperature),
-                    value: $viewModel.params.temperature,
-                    range: -1...1,
-                    defaultValue: 0,
-                    format: "%+.2f",
-                    accentColor: Color(red: 0.95, green: 0.74, blue: 0.28),
-                    negativeAccentColor: Color(red: 0.38, green: 0.64, blue: 0.96)
-                )
-                DarkroomSlider(
-                    title: settings.t(.tint),
-                    value: $viewModel.params.tint,
-                    range: -1...1,
-                    defaultValue: 0,
-                    format: "%+.2f",
-                    accentColor: Color(red: 0.88, green: 0.36, blue: 0.74),
-                    negativeAccentColor: Color(red: 0.34, green: 0.82, blue: 0.48)
-                )
+            DarkroomSectionCard(title: settings.t(.stageDevelop)) {
+                DarkroomSlider(title: settings.t(.exposure), value: $viewModel.params.exposure, range: -4...4, defaultValue: 0, format: "%+.2f EV")
+                DarkroomSlider(title: settings.t(.contrast), value: $viewModel.params.contrast, range: -1...1, defaultValue: 0, format: "%+.2f")
+                DarkroomSlider(title: settings.t(.highlights), value: $viewModel.params.highlights, range: -1...1, defaultValue: 0, format: "%+.2f")
+                DarkroomSlider(title: settings.t(.shadows), value: $viewModel.params.shadows, range: -1...1, defaultValue: 0, format: "%+.2f")
             }
 
-            DarkroomSlider(title: settings.t(.saturation), value: $viewModel.params.saturation, range: -1...1, defaultValue: 0, format: "%+.2f")
+            DarkroomSectionCard(title: settings.t(.colorBalanceSection)) {
+                DarkroomSegmentedControl(
+                    selection: $viewModel.params.colorBalanceMode,
+                    options: [
+                        DarkroomSegmentOption(value: ColorBalanceMode.cmy, title: settings.t(.colorBalanceModeCMY)),
+                        DarkroomSegmentOption(value: ColorBalanceMode.tempTint, title: settings.t(.colorBalanceModeTempTint))
+                    ],
+                    accentColor: DarkroomTheme.safelightAmber,
+                    compact: true
+                )
 
-            Divider().overlay(DarkroomTheme.hairline)
+                if viewModel.params.colorBalanceMode == .cmy {
+                    DarkroomSlider(
+                        title: settings.t(.filterC),
+                        value: $viewModel.params.filterC,
+                        range: -1...1,
+                        defaultValue: 0,
+                        format: "%+.0f CC",
+                        multiplier: 100,
+                        accentColor: Color(red: 0.25, green: 0.78, blue: 0.88),
+                        negativeAccentColor: Color(red: 0.92, green: 0.34, blue: 0.32)
+                    )
+                    DarkroomSlider(
+                        title: settings.t(.filterM),
+                        value: $viewModel.params.filterM,
+                        range: -1...1,
+                        defaultValue: 0,
+                        format: "%+.0f CC",
+                        multiplier: 100,
+                        accentColor: Color(red: 0.88, green: 0.36, blue: 0.74),
+                        negativeAccentColor: Color(red: 0.34, green: 0.82, blue: 0.48)
+                    )
+                    DarkroomSlider(
+                        title: settings.t(.filterY),
+                        value: $viewModel.params.filterY,
+                        range: -1...1,
+                        defaultValue: 0,
+                        format: "%+.0f CC",
+                        multiplier: 100,
+                        accentColor: Color(red: 0.94, green: 0.80, blue: 0.24),
+                        negativeAccentColor: Color(red: 0.34, green: 0.56, blue: 0.94)
+                    )
+                } else {
+                    DarkroomSlider(
+                        title: settings.t(.temperature),
+                        value: $viewModel.params.temperature,
+                        range: -1...1,
+                        defaultValue: 0,
+                        format: "%+.2f",
+                        accentColor: Color(red: 0.95, green: 0.74, blue: 0.28),
+                        negativeAccentColor: Color(red: 0.38, green: 0.64, blue: 0.96)
+                    )
+                    DarkroomSlider(
+                        title: settings.t(.tint),
+                        value: $viewModel.params.tint,
+                        range: -1...1,
+                        defaultValue: 0,
+                        format: "%+.2f",
+                        accentColor: Color(red: 0.88, green: 0.36, blue: 0.74),
+                        negativeAccentColor: Color(red: 0.34, green: 0.82, blue: 0.48)
+                    )
+                }
 
-            sectionTitle(settings.t(.opticsSection))
-            DarkroomSlider(title: settings.t(.clarity), value: $viewModel.params.clarity, range: -1...1, defaultValue: 0, format: "%+.0f", multiplier: 100)
-            DarkroomSlider(title: settings.t(.sharpness), value: $viewModel.params.sharpness, range: -1...1, defaultValue: 0, format: "%+.0f", multiplier: 100)
-            DarkroomSlider(title: settings.t(.blackMist), value: $viewModel.params.mist, range: 0...1, defaultValue: 0, format: "%.0f%%", multiplier: 100)
-            DarkroomSlider(title: settings.t(.vignette), value: $viewModel.params.vignette, range: 0...1, defaultValue: 0, format: "%.0f%%", multiplier: 100)
+                DarkroomSlider(title: settings.t(.saturation), value: $viewModel.params.saturation, range: -1...1, defaultValue: 0, format: "%+.2f")
+            }
+
+            DarkroomSectionCard(title: settings.t(.opticsSection)) {
+                DarkroomSlider(title: settings.t(.clarity), value: $viewModel.params.clarity, range: -1...1, defaultValue: 0, format: "%+.0f", multiplier: 100)
+                DarkroomSlider(title: settings.t(.sharpness), value: $viewModel.params.sharpness, range: -1...1, defaultValue: 0, format: "%+.0f", multiplier: 100)
+                DarkroomSlider(title: settings.t(.blackMist), value: $viewModel.params.mist, range: 0...1, defaultValue: 0, format: "%.0f%%", multiplier: 100)
+                DarkroomSlider(title: settings.t(.vignette), value: $viewModel.params.vignette, range: 0...1, defaultValue: 0, format: "%.0f%%", multiplier: 100)
+            }
         }
     }
 
     // MARK: - Stage 3: Tone (Curves & Split Toning)
 
     private var toneStage: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            sectionTitle(settings.t(.toneCurves))
-            CurveEditorView(curves: $viewModel.params.curves, settings: settings)
+        VStack(alignment: .leading, spacing: 12) {
+            DarkroomSectionCard(title: settings.t(.toneCurves)) {
+                CurveEditorView(curves: $viewModel.params.curves, settings: settings)
+                DarkroomSlider(title: settings.t(.filmFade), value: $viewModel.params.fade, range: 0...1, defaultValue: 0, format: "%.0f%%", multiplier: 100)
+            }
 
-            DarkroomSlider(title: settings.t(.filmFade), value: $viewModel.params.fade, range: 0...1, defaultValue: 0, format: "%.0f%%", multiplier: 100)
+            DarkroomSectionCard(title: settings.t(.splitToning)) {
+                VStack(alignment: .leading, spacing: 9) {
+                    Text(settings.t(.shadowTint))
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(DarkroomTheme.paperIvory.opacity(0.85))
+                    DarkroomHueSlider(title: settings.t(.hue), hue: $viewModel.params.splitToning.shadowHue)
+                    DarkroomSlider(title: settings.t(.saturation), value: $viewModel.params.splitToning.shadowSaturation, range: 0...1, defaultValue: 0, format: "%.0f%%", multiplier: 100)
 
-            Divider().overlay(DarkroomTheme.hairline)
+                    Text(settings.t(.highlightTint))
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(DarkroomTheme.paperIvory.opacity(0.85))
+                        .padding(.top, 4)
+                    DarkroomHueSlider(title: settings.t(.hue), hue: $viewModel.params.splitToning.highlightHue)
+                    DarkroomSlider(title: settings.t(.saturation), value: $viewModel.params.splitToning.highlightSaturation, range: 0...1, defaultValue: 0, format: "%.0f%%", multiplier: 100)
 
-            sectionTitle(settings.t(.splitToning))
-
-            VStack(alignment: .leading, spacing: 8) {
-                Text(settings.t(.shadowTint))
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(DarkroomTheme.paperIvory.opacity(0.85))
-                hueSliderRow(settings.t(.hue), hue: $viewModel.params.splitToning.shadowHue)
-                DarkroomSlider(title: settings.t(.saturation), value: $viewModel.params.splitToning.shadowSaturation, range: 0...1, defaultValue: 0, format: "%.0f%%", multiplier: 100)
-
-                Text(settings.t(.highlightTint))
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(DarkroomTheme.paperIvory.opacity(0.85))
-                    .padding(.top, 4)
-                hueSliderRow(settings.t(.hue), hue: $viewModel.params.splitToning.highlightHue)
-                DarkroomSlider(title: settings.t(.saturation), value: $viewModel.params.splitToning.highlightSaturation, range: 0...1, defaultValue: 0, format: "%.0f%%", multiplier: 100)
-
-                DarkroomSlider(title: settings.t(.balance), value: $viewModel.params.splitToning.balance, range: -1...1, defaultValue: 0, format: "%+.2f")
-                    .padding(.top, 4)
+                    DarkroomSlider(title: settings.t(.balance), value: $viewModel.params.splitToning.balance, range: -1...1, defaultValue: 0, format: "%+.2f")
+                        .padding(.top, 4)
+                }
             }
         }
     }
@@ -480,75 +430,93 @@ struct InspectorView: View {
     // MARK: - Stage 4: Easel (Crop & Rotate)
 
     private var easelStage: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            sectionTitle(settings.t(.stageEasel))
+        VStack(alignment: .leading, spacing: 12) {
+            DarkroomSectionCard(title: settings.t(.stageEasel)) {
+                HStack(spacing: 8) {
+                    DarkroomPillButton(
+                        settings.t(.rotateCCW),
+                        icon: "rotate.left",
+                        style: .subtle,
+                        compact: true
+                    ) {
+                        viewModel.rotate90(clockwise: false)
+                    }
+                    .frame(maxWidth: .infinity)
 
-            HStack(spacing: 8) {
-                Button {
-                    viewModel.rotate90(clockwise: false)
-                } label: {
-                    Label(settings.t(.rotateCCW), systemImage: "rotate.left")
-                        .frame(maxWidth: .infinity)
+                    DarkroomPillButton(
+                        settings.t(.rotateCW),
+                        icon: "rotate.right",
+                        style: .subtle,
+                        compact: true
+                    ) {
+                        viewModel.rotate90(clockwise: true)
+                    }
+                    .frame(maxWidth: .infinity)
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
 
-                Button {
-                    viewModel.rotate90(clockwise: true)
-                } label: {
-                    Label(settings.t(.rotateCW), systemImage: "rotate.right")
-                        .frame(maxWidth: .infinity)
+                DarkroomSlider(
+                    title: settings.t(.straighten),
+                    value: $viewModel.params.geometry.straightenDegrees,
+                    range: -45...45,
+                    defaultValue: 0,
+                    format: "%+.1f°",
+                    onEditingChanged: { editing in
+                        viewModel.isStraightening = editing
+                    }
+                )
+
+                HStack {
+                    Text(settings.t(.filmFormat))
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(DarkroomTheme.warmStone)
+                    Spacer()
+                    Menu {
+                        ForEach(CropAspectRatio.allCases) { r in
+                            Button {
+                                viewModel.applyAspectRatio(r)
+                            } label: {
+                                if viewModel.params.geometry.aspectRatio == r {
+                                    Label(formatLabel(r), systemImage: "checkmark")
+                                } else {
+                                    Text(formatLabel(r))
+                                }
+                            }
+                        }
+                    } label: {
+                        DarkroomMenuLabel(
+                            title: formatLabel(viewModel.params.geometry.aspectRatio),
+                            isActive: viewModel.params.geometry.aspectRatio != .original
+                        )
+                    }
+                    .menuStyle(.borderlessButton)
+                    .menuIndicator(.hidden)
+                    .fixedSize()
                 }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-            }
 
-            DarkroomSlider(
-                title: settings.t(.straighten),
-                value: $viewModel.params.geometry.straightenDegrees,
-                range: -45...45,
-                defaultValue: 0,
-                format: "%+.1f°",
-                onEditingChanged: { editing in
-                    viewModel.isStraightening = editing
-                }
-            )
+                HStack(spacing: 8) {
+                    DarkroomPillButton(
+                        viewModel.isCropping ? settings.t(.doneCrop) : settings.t(.cropFrame),
+                        icon: "crop",
+                        style: viewModel.isCropping ? .prominent : .subtle,
+                        isActive: viewModel.isCropping,
+                        compact: true
+                    ) {
+                        viewModel.isCropping.toggle()
+                    }
 
-            HStack {
-                Text(settings.t(.filmFormat))
-                    .font(.system(size: 11))
-                    .foregroundStyle(DarkroomTheme.warmStone)
-                Spacer()
-                Picker("", selection: Binding(
-                    get: { viewModel.params.geometry.aspectRatio },
-                    set: { viewModel.applyAspectRatio($0) }
-                )) {
-                    ForEach(CropAspectRatio.allCases) { r in
-                        Text(formatLabel(r)).tag(r)
+                    Spacer()
+
+                    DarkroomPillButton(
+                        settings.t(.reset),
+                        style: .ghost,
+                        compact: true
+                    ) {
+                        viewModel.params.geometry.resetCrop()
+                        viewModel.params.geometry.straightenDegrees = 0
+                        viewModel.params.geometry.rotationSteps90 = 0
+                        viewModel.draftCrop = CGRect(x: 0, y: 0, width: 1, height: 1)
                     }
                 }
-                .labelsHidden()
-                .frame(width: 130)
-                .controlSize(.small)
-            }
-
-            HStack(spacing: 8) {
-                Toggle(isOn: $viewModel.isCropping) {
-                    Label(viewModel.isCropping ? settings.t(.doneCrop) : settings.t(.cropFrame), systemImage: "crop")
-                        .frame(maxWidth: .infinity)
-                }
-                .toggleStyle(.button)
-                .tint(DarkroomTheme.safelightAmber)
-                .controlSize(.small)
-
-                Button(settings.t(.reset)) {
-                    viewModel.params.geometry.resetCrop()
-                    viewModel.params.geometry.straightenDegrees = 0
-                    viewModel.params.geometry.rotationSteps90 = 0
-                    viewModel.draftCrop = CGRect(x: 0, y: 0, width: 1, height: 1)
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
             }
         }
     }
@@ -574,33 +542,88 @@ struct InspectorView: View {
         case .ratio16x9: return settings.t(.aspect16x9)
         }
     }
+}
 
-    private func sectionTitle(_ title: String) -> some View {
-        HStack(spacing: 6) {
+// MARK: - Film Box Card
+
+private struct FilmBoxCard: View {
+    let code: String
+    let title: String
+    let accent: Color
+    let isMonochrome: Bool
+    let isSelected: Bool
+    let isFavorite: Bool?
+    let onSelect: () -> Void
+    let onToggleFavorite: (() -> Void)?
+
+    @State private var isHovering = false
+
+    var body: some View {
+        HStack(spacing: 8) {
+            // Embedded rounded emulsion color bar
             RoundedRectangle(cornerRadius: 1.5)
-                .fill(DarkroomTheme.safelightAmber)
-                .frame(width: 2.5, height: 12)
-            Text(title)
-                .font(.system(size: 13, weight: .semibold))
-                .foregroundStyle(DarkroomTheme.paperIvory)
-        }
-        .padding(.top, 2)
-    }
+                .fill(accent)
+                .frame(width: 3, height: 18)
 
-    private func hueSliderRow(_ title: String, hue: Binding<Float>) -> some View {
-        VStack(spacing: 3) {
-            HStack {
-                Text(title)
-                    .font(.system(size: 11))
-                    .foregroundStyle(DarkroomTheme.warmStone)
-                Spacer()
-                Circle()
-                    .fill(Color(hue: Double(hue.wrappedValue), saturation: 0.85, brightness: 0.9))
-                    .frame(width: 10, height: 10)
+            Button(action: onSelect) {
+                HStack(spacing: 8) {
+                    Text(code)
+                        .font(.system(size: 9, weight: .bold, design: .monospaced))
+                        .foregroundStyle(isSelected ? DarkroomTheme.obsidianBg : accent)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 2.5)
+                        .frame(minWidth: 40)
+                        .background(isSelected ? accent : accent.opacity(0.14), in: RoundedRectangle(cornerRadius: 4))
+
+                    Text(title)
+                        .font(.system(size: 11.5, weight: isSelected ? .semibold : .medium))
+                        .foregroundStyle(isSelected ? DarkroomTheme.paperIvory : DarkroomTheme.paperIvory.opacity(0.86))
+                        .lineLimit(1)
+
+                    Spacer(minLength: 4)
+
+                    if isMonochrome {
+                        Text("B&W")
+                            .font(.system(size: 8, weight: .bold, design: .monospaced))
+                            .foregroundStyle(Color(white: 0.72))
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 2)
+                            .background(Color.white.opacity(0.07), in: RoundedRectangle(cornerRadius: 3))
+                    }
+                }
+                .contentShape(Rectangle())
             }
-            Slider(value: hue, in: 0...1)
-                .tint(Color(hue: Double(hue.wrappedValue), saturation: 0.85, brightness: 0.9))
-                .controlSize(.small)
+            .buttonStyle(.plain)
+
+            if let fav = isFavorite, let toggleFav = onToggleFavorite {
+                Button(action: toggleFav) {
+                    Image(systemName: fav ? "star.fill" : "star")
+                        .font(.system(size: 10))
+                        .foregroundStyle(fav ? DarkroomTheme.safelightAmber : DarkroomTheme.warmStone.opacity(isHovering ? 0.7 : 0.35))
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 4)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .background(
+            RoundedRectangle(cornerRadius: 7)
+                .fill(
+                    isSelected
+                        ? accent.opacity(0.12)
+                        : (isHovering ? DarkroomTheme.hoverFill : DarkroomTheme.recessBg.opacity(0.6))
+                )
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 7)
+                .stroke(isSelected ? accent.opacity(0.55) : Color.clear, lineWidth: 1)
+        )
+        .onHover { hovering in
+            withAnimation(.easeOut(duration: 0.12)) {
+                isHovering = hovering
+            }
         }
     }
 }
