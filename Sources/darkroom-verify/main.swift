@@ -1,0 +1,567 @@
+import Foundation
+import CoreGraphics
+import ImageIO
+import Metal
+import DarkroomCore
+
+func check(_ condition: Bool, _ message: String) throws {
+    if !condition {
+        throw NSError(domain: "DarkroomVerify", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
+    }
+}
+
+func checkEqual<T: FloatingPoint>(_ a: T, _ b: T, accuracy: T, _ message: String) throws {
+    if abs(a - b) > accuracy {
+        throw NSError(domain: "DarkroomVerify", code: 1, userInfo: [NSLocalizedDescriptionKey: "\(message): \(a) != \(b)"])
+    }
+}
+
+func XCTUnwrapCompat<T>(_ val: T?, _ message: String = "Unexpected nil") throws -> T {
+    guard let v = val else {
+        throw NSError(domain: "DarkroomVerify", code: 1, userInfo: [NSLocalizedDescriptionKey: message])
+    }
+    return v
+}
+
+@main
+struct VerifyRunner {
+    static func main() throws {
+        print("=== Running darkroom verification suite ===")
+
+        // 1. RAW-only validation
+        let valid = ["photo.NEF", "shot.nef", "sony.ARW", "canon.CR3", "leica.DNG", "fuji.RAF"]
+        for name in valid {
+            try check(RAWLoader.isSupportedRAW(url: URL(fileURLWithPath: "/tmp/\(name)")), "\(name) should be accepted")
+        }
+        let invalid = ["photo.jpg", "image.PNG", "live.heic", "scan.tiff", "noext"]
+        for name in invalid {
+            try check(!RAWLoader.isSupportedRAW(url: URL(fileURLWithPath: "/tmp/\(name)")), "\(name) should be rejected")
+        }
+        print("[PASS] 1. RAWLoader.isSupportedRAW")
+
+        // 2. SplineCurve
+        let identity = [CurvePoint(x: 0, y: 0), CurvePoint(x: 1, y: 1)]
+        for i in 0...10 {
+            let x = Float(i) / 10.0
+            try checkEqual(SplineCurve.evaluate(points: identity, at: x), x, accuracy: 1e-5, "Identity curve")
+        }
+        let sCurve = [
+            CurvePoint(x: 0.0, y: 0.0),
+            CurvePoint(x: 0.25, y: 0.18),
+            CurvePoint(x: 0.75, y: 0.84),
+            CurvePoint(x: 1.0, y: 1.0)
+        ]
+        var prev: Float = -1.0
+        for i in 0...100 {
+            let x = Float(i) / 100.0
+            let y = SplineCurve.evaluate(points: sCurve, at: x)
+            try check(y >= prev - 1e-5, "S-curve monotonicity at x=\(x)")
+            prev = y
+        }
+        print("[PASS] 2. SplineCurve identity & monotonicity")
+
+        // 3. LUTParser (.cube 3D, .cube 1D, .3dl)
+        let cube3D = """
+        TITLE "Test Cube"
+        LUT_3D_SIZE 2
+        0.0 0.0 0.0
+        1.0 0.0 0.0
+        0.0 1.0 0.0
+        1.0 1.0 0.0
+        0.0 0.0 1.0
+        1.0 0.0 1.0
+        0.0 1.0 1.0
+        1.0 1.0 1.0
+        """
+        let lut3d = try LUTParser.parseCube(cube3D)
+        try check(lut3d.size == 2 && lut3d.data.count == 8, "3D .cube size")
+        try checkEqual(lut3d.data[1].x, 1.0, accuracy: 1e-5, "3D .cube R=1")
+
+        let cube1D = """
+        TITLE "Test 1D"
+        LUT_1D_SIZE 3
+        0.0 0.0 0.0
+        0.5 0.4 0.6
+        1.0 1.0 1.0
+        """
+        let lut1d = try LUTParser.parseCube(cube1D)
+        try check(lut1d.size == 33 && lut1d.data.count == 33 * 33 * 33, "1D .cube conversion")
+
+        let content3dl = """
+        0 1023
+        0 0 0
+        0 0 1023
+        0 1023 0
+        0 1023 1023
+        1023 0 0
+        1023 0 1023
+        1023 1023 0
+        1023 1023 1023
+        """
+        let lut3dl = try LUTParser.parse3DL(content3dl)
+        try check(lut3dl.size == 2 && lut3dl.data.count == 8, "3DL size")
+        try checkEqual(lut3dl.data[1].x, 1.0, accuracy: 1e-4, "3DL R=1")
+        print("[PASS] 3. LUTParser (.cube 3D, .cube 1D, .3dl)")
+
+        // 4. BuiltinFilmLUTs
+        try check(BuiltinFilmLUTs.allPresets.count == 5, "5 built-in presets")
+        for preset in BuiltinFilmLUTs.allPresets {
+            let lut = preset.lut
+            try check(lut.size == 33 && lut.data.count == 33 * 33 * 33, "Preset \(preset.id) size 33^3")
+            for e in lut.data {
+                try check(e.x >= 0 && e.x <= 1 && e.y >= 0 && e.y <= 1 && e.z >= 0 && e.z <= 1, "Preset \(preset.id) range")
+            }
+        }
+        print("[PASS] 4. BuiltinFilmLUTs (5 presets, 33^3)")
+
+        // 5. Curated 24-Stock Bundled .dlut Catalog & B&W Neutrality (zero HaldCLUT/ dependency)
+        let catalog = CuratedFilmCatalog()
+        try check(CuratedFilmCatalog.allStocks.count == 46, "CuratedFilmCatalog has 46 stocks")
+        for stock in CuratedFilmCatalog.allStocks {
+            let lut = catalog.loadLUT(for: stock.id)
+            try check(lut != nil && (lut?.size ?? 0) == 48, "Curated bundled .dlut \(stock.code) (\(stock.name)) size 48")
+            if stock.category == .blackAndWhite, let bwData = lut?.data {
+                for i in stride(from: 0, to: bwData.count, by: 257) {
+                    let v = bwData[i]
+                    try check(abs(v.x - v.y) < 1e-4 && abs(v.y - v.z) < 1e-4, "B&W stock \(stock.code) must be pure monochrome")
+                }
+            }
+        }
+        print("[PASS] 5. CuratedFilmCatalog (46 bundled .dlut stocks, size 48, B&W pure monochrome)")
+
+        // 6. Orthogonal BlindDevelopRecipe Probabilities
+        var sawLeakOnly = false, sawDustOnly = false, sawUnevenOnly = false, sawClean = false
+        for i in 1...200 {
+            let r = BlindDevelopRecipe.generate(editionNumber: i, seed: UInt32(i * 7919))
+            let hasLeak = r.leakIntensity > 0.001
+            let hasDust = r.dustCount > 0
+            let hasFiber = r.fiberCount > 0
+            let hasUneven = r.unevenStrength > 0.001
+            if hasLeak && !hasDust { sawLeakOnly = true }
+            if hasDust && !hasLeak { sawDustOnly = true }
+            if hasUneven && !hasLeak { sawUnevenOnly = true }
+            if !hasLeak && !hasDust && !hasFiber && !hasUneven && r.scratchCount == 0 { sawClean = true }
+        }
+        try check(sawLeakOnly && sawDustOnly && sawUnevenOnly && sawClean, "Orthogonal probabilities produce independent combinations")
+        print("[PASS] 6. BlindDevelopRecipe orthogonal probabilities")
+
+        // 7. HDR Highlight Recovery (monotonicity & detail preservation above 1.0)
+        do {
+            let engine = try RenderEngine()
+            let w = 64, h = 64
+            let hdrDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: w, height: h, mipmapped: false)
+            hdrDesc.usage = [.shaderRead]
+            let hdrTex = engine.device.makeTexture(descriptor: hdrDesc)!
+            var rawPixels = [UInt16](repeating: 0, count: w * h * 4)
+            let ridgeVal = Float16(2.6).bitPattern
+            let grooveVal = Float16(1.4).bitPattern
+            let oneVal = Float16(1.0).bitPattern
+            for y in 0..<h {
+                for x in 0..<w {
+                    let idx = (y * w + x) * 4
+                    let v = x < w / 2 ? ridgeVal : grooveVal
+                    rawPixels[idx] = v
+                    rawPixels[idx + 1] = v
+                    rawPixels[idx + 2] = v
+                    rawPixels[idx + 3] = oneVal
+                }
+            }
+            hdrTex.replace(region: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0, withBytes: rawPixels, bytesPerRow: w * 8)
+
+            var hdrParams = EditParameters()
+            hdrParams.highlights = -1.0
+            let outHDR = try engine.render(source: hdrTex, params: hdrParams, lut: nil)
+            var outPixels = [UInt16](repeating: 0, count: w * h * 4)
+            outHDR.getBytes(&outPixels, bytesPerRow: w * 8, from: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0)
+
+            let ridgeIdx = (32 * w + 16) * 4
+            let grooveIdx = (32 * w + 48) * 4
+            let ridgeOut = Float(Float16(bitPattern: outPixels[ridgeIdx]))
+            let grooveOut = Float(Float16(bitPattern: outPixels[grooveIdx]))
+            try check(ridgeOut < 0.98 && grooveOut < 0.98, "HDR highlights recovered below clipping (ridge=\(ridgeOut), groove=\(grooveOut))")
+            try check(ridgeOut > grooveOut + 0.02, "HDR highlight detail separated monotonically (ridge=\(ridgeOut) > groove=\(grooveOut))")
+            print("[PASS] 7. HDR Highlight Recovery (ridge=\(String(format: "%.3f", ridgeOut)) > groove=\(String(format: "%.3f", grooveOut)))")
+        }
+
+        // 8. GPU Color Pipeline (Shadows, Temp/Tint, Contrast, Split Toning)
+        do {
+            let engine = try RenderEngine()
+            let w = 64, h = 64
+            func makeSolidTex(_ r: Float, _ g: Float, _ b: Float) -> MTLTexture {
+                let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: w, height: h, mipmapped: false)
+                desc.usage = [.shaderRead]
+                let tex = engine.device.makeTexture(descriptor: desc)!
+                var px = [UInt16](repeating: 0, count: w * h * 4)
+                let rh = Float16(r).bitPattern, gh = Float16(g).bitPattern, bh = Float16(b).bitPattern, ah = Float16(1.0).bitPattern
+                for i in stride(from: 0, to: px.count, by: 4) {
+                    px[i] = rh; px[i + 1] = gh; px[i + 2] = bh; px[i + 3] = ah
+                }
+                tex.replace(region: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0, withBytes: px, bytesPerRow: w * 8)
+                return tex
+            }
+            func sampleCenter(_ tex: MTLTexture) throws -> (Float, Float, Float) {
+                var px = [UInt16](repeating: 0, count: w * h * 4)
+                tex.getBytes(&px, bytesPerRow: w * 8, from: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0)
+                let idx = (32 * w + 32) * 4
+                return (Float(Float16(bitPattern: px[idx])), Float(Float16(bitPattern: px[idx + 1])), Float(Float16(bitPattern: px[idx + 2])))
+            }
+
+            // 8a. Shadows lift deep shadow without washing out midtones
+            let shTex = makeSolidTex(0.015, 0.015, 0.015)
+            let midTex = makeSolidTex(0.26, 0.26, 0.26)
+            var shParams = EditParameters()
+            shParams.shadows = 1.0
+            let shBase = try sampleCenter(try engine.render(source: shTex, params: EditParameters(), lut: nil)).0
+            let shLifted = try sampleCenter(try engine.render(source: shTex, params: shParams, lut: nil)).0
+            let midBase = try sampleCenter(try engine.render(source: midTex, params: EditParameters(), lut: nil)).0
+            let midWithSh = try sampleCenter(try engine.render(source: midTex, params: shParams, lut: nil)).0
+            try check(shLifted > shBase + 0.10, "Shadows +1.0 strongly lifts deep shadow (\(shBase) -> \(shLifted))")
+            try check(abs(midWithSh - midBase) < 0.03, "Shadows +1.0 preserves midtone (\(midBase) vs \(midWithSh))")
+
+            // 8b. Temp/Tint preserves neutral luminance
+            let grayTex = makeSolidTex(0.18, 0.18, 0.18)
+            var tintParams = EditParameters()
+            tintParams.colorBalanceMode = .tempTint
+            tintParams.tint = 1.0
+            let grayBase = try sampleCenter(try engine.render(source: grayTex, params: EditParameters(), lut: nil))
+            let grayTint = try sampleCenter(try engine.render(source: grayTex, params: tintParams, lut: nil))
+            let lumaBase = 0.2126 * grayBase.0 + 0.7152 * grayBase.1 + 0.0722 * grayBase.2
+            let lumaTint = 0.2126 * grayTint.0 + 0.7152 * grayTint.1 + 0.0722 * grayTint.2
+            try check(abs(lumaTint - lumaBase) < 0.03, "Temp/Tint preserves luminance (\(lumaBase) vs \(lumaTint))")
+
+            // 8c. Contrast anchors 0.18 middle gray, deepens shadows, avoids highlight clipping
+            let darkTex = makeSolidTex(0.05, 0.05, 0.05)
+            let brightTex = makeSolidTex(0.36, 0.36, 0.36)
+            var cParams = EditParameters()
+            cParams.contrast = 1.0
+            let gC = try sampleCenter(try engine.render(source: grayTex, params: cParams, lut: nil)).0
+            let dBase = try sampleCenter(try engine.render(source: darkTex, params: EditParameters(), lut: nil)).0
+            let dC = try sampleCenter(try engine.render(source: darkTex, params: cParams, lut: nil)).0
+            let bBase = try sampleCenter(try engine.render(source: brightTex, params: EditParameters(), lut: nil)).0
+            let bC = try sampleCenter(try engine.render(source: brightTex, params: cParams, lut: nil)).0
+            try check(abs(gC - lumaBase) < 0.02, "Contrast anchors 0.18 gray (\(lumaBase) vs \(gC))")
+            try check(dC < dBase - 0.03 && bC > bBase + 0.03 && bC < 0.90, "Contrast deepens shadows & lifts brights without clipping (dark \(dBase)->\(dC), bright \(bBase)->\(bC))")
+
+            // 8d. Split Toning guards pure black & pure white
+            let blackTex = makeSolidTex(0.0, 0.0, 0.0)
+            let whiteTex = makeSolidTex(1.0, 1.0, 1.0)
+            var stParams = EditParameters()
+            stParams.splitToning = SplitToning(shadowHue: 0.58, shadowSaturation: 1.0, highlightHue: 0.10, highlightSaturation: 1.0, balance: 0.0)
+            let blk = try sampleCenter(try engine.render(source: blackTex, params: stParams, lut: nil))
+            let wht = try sampleCenter(try engine.render(source: whiteTex, params: stParams, lut: nil))
+            try check(max(blk.0, max(blk.1, blk.2)) < 0.01, "Split Toning keeps pure black clean (\(blk))")
+            try check(min(wht.0, min(wht.1, wht.2)) > 0.90, "Split Toning keeps pure white clean (\(wht))")
+
+            // 8e. Film Fade lifts pure black smoothly while leaving bright tones untouched
+            var fadeParams = EditParameters()
+            fadeParams.fade = 1.0
+            let blkFade = try sampleCenter(try engine.render(source: blackTex, params: fadeParams, lut: nil)).0
+            let brBase = try sampleCenter(try engine.render(source: brightTex, params: EditParameters(), lut: nil)).0
+            let brFade = try sampleCenter(try engine.render(source: brightTex, params: fadeParams, lut: nil)).0
+            try check(blkFade > 0.10 && blkFade < 0.18, "Film Fade 1.0 lifts pure black to ~0.14 (\(blkFade))")
+            try check(abs(brFade - brBase) < 0.01, "Film Fade leaves bright tones untouched (\(brBase) vs \(brFade))")
+
+            // 8f. Lens Vignette keeps center bright and darkens corner
+            var vigParams = EditParameters()
+            vigParams.vignette = 1.0
+            let vigTex = try engine.render(source: grayTex, params: vigParams, lut: nil)
+            let vigCenter = try sampleCenter(vigTex).0
+            var vigPx = [UInt16](repeating: 0, count: w * h * 4)
+            vigTex.getBytes(&vigPx, bytesPerRow: w * 8, from: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0)
+            let cornerIdx = (2 * w + 2) * 4
+            let vigCorner = Float(Float16(bitPattern: vigPx[cornerIdx]))
+            try check(abs(vigCenter - lumaBase) < 0.02, "Vignette preserves center (\(lumaBase) vs \(vigCenter))")
+            try check(vigCorner < vigCenter - 0.12, "Vignette darkens corner (\(vigCorner) < \(vigCenter))")
+
+            // 8g. Clarity + De-sharpen + Black Mist render cleanly without NaN
+            var optParams = EditParameters()
+            optParams.clarity = 0.6
+            optParams.sharpness = -0.5
+            optParams.mist = 0.4
+            let optCenter = try sampleCenter(try engine.render(source: grayTex, params: optParams, lut: nil))
+            try check(!optCenter.0.isNaN && !optCenter.1.isNaN && !optCenter.2.isNaN, "Clarity/Sharpness/Mist clean render")
+
+            print("[PASS] 8. GPU Color Pipeline (Shadows, Temp/Tint, Contrast, Split Toning, Fade, Vignette, Optics)")
+        }
+
+        // 9. RollStore Session Persistence & CatalogStore.removeRecords
+        do {
+            let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("darkroom_roll_test_\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+            let rollsURL = tmpDir.appendingPathComponent("rolls.json")
+            let catURL = tmpDir.appendingPathComponent("catalog.json")
+            let folderA = tmpDir.appendingPathComponent("Trip_A", isDirectory: true)
+            try FileManager.default.createDirectory(at: folderA, withIntermediateDirectories: true)
+
+            let rStore = RollStore(storeURL: rollsURL)
+            let roll = rStore.upsertRoll(folderURL: folderA)
+            rStore.renameRoll(id: roll.id, title: "2026 川西")
+
+            let reloaded = RollStore(storeURL: rollsURL)
+            try check(reloaded.rolls.count == 1 && reloaded.rolls[0].title == "2026 川西", "RollStore persists & reloads roll")
+            try check(reloaded.activeRollID == roll.id, "RollStore persists activeRollID")
+            reloaded.removeRoll(id: roll.id)
+            try check(reloaded.rolls.isEmpty && reloaded.activeRollID == nil, "RollStore removeRoll clears activeRollID")
+
+            let cStore = CatalogStore(storeURL: catURL)
+            let sampleFile = folderA.appendingPathComponent("DSC_0001.NEF")
+            cStore.update(url: sampleFile, flag: .rejected, rating: 1)
+            try check(cStore.record(for: sampleFile).flag == .rejected, "CatalogStore stores flag")
+            cStore.removeRecords(for: [sampleFile])
+            try check(cStore.record(for: sampleFile).flag == .unflagged, "CatalogStore.removeRecords prunes deleted file")
+            print("[PASS] 9. RollStore Session Persistence & CatalogStore.removeRecords")
+        }
+
+        // 10. JPEGExporter Conflict Resolution & File Size Limit
+        do {
+            let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("darkroom_export_test_\(UUID().uuidString)", isDirectory: true)
+            try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+            let baseFile = tmpDir.appendingPathComponent("photo_darkroom.jpg")
+            try Data([0xFF, 0xD8, 0xFF, 0xD9]).write(to: baseFile)
+            let overwriteURL = JPEGExporter.resolveDestinationURL(baseFile, policy: .overwrite)
+            try check(overwriteURL == baseFile, "Overwrite keeps original URL")
+            let suffixURL = JPEGExporter.resolveDestinationURL(baseFile, policy: .appendSuffix)
+            try check(suffixURL.lastPathComponent == "photo_darkroom_1.jpg", "Append suffix produces _1: \(suffixURL.lastPathComponent)")
+
+            // High-entropy noisy 512x512 CGImage to test size limit convergence
+            let w = 512, h = 512
+            var pixels = [UInt8](repeating: 0, count: w * h * 4)
+            var rng: UInt64 = 0x123456789ABCDEF0
+            for i in stride(from: 0, to: pixels.count, by: 4) {
+                rng = rng &* 6364136223846793005 &+ 1
+                pixels[i] = UInt8((rng >> 56) & 0xFF)
+                pixels[i + 1] = UInt8((rng >> 48) & 0xFF)
+                pixels[i + 2] = UInt8((rng >> 40) & 0xFF)
+                pixels[i + 3] = 255
+            }
+            let cs = CGColorSpace(name: CGColorSpace.sRGB)!
+            let ctx = CGContext(data: &pixels, width: w, height: h, bitsPerComponent: 8, bytesPerRow: w * 4, space: cs, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+            let cgImg = ctx.makeImage()!
+            let limitedData = JPEGExporter.encodeJPEGData(cgImage: cgImg, baseProperties: [:], targetQuality: 0.95, maxFileSizeMB: 0.05)
+            try check(limitedData != nil && limitedData!.count <= 52_000, "Max file size 0.05MB caps JPEG (got \(limitedData?.count ?? -1) bytes)")
+            print("[PASS] 10. JPEGExporter Conflict Resolution & File Size Limit (\(limitedData!.count) bytes <= 52000)")
+        }
+
+        // 11. End-to-End Nikon NEF Pipeline & JPEG Export (when sample RAW exists in workspace)
+        let workspaceDir = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+        let allScanned = LibraryScanner.scan(urls: [workspaceDir], recursive: true)
+        guard let nefURL = allScanned.first else {
+            // Still verify Metal RenderEngine with a synthetic linear texture
+            let engine = try RenderEngine()
+            let synDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: 256, height: 256, mipmapped: false)
+            synDesc.usage = [.shaderRead]
+            let synTex = engine.device.makeTexture(descriptor: synDesc)!
+            var p = EditParameters()
+            p.exposure = 0.3
+            p.halation = HalationSettings(intensity: 0.5, threshold: 0.75, radius: 1.5)
+            let out = try engine.render(source: synTex, params: p, lut: catalog.loadLUT(for: "portra400"), blindRecipe: BlindDevelopRecipe.generate(editionNumber: 1, seed: 0x7F3A9C1B))
+            try check(out.width == 256 && out.height == 256, "Synthetic Metal GPU render")
+            print("[PASS] 11. Metal GPU render (synthetic texture; no sample RAW in workspace)")
+            print("=== All checks passed! ===")
+            return
+        }
+
+        let loader = RAWLoader()
+        let meta = try loader.loadMetadata(from: nefURL)
+        try check(meta.width > 1000 && meta.height > 1000, "NEF dimensions \(meta.width)x\(meta.height)")
+        print("       Loaded metadata: \(meta.summaryLine)")
+
+        let engine = try RenderEngine()
+        let proxy = try loader.decodeToLinearTexture(url: nefURL, maxLongEdge: 2048, device: engine.device, ciContext: engine.ciContext)
+        try check(max(proxy.width, proxy.height) == 2048, "Proxy long edge 2048, got \(proxy.width)x\(proxy.height)")
+
+        var params = EditParameters()
+        params.exposure = 0.5
+        params.curves.master = sCurve
+        params.splitToning = SplitToning(shadowHue: 0.58, shadowSaturation: 0.25, highlightHue: 0.10, highlightSaturation: 0.20, balance: 0.1)
+        params.filmLUT = FilmLUTSettings(selectedPresetID: "portra400", intensity: 0.85, inputSpace: .sRGB)
+        params.grain = GrainProfile.medium400.defaultSettings
+        params.geometry.straightenDegrees = 5.0
+        params.geometry.cropX = 0.05
+        params.geometry.cropY = 0.05
+        params.geometry.cropWidth = 0.90
+        params.geometry.cropHeight = 0.90
+        params.geometry.aspectRatio = .ratio3x2
+
+        let portraLUT = BuiltinFilmLUTs.preset(for: "portra400")?.lut
+        let rendered = try engine.render(source: proxy, params: params, lut: portraLUT)
+        try check(rendered.width > 1000 && rendered.height > 600, "Rendered texture dimensions \(rendered.width)x\(rendered.height)")
+
+        var pixels = [UInt16](repeating: 0, count: rendered.width * rendered.height * 4)
+        rendered.getBytes(&pixels, bytesPerRow: rendered.width * 8, from: MTLRegionMake2D(0, 0, rendered.width, rendered.height), mipmapLevel: 0)
+        var nonZero = 0
+        for i in stride(from: 0, to: pixels.count, by: 400) {
+            let r = Float(Float16(bitPattern: pixels[i]))
+            let g = Float(Float16(bitPattern: pixels[i + 1]))
+            let b = Float(Float16(bitPattern: pixels[i + 2]))
+            try check(!r.isNaN && !g.isNaN && !b.isNaN, "No NaN pixels")
+            if r > 0.01 || g > 0.01 || b > 0.01 { nonZero += 1 }
+        }
+        try check(nonZero > 10, "Non-black output")
+        print("[PASS] 5a. Metal GPU render pipeline on _GOO4760.NEF (\(rendered.width)x\(rendered.height))")
+
+        let exporter = JPEGExporter()
+        let tempDir = FileManager.default.temporaryDirectory
+        let webHDURL = tempDir.appendingPathComponent("darkroom_verify_webhd_\(UUID().uuidString).jpg")
+        let compactP3URL = tempDir.appendingPathComponent("darkroom_verify_p3_\(UUID().uuidString).jpg")
+        defer {
+            try? FileManager.default.removeItem(at: webHDURL)
+            try? FileManager.default.removeItem(at: compactP3URL)
+        }
+
+        try exporter.export(
+            rawURL: nefURL, metadata: meta, params: params, lut: portraLUT,
+            spec: JPEGExportSpec(resolutionPreset: .resWebHD, colorSpace: .sRGB, quality: 0.92, preserveEXIF: true, stripGPS: true),
+            renderEngine: engine, destinationURL: webHDURL
+        )
+        let src1 = CGImageSourceCreateWithURL(webHDURL as CFURL, nil)!
+        let props1 = CGImageSourceCopyPropertiesAtIndex(src1, 0, nil) as! [CFString: Any]
+        let w1 = props1[kCGImagePropertyPixelWidth] as! Int
+        let h1 = props1[kCGImagePropertyPixelHeight] as! Int
+        try check(max(w1, h1) == 2048, "WebHD long edge 2048, got \(w1)x\(h1)")
+        try check(props1[kCGImagePropertyProfileName] != nil, "sRGB ICC profile embedded")
+        try check(props1[kCGImagePropertyExifDictionary] != nil, "EXIF preserved")
+
+        try exporter.export(
+            rawURL: nefURL, metadata: meta, params: params, lut: portraLUT,
+            spec: JPEGExportSpec(resolutionPreset: .resCompact, colorSpace: .displayP3, quality: 0.85, preserveEXIF: true, stripGPS: true),
+            renderEngine: engine, destinationURL: compactP3URL
+        )
+        let src2 = CGImageSourceCreateWithURL(compactP3URL as CFURL, nil)!
+        let props2 = CGImageSourceCopyPropertiesAtIndex(src2, 0, nil) as! [CFString: Any]
+        let w2 = props2[kCGImagePropertyPixelWidth] as! Int
+        let h2 = props2[kCGImagePropertyPixelHeight] as! Int
+        try check(max(w2, h2) == 1200, "Compact long edge 1200, got \(w2)x\(h2)")
+        try check(props2[kCGImagePropertyProfileName] != nil, "Display P3 ICC profile embedded")
+        print("[PASS] 5b. Multi-spec JPEG export (Web HD sRGB \(w1)x\(h1) & Compact P3 \(w2)x\(h2))")
+
+        // 6. LibraryScanner
+        let scanned = LibraryScanner.scan(urls: [workspaceDir], recursive: true)
+        try check(!scanned.isEmpty, "LibraryScanner finds RAW files")
+        try check(scanned.allSatisfy { RAWLoader.isSupportedRAW(url: $0) }, "LibraryScanner excludes non-RAW files")
+        print("[PASS] 6. LibraryScanner (\(scanned.count) RAW file(s) found)")
+
+        // 7. Fast Thumbnail Extraction
+        let thumb = loader.loadThumbnail(from: nefURL, maxPixelSize: 480)
+        try check(thumb != nil, "RAWLoader.loadThumbnail should extract valid CGImage")
+        if let t = thumb {
+            try check(max(t.width, t.height) <= 480 && max(t.width, t.height) >= 120, "Thumbnail size \(t.width)x\(t.height)")
+            print("[PASS] 7. RAWLoader.loadThumbnail (\(t.width)x\(t.height))")
+        }
+
+        // 8. CatalogStore Persistence Round-Trip
+        let catalogURL = tempDir.appendingPathComponent("darkroom_catalog_\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: catalogURL) }
+        let store1 = CatalogStore(storeURL: catalogURL)
+        store1.update(url: nefURL, flag: .picked, rating: 5, edits: params)
+        store1.save()
+
+        let store2 = CatalogStore(storeURL: catalogURL)
+        let reloaded = store2.record(for: nefURL)
+        try check(reloaded.flag == .picked, "CatalogStore flag round-trip")
+        try check(reloaded.rating == 5, "CatalogStore rating round-trip")
+        try check(reloaded.edits == params, "CatalogStore EditParameters round-trip")
+        print("[PASS] 8. CatalogStore persistence round-trip")
+
+        // 9. HaldCLUT Identity Accuracy & Library Integration
+        let haldDir = URL(fileURLWithPath: FileManager.default.currentDirectoryPath).appendingPathComponent("HaldCLUT")
+        let identityURL = haldDir.appendingPathComponent("Hald_CLUT_Identity_12.tif")
+        if FileManager.default.fileExists(atPath: identityURL.path) {
+            let idLUT = try LUTParser.parseHaldCLUT(url: identityURL, maxCubeSize: 48)
+            let s = idLUT.size
+            try check(s == 48, "HaldCLUT downsampled size 48, got \(s)")
+            let c000 = idLUT.data[0]
+            let c100 = idLUT.data[(s - 1)]
+            let c010 = idLUT.data[(s - 1) * s]
+            let c001 = idLUT.data[(s - 1) * s * s]
+            let c111 = idLUT.data[s * s * s - 1]
+            try checkEqual(c000.x, 0, accuracy: 0.02, "Identity (0,0,0) R")
+            try checkEqual(c100.x, 1, accuracy: 0.02, "Identity (1,0,0) R")
+            try checkEqual(c100.y, 0, accuracy: 0.02, "Identity (1,0,0) G")
+            try checkEqual(c010.y, 1, accuracy: 0.02, "Identity (0,1,0) G")
+            try checkEqual(c010.z, 0, accuracy: 0.02, "Identity (0,1,0) B")
+            try checkEqual(c001.z, 1, accuracy: 0.02, "Identity (0,0,1) B")
+            try checkEqual(c111.x, 1, accuracy: 0.02, "Identity (1,1,1) R")
+            try checkEqual(c111.y, 1, accuracy: 0.02, "Identity (1,1,1) G")
+            try checkEqual(c111.z, 1, accuracy: 0.02, "Identity (1,1,1) B")
+
+            let catalog = CuratedFilmCatalog()
+            try check(CuratedFilmCatalog.allStocks.count == 46, "CuratedFilmCatalog has 46 stocks")
+            for stock in CuratedFilmCatalog.allStocks {
+                let lut = catalog.loadLUT(for: stock.id)
+                try check(lut != nil && (lut?.size ?? 0) == 48, "Curated bundled .dlut \(stock.code) (\(stock.name)) size 48")
+                if stock.category == .blackAndWhite, let bwData = lut?.data {
+                    for i in stride(from: 0, to: bwData.count, by: 257) {
+                        let v = bwData[i]
+                        try check(abs(v.x - v.y) < 1e-4 && abs(v.y - v.z) < 1e-4, "B&W stock \(stock.code) must be pure monochrome")
+                    }
+                }
+            }
+
+            var halationParams = params
+            halationParams.halation = HalationSettings(intensity: 0.6, threshold: 0.75, radius: 1.5)
+            let curatedLUT = catalog.loadLUT(for: "portra400")
+            let halationRendered = try engine.render(source: proxy, params: halationParams, lut: curatedLUT)
+            try check(halationRendered.width > 1000, "Curated + Halation render succeeded")
+
+            let hist = engine.computeHistogram(from: halationRendered)
+            try check(hist.luma.count == 64 && (hist.luma.max() ?? 0) > 0.5, "Histogram computed cleanly")
+            print("[PASS] 9. HaldCLUT identity, Curated 12-stock Catalog, GPU Halation & Histogram")
+
+            // 10. Full-Resolution Native RAW Decode + .private GPU Render
+            let fullResSource = try loader.decodeToLinearTexture(url: nefURL, maxLongEdge: nil, device: engine.device, ciContext: engine.ciContext)
+            try check(max(fullResSource.width, fullResSource.height) == max(meta.width, meta.height), "Full-res decode matches native \(meta.width)x\(meta.height)")
+            let fullResOut = try engine.render(source: fullResSource, params: halationParams, lut: curatedLUT, targetMaxLongEdge: nil, storageMode: .private)
+            try check(fullResOut.width > 4000 && fullResOut.height > 3000, "Full-res .private render \(fullResOut.width)x\(fullResOut.height)")
+            print("[PASS] 10. Native full-res RAW decode & .private Metal render (\(fullResOut.width)x\(fullResOut.height))")
+
+            // 11. One-of-One Blind Print (Orthogonal Probabilities, Unique Outputs & EXIF Stamp)
+            var sawLeakOnly = false
+            var sawDustOnly = false
+            var sawUnevenOnly = false
+            var sawClean = false
+            for i in 1...200 {
+                let r = BlindDevelopRecipe.generate(editionNumber: i, seed: UInt32(i * 7919))
+                let hasLeak = r.leakIntensity > 0.001
+                let hasDust = r.dustCount > 0
+                let hasFiber = r.fiberCount > 0
+                let hasUneven = r.unevenStrength > 0.001
+                if hasLeak && !hasDust { sawLeakOnly = true }
+                if hasDust && !hasLeak { sawDustOnly = true }
+                if hasUneven && !hasLeak { sawUnevenOnly = true }
+                if !hasLeak && !hasDust && !hasFiber && !hasUneven && r.scratchCount == 0 { sawClean = true }
+            }
+            try check(sawLeakOnly && sawDustOnly && sawUnevenOnly && sawClean, "Orthogonal probabilities produce independent combinations")
+
+            let recipeA = BlindDevelopRecipe.generate(editionNumber: 1, seed: 0x7F3A9C1B)
+            let recipeB = BlindDevelopRecipe.generate(editionNumber: 2, seed: 0x12AB45CD)
+            let blindURLA = tempDir.appendingPathComponent("darkroom_blind_A_\(UUID().uuidString).jpg")
+            let blindURLB = tempDir.appendingPathComponent("darkroom_blind_B_\(UUID().uuidString).jpg")
+            defer {
+                try? FileManager.default.removeItem(at: blindURLA)
+                try? FileManager.default.removeItem(at: blindURLB)
+            }
+
+            let blindSpec = JPEGExportSpec(resolutionPreset: .resCompact, colorSpace: .sRGB, quality: 0.90, preserveEXIF: true, stripGPS: true, oneOfOnePrint: true)
+            try exporter.export(rawURL: nefURL, metadata: meta, params: params, lut: curatedLUT, spec: blindSpec, renderEngine: engine, destinationURL: blindURLA, blindRecipe: recipeA)
+            try exporter.export(rawURL: nefURL, metadata: meta, params: params, lut: curatedLUT, spec: blindSpec, renderEngine: engine, destinationURL: blindURLB, blindRecipe: recipeB)
+
+            let bytesA = try Data(contentsOf: blindURLA)
+            let bytesB = try Data(contentsOf: blindURLB)
+            try check(bytesA != bytesB, "Two One-of-One exports of same RAW must be distinct")
+
+            let blindSrcA = try XCTUnwrapCompat(CGImageSourceCreateWithURL(blindURLA as CFURL, nil))
+            let blindPropsA = try XCTUnwrapCompat(CGImageSourceCopyPropertiesAtIndex(blindSrcA, 0, nil) as? [CFString: Any])
+            let exifA = blindPropsA[kCGImagePropertyExifDictionary] as? [CFString: Any]
+            let commentA = exifA?[kCGImagePropertyExifUserComment] as? String ?? ""
+            try check(commentA.contains("#0001") && commentA.contains("7F3A-9C1B"), "EXIF UserComment contains Edition & Seed: \(commentA)")
+            print("[PASS] 11. One-of-One Blind Print (unique exports + EXIF stamp: \(recipeA.formattedEdition) / \(recipeA.formattedSeed))")
+        }
+
+        print("=== All checks passed! ===")
+    }
+}

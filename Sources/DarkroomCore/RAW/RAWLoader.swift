@@ -1,0 +1,199 @@
+import Foundation
+import CoreImage
+import CoreGraphics
+import ImageIO
+import Metal
+
+public enum RAWLoaderError: LocalizedError {
+    case unsupportedFormat(String)
+    case fileNotFound(URL)
+    case metadataReadFailed(URL)
+    case rawDecodeFailed(URL)
+    case textureCreationFailed
+
+    public var errorDescription: String? {
+        switch self {
+        case .unsupportedFormat(let ext):
+            return "Unsupported file format '.\(ext)'. Darkroom only supports camera RAW files (e.g., NEF, ARW, CR3, RAF, DNG)."
+        case .fileNotFound(let url):
+            return "RAW file not found: \(url.path)"
+        case .metadataReadFailed(let url):
+            return "Failed to read metadata from RAW file: \(url.lastPathComponent)"
+        case .rawDecodeFailed(let url):
+            return "Failed to decode RAW image: \(url.lastPathComponent)"
+        case .textureCreationFailed:
+            return "Failed to allocate Metal texture for RAW image."
+        }
+    }
+}
+
+public final class RAWLoader: Sendable {
+    public static let supportedExtensions: Set<String> = [
+        "nef", "nrw", "arw", "cr2", "cr3", "raf", "dng",
+        "orf", "rw2", "pef", "srw", "iiq", "3fr", "erf",
+        "kdc", "mrw", "raw"
+    ]
+
+    public static func isSupportedRAW(url: URL) -> Bool {
+        let ext = url.pathExtension.lowercased()
+        return !ext.isEmpty && supportedExtensions.contains(ext)
+    }
+
+    public init() {}
+
+    public func loadMetadata(from url: URL) throws -> RAWMetadata {
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            throw RAWLoaderError.fileNotFound(url)
+        }
+        guard Self.isSupportedRAW(url: url) else {
+            throw RAWLoaderError.unsupportedFormat(url.pathExtension)
+        }
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else {
+            throw RAWLoaderError.metadataReadFailed(url)
+        }
+
+        let rawProps = (CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]) ?? [:]
+        let tiff = rawProps[kCGImagePropertyTIFFDictionary] as? [CFString: Any]
+        let exif = rawProps[kCGImagePropertyExifDictionary] as? [CFString: Any]
+
+        var width = rawProps[kCGImagePropertyPixelWidth] as? Int ?? 0
+        var height = rawProps[kCGImagePropertyPixelHeight] as? Int ?? 0
+
+        // Fallback to CIRAWFilter nativeSize if ImageIO dimensions are missing
+        if width == 0 || height == 0 {
+            if let filter = CIRAWFilter(imageURL: url) {
+                let nat = filter.nativeSize
+                width = Int(nat.width)
+                height = Int(nat.height)
+            }
+        }
+
+        let make = tiff?[kCGImagePropertyTIFFMake] as? String
+        let model = tiff?[kCGImagePropertyTIFFModel] as? String
+        let lens = exif?[kCGImagePropertyExifLensModel] as? String
+        let focalLength = exif?[kCGImagePropertyExifFocalLength] as? Double
+        let aperture = exif?[kCGImagePropertyExifFNumber] as? Double
+        let shutter = exif?[kCGImagePropertyExifExposureTime] as? Double
+        let isoList = exif?[kCGImagePropertyExifISOSpeedRatings] as? [Int]
+        let iso = isoList?.first
+
+        return RAWMetadata(
+            fileName: url.lastPathComponent,
+            fileURL: url,
+            width: width,
+            height: height,
+            cameraMake: make,
+            cameraModel: model,
+            lensModel: lens,
+            focalLength: focalLength,
+            aperture: aperture,
+            shutterSpeed: shutter,
+            iso: iso,
+            rawProperties: rawProps
+        )
+    }
+
+    /// Decodes a RAW file into a 16-bit half-float linear sRGB Metal texture.
+    /// Top-left of the photo corresponds to Metal texture (0, 0).
+    public func decodeToLinearTexture(
+        url: URL,
+        maxLongEdge: Int? = 2048,
+        device: MTLDevice,
+        ciContext: CIContext
+    ) throws -> MTLTexture {
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            throw RAWLoaderError.fileNotFound(url)
+        }
+        guard Self.isSupportedRAW(url: url) else {
+            throw RAWLoaderError.unsupportedFormat(url.pathExtension)
+        }
+        guard let rawFilter = CIRAWFilter(imageURL: url) else {
+            throw RAWLoaderError.rawDecodeFailed(url)
+        }
+
+        let nativeSize = rawFilter.nativeSize
+        let nativeLong = max(nativeSize.width, nativeSize.height)
+        if let maxEdge = maxLongEdge, nativeLong > 0 {
+            let scale = min(1.0, Double(maxEdge) / Double(nativeLong))
+            rawFilter.scaleFactor = Float(scale)
+        } else {
+            rawFilter.scaleFactor = 1.0
+        }
+
+        // Keep highlight detail and neutral linear rendering
+        rawFilter.isDraftModeEnabled = false
+        rawFilter.extendedDynamicRangeAmount = 2.0
+
+        guard var outputImage = rawFilter.outputImage else {
+            throw RAWLoaderError.rawDecodeFailed(url)
+        }
+
+        let extent = outputImage.extent
+        let outWidth = max(1, Int(extent.width.rounded()))
+        let outHeight = max(1, Int(extent.height.rounded()))
+
+        // Normalize origin to (0, 0) and flip Y so Metal texture row 0 is top of image
+        outputImage = outputImage
+            .transformed(by: CGAffineTransform(translationX: -extent.origin.x, y: -extent.origin.y))
+            .transformed(by: CGAffineTransform(scaleX: 1, y: -1).translatedBy(x: 0, y: -extent.height))
+
+        let desc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .rgba16Float,
+            width: outWidth,
+            height: outHeight,
+            mipmapped: false
+        )
+        desc.usage = [.shaderRead, .shaderWrite, .renderTarget]
+        desc.storageMode = .private
+
+        guard let texture = device.makeTexture(descriptor: desc) else {
+            throw RAWLoaderError.textureCreationFailed
+        }
+
+        guard let linearSRGB = CGColorSpace(name: CGColorSpace.extendedLinearSRGB) else {
+            throw RAWLoaderError.textureCreationFailed
+        }
+
+        let renderBounds = CGRect(x: 0, y: 0, width: outWidth, height: outHeight)
+        ciContext.render(
+            outputImage,
+            to: texture,
+            commandBuffer: nil,
+            bounds: renderBounds,
+            colorSpace: linearSRGB
+        )
+
+        return texture
+    }
+
+    /// Extracts a fast embedded JPEG thumbnail (or falls back to draft RAW decode) for Contact Sheet / Loupe.
+    public func loadThumbnail(from url: URL, maxPixelSize: Int = 480) -> CGImage? {
+        guard FileManager.default.fileExists(atPath: url.path),
+              Self.isSupportedRAW(url: url),
+              let source = CGImageSourceCreateWithURL(url as CFURL, nil) else {
+            return nil
+        }
+
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageIfAbsent: true,
+            kCGImageSourceCreateThumbnailFromImageAlways: false,
+            kCGImageSourceThumbnailMaxPixelSize: max(64, maxPixelSize),
+            kCGImageSourceCreateThumbnailWithTransform: true
+        ]
+
+        if let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) {
+            return cgImage
+        }
+
+        // Fallback: draft-mode CIRAWFilter thumbnail
+        guard let rawFilter = CIRAWFilter(imageURL: url) else { return nil }
+        let nativeLong = max(rawFilter.nativeSize.width, rawFilter.nativeSize.height)
+        if nativeLong > 0 {
+            rawFilter.scaleFactor = Float(min(1.0, Double(maxPixelSize) / Double(nativeLong)))
+        }
+        rawFilter.isDraftModeEnabled = true
+        guard let ciImg = rawFilter.outputImage else { return nil }
+        let ctx = CIContext(options: [.useSoftwareRenderer: false])
+        return ctx.createCGImage(ciImg, from: ciImg.extent)
+    }
+}

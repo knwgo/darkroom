@@ -1,0 +1,20 @@
+# SwiftPM & Xcode
+.build/
+.swiftpm/
+DerivedData/
+*.xcodeproj
+xcuserdata/
+
+# Build & Release Artifacts
+darkroom.app/
+*.zip
+*.dmg
+*.sha256
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# External reference assets (not required at runtime)
+HaldCLUT/
