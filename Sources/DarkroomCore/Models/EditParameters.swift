@@ -132,13 +132,13 @@ public enum GrainProfile: String, Codable, CaseIterable, Identifiable, Sendable 
         case .none:
             return FilmGrainSettings(profile: .none, intensity: 0.0, size: 1.0, roughness: 0.5, chromaAmount: 0.35)
         case .fine100:
-            return FilmGrainSettings(profile: .fine100, intensity: 0.25, size: 0.90, roughness: 0.35, chromaAmount: 0.22)
+            return FilmGrainSettings(profile: .fine100, intensity: 0.26, size: 0.85, roughness: 0.40, chromaAmount: 0.24)
         case .medium400:
-            return FilmGrainSettings(profile: .medium400, intensity: 0.42, size: 1.15, roughness: 0.55, chromaAmount: 0.32)
+            return FilmGrainSettings(profile: .medium400, intensity: 0.44, size: 1.15, roughness: 0.58, chromaAmount: 0.34)
         case .coarse800:
-            return FilmGrainSettings(profile: .coarse800, intensity: 0.60, size: 1.50, roughness: 0.72, chromaAmount: 0.40)
+            return FilmGrainSettings(profile: .coarse800, intensity: 0.64, size: 1.48, roughness: 0.76, chromaAmount: 0.42)
         case .silverMono:
-            return FilmGrainSettings(profile: .silverMono, intensity: 0.48, size: 1.25, roughness: 0.62, chromaAmount: 0.0)
+            return FilmGrainSettings(profile: .silverMono, intensity: 0.50, size: 1.25, roughness: 0.68, chromaAmount: 0.0)
         }
     }
 }

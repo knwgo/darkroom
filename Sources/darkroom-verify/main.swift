@@ -281,7 +281,34 @@ struct VerifyRunner {
             let optCenter = try sampleCenter(try engine.render(source: grayTex, params: optParams, lut: nil))
             try check(!optCenter.0.isNaN && !optCenter.1.isNaN && !optCenter.2.isNaN, "Clarity/Sharpness/Mist clean render")
 
-            print("[PASS] 8. GPU Color Pipeline (Shadows, Temp/Tint, Contrast, Split Toning, Fade, Vignette, Optics)")
+            // 8h. Film Grain: zero-bias mean, perceptible stdDev, and B&W monochrome neutrality
+            var grainParams = EditParameters()
+            grainParams.grain = GrainProfile.medium400.defaultSettings
+            let grainTex = try engine.render(source: grayTex, params: grainParams, lut: nil)
+            var grainPx = [UInt16](repeating: 0, count: w * h * 4)
+            grainTex.getBytes(&grainPx, bytesPerRow: w * 8, from: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0)
+            var sumR: Float = 0
+            for i in stride(from: 0, to: grainPx.count, by: 4) {
+                let r = Float(Float16(bitPattern: grainPx[i]))
+                try check(!r.isNaN, "Grain pixel must not be NaN")
+                sumR += r
+            }
+            let meanR = sumR / Float(w * h)
+            var varR: Float = 0
+            for i in stride(from: 0, to: grainPx.count, by: 4) {
+                let d = Float(Float16(bitPattern: grainPx[i])) - meanR
+                varR += d * d
+            }
+            let stdR = sqrt(varR / Float(w * h))
+            try check(abs(meanR - lumaBase) < 0.02, "Grain preserves mean luminance (\(lumaBase) vs \(meanR))")
+            try check(stdR > 0.015 && stdR < 0.08, "Grain stdDev is perceptible and controlled (std=\(stdR))")
+
+            var monoGrainParams = EditParameters()
+            monoGrainParams.grain = GrainProfile.silverMono.defaultSettings
+            let monoSample = try sampleCenter(try engine.render(source: grayTex, params: monoGrainParams, lut: nil))
+            try check(abs(monoSample.0 - monoSample.1) < 1e-4 && abs(monoSample.1 - monoSample.2) < 1e-4, "Silver Mono grain preserves R=G=B neutrality (\(monoSample))")
+
+            print("[PASS] 8. GPU Color Pipeline (Shadows, Temp/Tint, Contrast, Split Toning, Fade, Vignette, Optics, Grain std=\(String(format: "%.3f", stdR)))")
         }
 
         // 9. RollStore Session Persistence & CatalogStore.removeRecords

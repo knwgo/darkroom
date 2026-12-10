@@ -178,17 +178,63 @@ public enum ShaderSource {
         return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
     }
 
+    inline float silverCrystalNoise(float2 p, float roughness) {
+        // 2x2 jittered cell lookup for discrete silver halide crystal clusters
+        float2 cell = floor(p);
+        float2 frac = fract(p);
+
+        float minDist = 8.0f;
+        float2 bestCell = cell;
+
+        for (int dy = -1; dy <= 1; dy++) {
+            for (int dx = -1; dx <= 1; dx++) {
+                if ((dx == 1 && frac.x < 0.35f) || (dx == -1 && frac.x > 0.65f)) continue;
+                if ((dy == 1 && frac.y < 0.35f) || (dy == -1 && frac.y > 0.65f)) continue;
+                float2 nCell = cell + float2(float(dx), float(dy));
+                float2 jitter = float2(
+                    hash21(nCell + float2(13.1f, 7.7f)),
+                    hash21(nCell + float2(41.9f, 29.3f))
+                );
+                float2 center = float2(float(dx), float(dy)) + mix(0.15f, 0.85f, jitter);
+                float2 diff = center - frac;
+                float d = dot(diff, diff);
+                if (d < minDist) {
+                    minDist = d;
+                    bestCell = nCell;
+                }
+            }
+        }
+
+        float dist = sqrt(minDist);
+        float polarity = gaussianHash(bestCell + float2(5.3f, 17.9f));
+        float rad = mix(0.36f, 0.62f, hash21(bestCell + float2(83.7f, 11.3f)));
+        // Crisp, slightly sharp crystal edge controlled by roughness
+        float edgeSoftness = mix(0.55f, 0.15f, roughness);
+        float profile = smoothstep(rad, rad * edgeSoftness, dist);
+        return polarity * profile;
+    }
+
     inline float filmNoise(float2 p, float roughness) {
         // Rotated octaves eliminate axis-aligned grid/linen artifacts
         const float2x2 rot1 = float2x2(0.80f, -0.60f, 0.60f, 0.80f);
         const float2x2 rot2 = float2x2(0.36f, -0.933f, 0.933f, 0.36f);
+        const float2x2 rot3 = float2x2(0.928f, -0.371f, 0.371f, 0.928f);
 
         float n1 = valueNoise(p);
         float n2 = valueNoise((rot1 * p) * 2.07f + float2(17.3f, 31.7f));
         float n3 = valueNoise((rot2 * p) * 4.19f + float2(43.1f, 11.9f));
 
         float fineWeight = mix(0.20f, 0.60f, roughness);
-        return (n1 * 0.48f + n2 * 0.34f + n3 * fineWeight) / (0.82f + fineWeight);
+        float organic = (n1 * 0.48f + n2 * 0.34f + n3 * fineWeight) / (0.82f + fineWeight);
+
+        // Discrete silver halide crystal clusters with slight acutance edge
+        float c1 = silverCrystalNoise((rot2 * p) * 1.35f + float2(9.2f, 27.4f), roughness);
+        float c2 = silverCrystalNoise((rot3 * p) * 2.65f + float2(51.8f, 14.6f), roughness);
+        float crystal = c1 * 0.62f + c2 * mix(0.28f, 0.55f, roughness);
+
+        // Blend organic clumping + crisp silver crystals and normalize amplitude (~2.6x)
+        float crystalMix = mix(0.38f, 0.56f, roughness);
+        return mix(organic, crystal, crystalMix) * 2.60f;
     }
 
     // MARK: - Main Compute Kernel
@@ -503,7 +549,7 @@ public enum ShaderSource {
 
             float longEdge = max(float(outW), float(outH));
             // 35mm silver halide crystal scale normalized to output long edge
-            float2 grainCoord = (float2(gid) / longEdge) * (2600.0f / grainSize);
+            float2 grainCoord = (float2(gid) / longEdge) * (2200.0f / grainSize);
 
             float gLuma = filmNoise(grainCoord, grainRoughness);
 
@@ -543,7 +589,7 @@ public enum ShaderSource {
             }
 
             float3 softLightWeight = 0.35f + 1.30f * (1.0f - abs(2.0f * srgb - 1.0f));
-            float3 grainDelta = (float3(gLuma) + chromaDelta) * softLightWeight * (grainIntensity * 0.11f * densityResponse * pushBoost);
+            float3 grainDelta = (float3(gLuma) + chromaDelta) * softLightWeight * (grainIntensity * 0.135f * densityResponse * pushBoost);
             srgb = clamp(srgb + grainDelta, 0.0f, 1.0f);
         }
 
