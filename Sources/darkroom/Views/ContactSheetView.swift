@@ -36,6 +36,7 @@ struct ContactSheetView: View {
             .background(DarkroomTheme.obsidianBg)
         }
         .focusable()
+        .focusEffectDisabled()
         .focused($isFocused)
         .onAppear {
             isFocused = true
