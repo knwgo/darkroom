@@ -1,10 +1,38 @@
 import SwiftUI
 import AppKit
 
+enum AppResources {
+    static let bundle: Bundle? = {
+        let bundleName = "darkroom_darkroom.bundle"
+        let candidates: [URL?] = [
+            Bundle.main.resourceURL?.appendingPathComponent(bundleName),
+            Bundle.main.bundleURL.appendingPathComponent(bundleName),
+            Bundle.main.executableURL?.deletingLastPathComponent().appendingPathComponent(bundleName)
+        ]
+        for case let url? in candidates {
+            if let b = Bundle(url: url) {
+                return b
+            }
+        }
+        return Bundle.module
+    }()
+
+    static func appIconImage() -> NSImage? {
+        if let url = bundle?.url(forResource: "AppIcon", withExtension: "png"),
+           let img = NSImage(contentsOf: url) {
+            return img
+        }
+        if let url = Bundle.main.url(forResource: "AppIcon", withExtension: "icns"),
+           let img = NSImage(contentsOf: url) {
+            return img
+        }
+        return nil
+    }
+}
+
 final class DarkroomAppDelegate: NSObject, NSApplicationDelegate {
     private func applyDockIcon() {
-        if let iconURL = Bundle.module.url(forResource: "AppIcon", withExtension: "png"),
-           let iconImage = NSImage(contentsOf: iconURL) {
+        if let iconImage = AppResources.appIconImage() {
             NSApplication.shared.applicationIconImage = iconImage
             NSApplication.shared.dockTile.display()
         }

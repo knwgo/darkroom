@@ -568,6 +568,21 @@ public final class CuratedFilmCatalog: @unchecked Sendable {
 
     public init() {}
 
+    private static let resourceBundle: Bundle? = {
+        let bundleName = "darkroom_DarkroomCore.bundle"
+        let candidates: [URL?] = [
+            Bundle.main.resourceURL?.appendingPathComponent(bundleName),
+            Bundle.main.bundleURL.appendingPathComponent(bundleName),
+            Bundle.main.executableURL?.deletingLastPathComponent().appendingPathComponent(bundleName)
+        ]
+        for case let url? in candidates {
+            if let b = Bundle(url: url) {
+                return b
+            }
+        }
+        return Bundle.module
+    }()
+
     public func loadLUT(for stockID: String?) -> LUT3D? {
         guard let stock = Self.stock(for: stockID) else { return nil }
 
@@ -579,7 +594,7 @@ public final class CuratedFilmCatalog: @unchecked Sendable {
         lock.unlock()
 
         var loaded: LUT3D?
-        if let url = Bundle.module.url(forResource: stock.id, withExtension: "dlut", subdirectory: "FilmLUTs") {
+        if let url = Self.resourceBundle?.url(forResource: stock.id, withExtension: "dlut", subdirectory: "FilmLUTs") {
             loaded = try? LUTParser.parseBinaryLUT(url: url, title: stock.name)
         }
 

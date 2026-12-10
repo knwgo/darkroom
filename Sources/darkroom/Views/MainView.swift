@@ -69,10 +69,7 @@ struct MainView: View {
         .frame(minWidth: 1080, minHeight: 720)
     }
 
-    private static let appIconImage: NSImage? = {
-        guard let url = Bundle.module.url(forResource: "AppIcon", withExtension: "png") else { return nil }
-        return NSImage(contentsOf: url)
-    }()
+    private static let appIconImage: NSImage? = AppResources.appIconImage()
 
     // MARK: - Top Darkroom Chrome
 

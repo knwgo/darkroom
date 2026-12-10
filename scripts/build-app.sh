@@ -24,10 +24,9 @@ mkdir -p "$MACOS_DIR" "$RES_DIR"
 cp "$BIN_DIR/darkroom" "$MACOS_DIR/darkroom"
 cp "$ROOT_DIR/Sources/darkroom/Resources/AppIcon.icns" "$RES_DIR/AppIcon.icns"
 
-# Copy SwiftPM resource bundles next to executable & into Resources
+# Copy SwiftPM resource bundles into Contents/Resources (standard macOS .app layout)
 for BUNDLE_NAME in darkroom_darkroom.bundle darkroom_DarkroomCore.bundle; do
     if [[ -d "$BIN_DIR/$BUNDLE_NAME" ]]; then
-        cp -R "$BIN_DIR/$BUNDLE_NAME" "$MACOS_DIR/"
         cp -R "$BIN_DIR/$BUNDLE_NAME" "$RES_DIR/"
     fi
 done
