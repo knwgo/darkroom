@@ -82,145 +82,152 @@ struct ContactSheetView: View {
 
     private var cullingToolbar: some View {
         let counts = viewModel.flagCounts
-        return HStack(spacing: 12) {
-            if !viewModel.rolls.isEmpty {
-                Button {
-                    withAnimation(.easeInOut(duration: 0.16)) {
-                        viewModel.showRollsSidebar.toggle()
+        return ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 8) {
+                if !viewModel.rolls.isEmpty {
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.16)) {
+                            viewModel.showRollsSidebar.toggle()
+                        }
+                    } label: {
+                        Image(systemName: "sidebar.left")
+                            .font(.system(size: 12))
+                            .foregroundStyle(viewModel.showRollsSidebar ? DarkroomTheme.safelightAmber : DarkroomTheme.warmStone)
+                            .frame(width: 26, height: 24)
+                            .background(DarkroomTheme.cardBg, in: RoundedRectangle(cornerRadius: 6))
+                            .overlay(RoundedRectangle(cornerRadius: 6).stroke(DarkroomTheme.hairline, lineWidth: 1))
+                    }
+                    .buttonStyle(.plain)
+                    .help(settings.t(.toggleSidebar))
+                }
+
+                // Flag Filter Pills
+                HStack(spacing: 4) {
+                    filterPill(title: "\(settings.t(.filterAll)) (\(counts.all))", filter: .all, accent: DarkroomTheme.safelightAmber)
+                    filterPill(title: "\(settings.t(.filterPicked)) (\(counts.picked))", filter: .picked, accent: DarkroomTheme.pickEmerald)
+                    filterPill(title: "\(settings.t(.filterUnflagged)) (\(counts.unflagged))", filter: .unflagged, accent: DarkroomTheme.warmStone)
+                    filterPill(title: "\(settings.t(.filterRejected)) (\(counts.rejected))", filter: .rejected, accent: DarkroomTheme.safelightCrimson)
+                }
+
+                // Star rating filter
+                Menu {
+                    Button(settings.t(.minRatingAll)) { viewModel.filter.minRating = 0 }
+                    ForEach(1...5, id: \.self) { star in
+                        Button("≥ \(String(repeating: "★", count: star))") {
+                            viewModel.filter.minRating = star
+                        }
                     }
                 } label: {
-                    Image(systemName: "sidebar.left")
-                        .font(.system(size: 12))
-                        .foregroundStyle(viewModel.showRollsSidebar ? DarkroomTheme.safelightAmber : DarkroomTheme.warmStone)
-                        .frame(width: 26, height: 24)
-                        .background(DarkroomTheme.cardBg, in: RoundedRectangle(cornerRadius: 6))
-                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(DarkroomTheme.hairline, lineWidth: 1))
-                }
-                .buttonStyle(.plain)
-                .help(settings.t(.toggleSidebar))
-            }
-
-            // Flag Filter Pills
-            HStack(spacing: 4) {
-                filterPill(title: "\(settings.t(.filterAll)) (\(counts.all))", filter: .all, accent: DarkroomTheme.safelightAmber)
-                filterPill(title: "\(settings.t(.filterPicked)) (\(counts.picked))", filter: .picked, accent: DarkroomTheme.pickEmerald)
-                filterPill(title: "\(settings.t(.filterUnflagged)) (\(counts.unflagged))", filter: .unflagged, accent: DarkroomTheme.warmStone)
-                filterPill(title: "\(settings.t(.filterRejected)) (\(counts.rejected))", filter: .rejected, accent: DarkroomTheme.safelightCrimson)
-            }
-
-            // Star rating filter
-            Menu {
-                Button(settings.t(.minRatingAll)) { viewModel.filter.minRating = 0 }
-                ForEach(1...5, id: \.self) { star in
-                    Button("≥ \(String(repeating: "★", count: star))") {
-                        viewModel.filter.minRating = star
+                    HStack(spacing: 4) {
+                        Image(systemName: "star.fill")
+                            .font(.system(size: 10))
+                            .foregroundStyle(viewModel.filter.minRating > 0 ? DarkroomTheme.safelightAmber : DarkroomTheme.warmStone)
+                        Text(viewModel.filter.minRating > 0 ? "≥ \(viewModel.filter.minRating)★" : settings.t(.minRatingAll))
+                            .font(.system(size: 11, weight: .medium))
+                            .lineLimit(1)
                     }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 5)
+                    .background(DarkroomTheme.cardBg)
+                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(DarkroomTheme.hairline, lineWidth: 1))
                 }
-            } label: {
-                HStack(spacing: 4) {
-                    Image(systemName: "star.fill")
-                        .font(.system(size: 10))
-                        .foregroundStyle(viewModel.filter.minRating > 0 ? DarkroomTheme.safelightAmber : DarkroomTheme.warmStone)
-                    Text(viewModel.filter.minRating > 0 ? "≥ \(viewModel.filter.minRating)★" : settings.t(.minRatingAll))
-                        .font(.system(size: 11, weight: .medium))
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+
+                // Search box
+                HStack(spacing: 6) {
+                    Image(systemName: "magnifyingglass")
+                        .font(.system(size: 11))
+                        .foregroundStyle(DarkroomTheme.warmStone)
+                    TextField(settings.t(.searchFilename), text: $viewModel.filter.searchText)
+                        .textFieldStyle(.plain)
+                        .font(.system(size: 11))
+                        .frame(width: 115)
+                    if !viewModel.filter.searchText.isEmpty {
+                        Button {
+                            viewModel.filter.searchText = ""
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .font(.system(size: 10))
+                                .foregroundStyle(DarkroomTheme.warmStone)
+                        }
+                        .buttonStyle(.plain)
+                    }
                 }
                 .padding(.horizontal, 8)
                 .padding(.vertical, 5)
                 .background(DarkroomTheme.cardBg)
                 .clipShape(RoundedRectangle(cornerRadius: 6))
                 .overlay(RoundedRectangle(cornerRadius: 6).stroke(DarkroomTheme.hairline, lineWidth: 1))
-            }
-            .menuStyle(.borderlessButton)
-            .fixedSize()
 
-            // Search box
-            HStack(spacing: 6) {
-                Image(systemName: "magnifyingglass")
-                    .font(.system(size: 11))
-                    .foregroundStyle(DarkroomTheme.warmStone)
-                TextField(settings.t(.searchFilename), text: $viewModel.filter.searchText)
-                    .textFieldStyle(.plain)
-                    .font(.system(size: 11))
-                    .frame(width: 150)
-                if !viewModel.filter.searchText.isEmpty {
+                Spacer(minLength: 8)
+
+                // Grid / Loupe toggle
+                Picker("", selection: $viewModel.isLoupeMode) {
+                    Label(settings.t(.gridView), systemImage: "square.grid.3x3").tag(false)
+                    Label(settings.t(.loupeView), systemImage: "magnifyingglass.circle").tag(true)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 152)
+                .onChange(of: viewModel.isLoupeMode) { _, newVal in
+                    if newVal, let url = viewModel.selectedItemURL {
+                        viewModel.loadLoupePreview(for: url)
+                    }
+                }
+
+                if !viewModel.isLoupeMode {
+                    Slider(value: $viewModel.gridColumnSize, in: 150...340)
+                        .frame(width: 72)
+                        .controlSize(.small)
+                }
+
+                // Clean Rejected RAWs button (3-layer safe trash)
+                if counts.rejected > 0 {
                     Button {
-                        viewModel.filter.searchText = ""
+                        viewModel.showRejectReviewSheet = true
                     } label: {
-                        Image(systemName: "xmark.circle.fill")
-                            .font(.system(size: 10))
-                            .foregroundStyle(DarkroomTheme.warmStone)
+                        HStack(spacing: 5) {
+                            Image(systemName: "trash")
+                            Text("\(settings.t(.cleanRejectedBtn)) (\(counts.rejected))")
+                                .lineLimit(1)
+                        }
+                        .font(.system(size: 11, weight: .semibold))
+                        .padding(.horizontal, 9)
+                        .padding(.vertical, 5)
+                        .background(DarkroomTheme.safelightCrimson.opacity(0.18))
+                        .foregroundStyle(DarkroomTheme.safelightCrimson)
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                        .overlay(RoundedRectangle(cornerRadius: 6).stroke(DarkroomTheme.safelightCrimson.opacity(0.45), lineWidth: 1))
                     }
                     .buttonStyle(.plain)
+                    .fixedSize()
                 }
-            }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 5)
-            .background(DarkroomTheme.cardBg)
-            .clipShape(RoundedRectangle(cornerRadius: 6))
-            .overlay(RoundedRectangle(cornerRadius: 6).stroke(DarkroomTheme.hairline, lineWidth: 1))
 
-            Spacer()
-
-            // Grid / Loupe toggle
-            Picker("", selection: $viewModel.isLoupeMode) {
-                Label(settings.t(.gridView), systemImage: "square.grid.3x3").tag(false)
-                Label(settings.t(.loupeView), systemImage: "magnifyingglass.circle").tag(true)
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .frame(width: 170)
-            .onChange(of: viewModel.isLoupeMode) { _, newVal in
-                if newVal, let url = viewModel.selectedItemURL {
-                    viewModel.loadLoupePreview(for: url)
-                }
-            }
-
-            if !viewModel.isLoupeMode {
-                Slider(value: $viewModel.gridColumnSize, in: 150...340)
-                    .frame(width: 90)
-                    .controlSize(.small)
-            }
-
-            // Clean Rejected RAWs button (3-layer safe trash)
-            if counts.rejected > 0 {
+                // Batch Print Picked button
                 Button {
-                    viewModel.showRejectReviewSheet = true
+                    viewModel.showBatchExportSheet = true
                 } label: {
                     HStack(spacing: 5) {
-                        Image(systemName: "trash")
-                        Text("\(settings.t(.cleanRejectedBtn)) (\(counts.rejected))")
+                        Image(systemName: "printer.filled.and.paper")
+                        Text("\(settings.t(.printPicked)) (\(counts.picked))")
+                            .lineLimit(1)
                     }
                     .font(.system(size: 11, weight: .semibold))
-                    .padding(.horizontal, 10)
+                    .padding(.horizontal, 9)
                     .padding(.vertical, 5)
-                    .background(DarkroomTheme.safelightCrimson.opacity(0.18))
-                    .foregroundStyle(DarkroomTheme.safelightCrimson)
+                    .background(counts.picked > 0 ? DarkroomTheme.safelightAmber : DarkroomTheme.cardBg)
+                    .foregroundStyle(counts.picked > 0 ? DarkroomTheme.obsidianBg : DarkroomTheme.warmStone)
                     .clipShape(RoundedRectangle(cornerRadius: 6))
-                    .overlay(RoundedRectangle(cornerRadius: 6).stroke(DarkroomTheme.safelightCrimson.opacity(0.45), lineWidth: 1))
                 }
                 .buttonStyle(.plain)
+                .fixedSize()
+                .disabled(counts.picked == 0)
             }
-
-            // Batch Print Picked button
-            Button {
-                viewModel.showBatchExportSheet = true
-            } label: {
-                HStack(spacing: 5) {
-                    Image(systemName: "printer.filled.and.paper")
-                    Text("\(settings.t(.printPicked)) (\(counts.picked))")
-                }
-                .font(.system(size: 11, weight: .semibold))
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .background(counts.picked > 0 ? DarkroomTheme.safelightAmber : DarkroomTheme.cardBg)
-                .foregroundStyle(counts.picked > 0 ? DarkroomTheme.obsidianBg : DarkroomTheme.warmStone)
-                .clipShape(RoundedRectangle(cornerRadius: 6))
-            }
-            .buttonStyle(.plain)
-            .disabled(counts.picked == 0)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 8)
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 8)
         .background(DarkroomTheme.panelBg)
     }
 
@@ -231,7 +238,8 @@ struct ContactSheetView: View {
         } label: {
             Text(title)
                 .font(.system(size: 11, weight: active ? .semibold : .medium))
-                .padding(.horizontal, 9)
+                .lineLimit(1)
+                .padding(.horizontal, 8)
                 .padding(.vertical, 4)
                 .background(active ? accent.opacity(0.22) : DarkroomTheme.cardBg)
                 .foregroundStyle(active ? accent : DarkroomTheme.warmStone)
@@ -242,6 +250,7 @@ struct ContactSheetView: View {
                 )
         }
         .buttonStyle(.plain)
+        .fixedSize()
     }
 
     // MARK: - Contact Sheet Grid
