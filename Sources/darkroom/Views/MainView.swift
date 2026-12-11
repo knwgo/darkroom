@@ -213,6 +213,18 @@ struct MainView: View {
                                 zoomScale: $viewModel.zoomScale,
                                 panOffset: $viewModel.panOffset,
                                 isInteractive: !viewModel.isCropping,
+                                isLoupeActive: viewModel.isOpticalLoupeActive,
+                                loupeMagnification: viewModel.loupeMagnification,
+                                onLoupeMagnificationStep: { up in
+                                    viewModel.stepLoupeMagnification(up: up)
+                                },
+                                onNavigatePhoto: { next in
+                                    if next {
+                                        viewModel.selectNextPhoto()
+                                    } else {
+                                        viewModel.selectPreviousPhoto()
+                                    }
+                                },
                                 renderVersion: viewModel.renderVersion
                             )
 
@@ -235,18 +247,6 @@ struct MainView: View {
                             }
                         }
                         .padding(12)
-
-                        // Floating Darkroom Zoom HUD
-                        if viewModel.metadata != nil && !viewModel.isCropping {
-                            VStack {
-                                Spacer()
-                                HStack {
-                                    zoomHUD
-                                    Spacer()
-                                }
-                            }
-                            .padding(14)
-                        }
 
                         if viewModel.isLoading {
                             loadingOverlay
@@ -325,10 +325,30 @@ struct MainView: View {
                             .foregroundStyle(DarkroomTheme.safelightAmber)
                     }
                 }
+
+                if viewModel.metadata != nil {
+                    Rectangle()
+                        .fill(DarkroomTheme.hairline)
+                        .frame(width: 1, height: 12)
+
+                    inlineZoomControls
+                }
             }
             .padding(.horizontal, 14)
             .padding(.vertical, 6)
             .background(DarkroomTheme.panelBg)
+        }
+        .focusable()
+        .focusEffectDisabled()
+        .onKeyPress(.leftArrow) {
+            guard !viewModel.isCropping else { return .ignored }
+            viewModel.selectPreviousPhoto()
+            return .handled
+        }
+        .onKeyPress(.rightArrow) {
+            guard !viewModel.isCropping else { return .ignored }
+            viewModel.selectNextPhoto()
+            return .handled
         }
     }
 
@@ -412,62 +432,68 @@ struct MainView: View {
         }
     }
 
-    private var zoomHUD: some View {
-        HStack(spacing: 4) {
-            Button {
-                viewModel.zoomOut()
-            } label: {
-                Image(systemName: "minus")
-                    .font(.system(size: 10, weight: .semibold))
-                    .frame(width: 22, height: 22)
+    private var inlineZoomControls: some View {
+        HStack(spacing: 6) {
+            if !viewModel.isCropping {
+                HStack(spacing: 2) {
+                    Button {
+                        viewModel.toggleOpticalLoupe()
+                    } label: {
+                        HStack(spacing: 4) {
+                            Image(systemName: "scope")
+                                .font(.system(size: 10, weight: .semibold))
+                            Text(viewModel.loupeMagnification.label)
+                                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                        }
+                        .foregroundStyle(viewModel.isOpticalLoupeActive ? DarkroomTheme.safelightAmber : DarkroomTheme.warmStone)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(
+                            viewModel.isOpticalLoupeActive ? DarkroomTheme.safelightAmber.opacity(0.14) : Color.clear,
+                            in: Capsule()
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .help(settings.t(.opticalLoupeHint))
+                    .contextMenu {
+                        ForEach(LoupeMagnification.allCases) { mag in
+                            Button(mag.label) {
+                                viewModel.loupeMagnification = mag
+                                viewModel.isOpticalLoupeActive = true
+                            }
+                        }
+                    }
+                }
             }
-            .buttonStyle(.plain)
-            .disabled(viewModel.zoomScale <= 1.01)
-            .help(settings.t(.zoomOut))
 
-            Button {
-                viewModel.toggleDetailZoom()
-            } label: {
-                Text(viewModel.zoomScale <= 1.01 ? settings.t(.zoomFit) : "\(Int((viewModel.zoomScale * 100).rounded()))%")
-                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                    .monospacedDigit()
-                    .foregroundStyle(viewModel.zoomScale > 1.01 ? DarkroomTheme.safelightAmber : DarkroomTheme.paperIvory)
-                    .frame(minWidth: 44)
+            if viewModel.zoomScale > 1.01 {
+                Button {
+                    viewModel.resetZoom()
+                } label: {
+                    Text("\(Int((viewModel.zoomScale * 100).rounded()))%")
+                        .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                        .monospacedDigit()
+                        .foregroundStyle(DarkroomTheme.safelightAmber)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1.5)
+                        .background(DarkroomTheme.safelightAmber.opacity(0.12), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .help(settings.t(.zoomReset))
             }
-            .buttonStyle(.plain)
-            .help(settings.t(.zoomReset))
-
-            Button {
-                viewModel.zoomIn()
-            } label: {
-                Image(systemName: "plus")
-                    .font(.system(size: 10, weight: .semibold))
-                    .frame(width: 22, height: 22)
-            }
-            .buttonStyle(.plain)
-            .disabled(viewModel.zoomScale >= 11.99)
-            .help(settings.t(.zoomIn))
 
             if viewModel.isUpgradingFullRes {
                 ProgressView()
                     .controlSize(.mini)
-                    .padding(.trailing, 4)
             } else if viewModel.isFullResReady && (viewModel.fullResOutputTexture != nil || viewModel.showBefore) {
                 Text("HQ")
                     .font(.system(size: 8, weight: .bold, design: .monospaced))
                     .foregroundStyle(DarkroomTheme.pickEmerald)
                     .padding(.horizontal, 5)
-                    .padding(.vertical, 2)
-                    .background(DarkroomTheme.pickEmerald.opacity(0.16), in: Capsule())
+                    .padding(.vertical, 1.5)
+                    .background(DarkroomTheme.pickEmerald.opacity(0.15), in: Capsule())
             }
         }
-        .padding(.horizontal, 7)
-        .padding(.vertical, 3.5)
-        .foregroundStyle(DarkroomTheme.paperIvory)
-        .background(.ultraThinMaterial, in: Capsule())
-        .background(Color.black.opacity(0.45), in: Capsule())
-        .overlay(Capsule().stroke(Color.white.opacity(0.10), lineWidth: 0.75))
-        .shadow(color: .black.opacity(0.55), radius: 8, y: 3)
     }
 
     private var loadingOverlay: some View {

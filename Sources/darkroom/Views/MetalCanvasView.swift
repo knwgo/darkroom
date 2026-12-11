@@ -1,6 +1,7 @@
 import SwiftUI
 import MetalKit
 import AppKit
+import QuartzCore
 import DarkroomCore
 
 final class InteractiveMTKView: MTKView {
@@ -8,12 +9,64 @@ final class InteractiveMTKView: MTKView {
     var onScrollZoom: ((CGFloat) -> Void)?
     var onPanDelta: ((CGSize) -> Void)?
     var onDoubleClick: (() -> Void)?
+    var onLoupeMove: ((CGPoint?) -> Void)?
+    var onLoupeMagnificationStep: ((Bool) -> Void)?
+    var onNavigatePhoto: ((Bool) -> Void)?
     var isInteractive: Bool = true
     var currentZoomScale: CGFloat = 1.0
+    var isLoupeActive: Bool = false
 
     private var lastDragPoint: NSPoint?
+    private var trackingArea: NSTrackingArea?
+    private var scrollAccum: CGFloat = 0
 
     override var acceptsFirstResponder: Bool { true }
+
+    override func keyDown(with event: NSEvent) {
+        guard isInteractive else {
+            super.keyDown(with: event)
+            return
+        }
+        switch event.keyCode {
+        case 123: // Left arrow
+            onNavigatePhoto?(false)
+        case 124: // Right arrow
+            onNavigatePhoto?(true)
+        default:
+            super.keyDown(with: event)
+        }
+    }
+
+    override func updateTrackingAreas() {
+        super.updateTrackingAreas()
+        if let existing = trackingArea {
+            removeTrackingArea(existing)
+        }
+        let area = NSTrackingArea(
+            rect: bounds,
+            options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
+            owner: self,
+            userInfo: nil
+        )
+        addTrackingArea(area)
+        trackingArea = area
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        guard isInteractive, isLoupeActive else { return }
+        let pt = convert(event.locationInWindow, from: nil)
+        onLoupeMove?(pt)
+    }
+
+    override func mouseMoved(with event: NSEvent) {
+        guard isInteractive, isLoupeActive else { return }
+        let pt = convert(event.locationInWindow, from: nil)
+        onLoupeMove?(pt)
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        onLoupeMove?(nil)
+    }
 
     override func magnify(with event: NSEvent) {
         guard isInteractive else { return }
@@ -28,6 +81,16 @@ final class InteractiveMTKView: MTKView {
             if abs(delta) > 0.01 {
                 let factor = 1.0 + (delta * 0.015)
                 onScrollZoom?(max(0.5, min(1.5, factor)))
+            }
+        } else if isLoupeActive && currentZoomScale <= 1.01 {
+            scrollAccum += event.scrollingDeltaY
+            let threshold: CGFloat = 14.0
+            if scrollAccum >= threshold {
+                scrollAccum = 0
+                onLoupeMagnificationStep?(true)
+            } else if scrollAccum <= -threshold {
+                scrollAccum = 0
+                onLoupeMagnificationStep?(false)
             }
         } else if currentZoomScale > 1.01 {
             onPanDelta?(CGSize(width: event.scrollingDeltaX, height: event.scrollingDeltaY))
@@ -52,13 +115,22 @@ final class InteractiveMTKView: MTKView {
     }
 
     override func mouseDragged(with event: NSEvent) {
-        guard isInteractive, currentZoomScale > 1.01, let prev = lastDragPoint else {
+        guard isInteractive else {
             super.mouseDragged(with: event)
+            return
+        }
+        if isLoupeActive {
+            let pt = convert(event.locationInWindow, from: nil)
+            onLoupeMove?(pt)
+        }
+        guard currentZoomScale > 1.01, let prev = lastDragPoint else {
+            if !isLoupeActive {
+                super.mouseDragged(with: event)
+            }
             return
         }
         let curr = convert(event.locationInWindow, from: nil)
         let dx = curr.x - prev.x
-        // AppKit NSView y increases upward; screen-space panOffset.height increases downward
         let dy = prev.y - curr.y
         lastDragPoint = curr
         onPanDelta?(CGSize(width: dx, height: dy))
@@ -76,6 +148,10 @@ struct MetalCanvasView: NSViewRepresentable {
     @Binding var zoomScale: CGFloat
     @Binding var panOffset: CGSize
     let isInteractive: Bool
+    let isLoupeActive: Bool
+    let loupeMagnification: LoupeMagnification
+    let onLoupeMagnificationStep: (Bool) -> Void
+    var onNavigatePhoto: ((Bool) -> Void)? = nil
     let renderVersion: Int
 
     func makeCoordinator() -> Coordinator {
@@ -89,8 +165,27 @@ struct MetalCanvasView: NSViewRepresentable {
         mtkView.framebufferOnly = false
         mtkView.enableSetNeedsDisplay = true
         mtkView.isPaused = true
-        mtkView.clearColor = MTLClearColor(red: 0.051, green: 0.047, blue: 0.043, alpha: 1.0)
+        mtkView.clearColor = MTLClearColor(red: 0.043, green: 0.043, blue: 0.047, alpha: 1.0)
+        mtkView.wantsLayer = true
         mtkView.delegate = context.coordinator
+
+        context.coordinator.attachBadgeLayer(to: mtkView)
+
+        mtkView.onLoupeMove = { [weak mtkView] pt in
+            context.coordinator.loupePointInView = pt
+            if let v = mtkView {
+                context.coordinator.updateBadgeLayer(in: v)
+                v.setNeedsDisplay(v.bounds)
+            }
+        }
+
+        mtkView.onLoupeMagnificationStep = { up in
+            onLoupeMagnificationStep(up)
+        }
+
+        mtkView.onNavigatePhoto = { next in
+            onNavigatePhoto?(next)
+        }
 
         mtkView.onMagnify = { [weak mtkView] factor in
             guard mtkView != nil else { return }
@@ -136,11 +231,27 @@ struct MetalCanvasView: NSViewRepresentable {
     func updateNSView(_ nsView: InteractiveMTKView, context: Context) {
         nsView.isInteractive = isInteractive
         nsView.currentZoomScale = zoomScale
+        nsView.isLoupeActive = isLoupeActive && isInteractive
 
         context.coordinator.texture = texture
         context.coordinator.isLinearSource = isLinearSource
         context.coordinator.zoomScale = zoomScale
         context.coordinator.panOffset = panOffset
+        context.coordinator.isLoupeActive = isLoupeActive && isInteractive
+        context.coordinator.loupeMagnification = loupeMagnification
+
+        if !(isLoupeActive && isInteractive) {
+            context.coordinator.loupePointInView = nil
+        } else if context.coordinator.loupePointInView == nil,
+                  let win = nsView.window {
+            let winPt = win.mouseLocationOutsideOfEventStream
+            let viewPt = nsView.convert(winPt, from: nil)
+            if nsView.bounds.contains(viewPt) {
+                context.coordinator.loupePointInView = viewPt
+            }
+        }
+
+        context.coordinator.updateBadgeLayer(in: nsView)
         nsView.setNeedsDisplay(nsView.bounds)
     }
 
@@ -150,9 +261,57 @@ struct MetalCanvasView: NSViewRepresentable {
         var isLinearSource: Bool = false
         var zoomScale: CGFloat = 1.0
         var panOffset: CGSize = .zero
+        var isLoupeActive: Bool = false
+        var loupeMagnification: LoupeMagnification = .x4
+        var loupePointInView: CGPoint?
+
+        private let loupeRadiusPt: CGFloat = 118.0
+        private var badgeLayer: CATextLayer?
 
         init(renderEngine: RenderEngine?) {
             self.renderEngine = renderEngine
+        }
+
+        func attachBadgeLayer(to view: NSView) {
+            let textLayer = CATextLayer()
+            textLayer.alignmentMode = .center
+            textLayer.font = NSFont.monospacedSystemFont(ofSize: 10, weight: .semibold)
+            textLayer.fontSize = 10
+            textLayer.foregroundColor = NSColor(red: 0.878, green: 0.588, blue: 0.259, alpha: 0.95).cgColor
+            textLayer.backgroundColor = NSColor(red: 0.078, green: 0.078, blue: 0.090, alpha: 0.92).cgColor
+            textLayer.cornerRadius = 7
+            textLayer.borderWidth = 0.75
+            textLayer.borderColor = NSColor.white.withAlphaComponent(0.10).cgColor
+            textLayer.contentsScale = NSScreen.main?.backingScaleFactor ?? 2.0
+            textLayer.isHidden = true
+            view.layer?.addSublayer(textLayer)
+            self.badgeLayer = textLayer
+        }
+
+        func updateBadgeLayer(in view: NSView) {
+            guard let badge = badgeLayer else { return }
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            defer { CATransaction.commit() }
+
+            guard isLoupeActive, let pt = loupePointInView else {
+                badge.isHidden = true
+                return
+            }
+
+            let scale = view.window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2.0
+            badge.contentsScale = scale
+            badge.string = loupeMagnification.label
+            let w: CGFloat = 30
+            let h: CGFloat = 15
+            // Position centered along the bottom barrel rim (NSView y is bottom-up)
+            badge.frame = CGRect(
+                x: pt.x - w * 0.5,
+                y: pt.y - loupeRadiusPt - h * 0.35,
+                width: w,
+                height: h
+            )
+            badge.isHidden = false
         }
 
         func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
@@ -200,15 +359,29 @@ struct MetalCanvasView: NSViewRepresentable {
                 let clampedNdcX = max(-maxOffX, min(maxOffX, rawNdcX))
                 let clampedNdcY = max(-maxOffY, min(maxOffY, rawNdcY))
 
-                var dispUniforms = DisplayUniforms(
-                    viewTransform: SIMD4<Float>(scaleX, scaleY, clampedNdcX, clampedNdcY)
+                let vt = SIMD4<Float>(scaleX, scaleY, clampedNdcX, clampedNdcY)
+                var dispUniforms = DisplayUniforms(viewTransform: vt)
+
+                let backingX = viewW / boundsW
+                let backingY = viewH / boundsH
+                let loupeActiveNow = isLoupeActive && loupePointInView != nil
+                let pt = loupePointInView ?? .zero
+                // NSView y is bottom-up; Metal fragment in.position.y is top-down
+                let centerPxX = Float(pt.x) * backingX
+                let centerPxY = (boundsH - Float(pt.y)) * backingY
+                let radiusPx = Float(loupeRadiusPt) * backingX
+
+                var fragUniforms = DisplayFragmentUniforms(
+                    flags: SIMD4<Float>(isLinearSource ? 1.0 : 0.0, 0, 0, 0),
+                    viewTransform: vt,
+                    loupe0: SIMD4<Float>(centerPxX, centerPxY, radiusPx, Float(loupeMagnification.factor)),
+                    loupe1: SIMD4<Float>(loupeActiveNow ? 1.0 : 0.0, viewW, viewH, 0)
                 )
-                var flags = SIMD4<Float>(isLinearSource ? 1.0 : 0.0, 0, 0, 0)
 
                 encoder.setRenderPipelineState(engine.displayPipeline)
                 encoder.setVertexBytes(&dispUniforms, length: MemoryLayout<DisplayUniforms>.stride, index: 0)
                 encoder.setFragmentTexture(tex, index: 0)
-                encoder.setFragmentBytes(&flags, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
+                encoder.setFragmentBytes(&fragUniforms, length: MemoryLayout<DisplayFragmentUniforms>.stride, index: 0)
                 encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
             }
 

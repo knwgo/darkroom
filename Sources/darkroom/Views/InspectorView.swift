@@ -206,7 +206,7 @@ struct InspectorView: View {
                 }
             }
 
-            DarkroomSectionCard(title: settings.t(.halation)) {
+            DarkroomSectionCard(title: settings.t(.filmAtmosphere)) {
                 DarkroomSlider(
                     title: settings.t(.halationAmount),
                     value: $viewModel.params.halation.intensity,
@@ -217,33 +217,63 @@ struct InspectorView: View {
                 )
                 if viewModel.params.halation.intensity > 0.001 {
                     let isBW = CuratedFilmCatalog.stock(for: viewModel.params.filmLUT.selectedPresetID)?.category == .blackAndWhite
-                    if !isBW {
-                        DarkroomSegmentedControl(
-                            selection: $viewModel.params.halation.mode,
-                            options: [
-                                DarkroomSegmentOption(value: HalationMode.halation, title: settings.t(.halationModeClassic)),
-                                DarkroomSegmentOption(value: HalationMode.bloom, title: settings.t(.halationModeBloom))
-                            ],
-                            accentColor: DarkroomTheme.safelightAmber,
-                            compact: true
+                    VStack(alignment: .leading, spacing: 10) {
+                        if !isBW {
+                            DarkroomSegmentedControl(
+                                selection: $viewModel.params.halation.mode,
+                                options: [
+                                    DarkroomSegmentOption(value: HalationMode.halation, title: settings.t(.halationModeClassic)),
+                                    DarkroomSegmentOption(value: HalationMode.bloom, title: settings.t(.halationModeBloom))
+                                ],
+                                accentColor: DarkroomTheme.safelightAmber,
+                                compact: true
+                            )
+                        }
+                        DarkroomSlider(
+                            title: settings.t(.halationThreshold),
+                            value: $viewModel.params.halation.threshold,
+                            range: 0.5...0.98,
+                            defaultValue: 0.80,
+                            format: "%.0f%%",
+                            multiplier: 100
+                        )
+                        DarkroomSlider(
+                            title: settings.t(.halationRadius),
+                            value: $viewModel.params.halation.radius,
+                            range: 0.5...3.0,
+                            defaultValue: 1.5,
+                            format: "%.2fx"
                         )
                     }
-                    DarkroomSlider(
-                        title: settings.t(.halationThreshold),
-                        value: $viewModel.params.halation.threshold,
-                        range: 0.5...0.98,
-                        defaultValue: 0.80,
-                        format: "%.0f%%",
-                        multiplier: 100
-                    )
-                    DarkroomSlider(
-                        title: settings.t(.halationRadius),
-                        value: $viewModel.params.halation.radius,
-                        range: 0.5...3.0,
-                        defaultValue: 1.5,
-                        format: "%.2fx"
+                    .padding(10)
+                    .background(DarkroomTheme.recessBg.opacity(0.75), in: RoundedRectangle(cornerRadius: 8))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 8)
+                            .stroke(Color.white.opacity(0.05), lineWidth: 0.75)
                     )
                 }
+
+                Rectangle()
+                    .fill(DarkroomTheme.hairline)
+                    .frame(height: 1)
+                    .padding(.vertical, 2)
+
+                DarkroomSlider(
+                    title: settings.t(.blackMist),
+                    value: $viewModel.params.mist,
+                    range: 0...1,
+                    defaultValue: 0,
+                    format: "%.0f%%",
+                    multiplier: 100
+                )
+                DarkroomSlider(
+                    title: settings.t(.filmFade),
+                    value: $viewModel.params.fade,
+                    range: 0...1,
+                    defaultValue: 0,
+                    format: "%.0f%%",
+                    multiplier: 100
+                )
             }
 
             DarkroomSectionCard(title: settings.t(.silverGrain)) {
@@ -390,7 +420,6 @@ struct InspectorView: View {
             DarkroomSectionCard(title: settings.t(.opticsSection)) {
                 DarkroomSlider(title: settings.t(.clarity), value: $viewModel.params.clarity, range: -1...1, defaultValue: 0, format: "%+.0f", multiplier: 100)
                 DarkroomSlider(title: settings.t(.sharpness), value: $viewModel.params.sharpness, range: -1...1, defaultValue: 0, format: "%+.0f", multiplier: 100)
-                DarkroomSlider(title: settings.t(.blackMist), value: $viewModel.params.mist, range: 0...1, defaultValue: 0, format: "%.0f%%", multiplier: 100)
                 DarkroomSlider(title: settings.t(.vignette), value: $viewModel.params.vignette, range: 0...1, defaultValue: 0, format: "%.0f%%", multiplier: 100)
             }
         }
@@ -402,7 +431,6 @@ struct InspectorView: View {
         VStack(alignment: .leading, spacing: 12) {
             DarkroomSectionCard(title: settings.t(.toneCurves)) {
                 CurveEditorView(curves: $viewModel.params.curves, settings: settings)
-                DarkroomSlider(title: settings.t(.filmFade), value: $viewModel.params.fade, range: 0...1, defaultValue: 0, format: "%.0f%%", multiplier: 100)
             }
 
             DarkroomSectionCard(title: settings.t(.splitToning)) {

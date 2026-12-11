@@ -25,6 +25,13 @@ public enum ShaderSource {
         float4 viewTransform; // scaleX, scaleY, offsetX, offsetY
     };
 
+    struct DisplayFragmentUniforms {
+        float4 flags;         // x: isLinearSource
+        float4 viewTransform; // scaleX, scaleY, offsetX, offsetY
+        float4 loupe0;        // centerPxX, centerPxY, radiusPx, magnification
+        float4 loupe1;        // active (0/1), drawableW, drawableH, 0
+    };
+
     struct BlindUniforms {
         float4 meta;       // seedFloat, outW, outH, isBW
         float4 leak0;      // leakIntensity, leakEdge, leakPos, leakSpread
@@ -1044,24 +1051,92 @@ public enum ShaderSource {
             float2(1.0f, 0.0f)
         };
 
-        float2 pos = positions[vid] * u.viewTransform.xy + u.viewTransform.zw;
+        // Fullscreen quad so optical loupe & shadow remain unclipped at photo edges
         VertexOut out;
-        out.position = float4(pos, 0.0f, 1.0f);
+        out.position = float4(positions[vid], 0.0f, 1.0f);
         out.texCoord = texCoords[vid];
         return out;
+    }
+
+    inline float2 ndcToPhotoUV(float2 ndc, float4 vt) {
+        float2 photoNDC = (ndc - vt.zw) / max(vt.xy, float2(1e-5f));
+        return float2(photoNDC.x * 0.5f + 0.5f, 0.5f - photoNDC.y * 0.5f);
+    }
+
+    inline float3 sampleDisplayPhoto(texture2d<float, access::sample> tex, sampler s, float2 uv, bool isLinear) {
+        if (uv.x < 0.0f || uv.x > 1.0f || uv.y < 0.0f || uv.y > 1.0f) {
+            return float3(0.043f, 0.043f, 0.047f); // #0B0B0C canvas
+        }
+        float3 c = tex.sample(s, uv).rgb;
+        if (isLinear) {
+            c = clamp(linearToSRGB(c), 0.0f, 1.0f);
+        }
+        return c;
     }
 
     fragment float4 display_fragment(
         VertexOut in [[stage_in]],
         texture2d<float, access::sample> tex [[texture(0)]],
-        constant float4& flags [[buffer(0)]] // x: isLinearSource (1 for before-preview, 0 for processed sRGB)
+        constant DisplayFragmentUniforms& u [[buffer(0)]]
     ) {
         constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
-        float4 c = tex.sample(s, in.texCoord);
-        if (flags.x > 0.5f) {
-            c.rgb = clamp(linearToSRGB(c.rgb), 0.0f, 1.0f);
+        bool isLinear = u.flags.x > 0.5f;
+        float2 drawSize = max(u.loupe1.yz, float2(1.0f));
+        float2 fragPx = in.position.xy;
+        float2 ndc = float2(
+            (fragPx.x / drawSize.x) * 2.0f - 1.0f,
+            1.0f - (fragPx.y / drawSize.y) * 2.0f
+        );
+
+        float2 photoUV = ndcToPhotoUV(ndc, u.viewTransform);
+        float3 baseCol = sampleDisplayPhoto(tex, s, photoUV, isLinear);
+
+        if (u.loupe1.x > 0.5f) {
+            float2 centerPx = u.loupe0.xy;
+            float outerR = u.loupe0.z;
+            float mag = max(u.loupe0.w, 1.0f);
+            float bezelW = max(8.0f, outerR * 0.055f);
+            float lensR = outerR - bezelW;
+            float shadowW = max(24.0f, outerR * 0.16f);
+
+            float dist = length(fragPx - centerPx);
+
+            // Soft drop shadow outside the loupe barrel
+            if (dist > outerR && dist < outerR + shadowW) {
+                float t = (dist - outerR) / shadowW;
+                float shadowAlpha = pow(1.0f - t, 2.2f) * 0.62f;
+                baseCol *= (1.0f - shadowAlpha);
+            }
+
+            // Matte anodized black-aluminum barrel ring
+            if (dist <= outerR && dist > lensR) {
+                float3 barrelCol = float3(0.078f, 0.078f, 0.090f); // #141417
+                float outerRim = smoothstep(outerR - 2.2f, outerR - 0.6f, dist) * (1.0f - smoothstep(outerR - 0.6f, outerR + 0.5f, dist));
+                barrelCol += float3(0.14f, 0.135f, 0.125f) * outerRim;
+                float innerRim = (1.0f - smoothstep(lensR, lensR + 2.0f, dist));
+                barrelCol += float3(0.18f, 0.14f, 0.09f) * innerRim;
+                float aa = 1.0f - smoothstep(outerR - 1.0f, outerR + 0.8f, dist);
+                return float4(mix(baseCol, barrelCol, aa), 1.0f);
+            }
+
+            // Optical glass interior
+            if (dist <= lensR) {
+                float2 centerNDC = float2(
+                    (centerPx.x / drawSize.x) * 2.0f - 1.0f,
+                    1.0f - (centerPx.y / drawSize.y) * 2.0f
+                );
+                float2 loupePhotoUV = ndcToPhotoUV(centerNDC, u.viewTransform);
+                float2 sampleUV = loupePhotoUV + (photoUV - loupePhotoUV) / mag;
+                float3 lensCol = sampleDisplayPhoto(tex, s, sampleUV, isLinear);
+
+                // Subtle optical edge vignette inside lens
+                float rNorm = clamp(dist / max(lensR, 1.0f), 0.0f, 1.0f);
+                lensCol *= (1.0f - 0.10f * pow(rNorm, 3.0f));
+                return float4(lensCol, 1.0f);
+            }
         }
-        return float4(c.rgb, 1.0f);
+
+        return float4(baseCol, 1.0f);
     }
     """
 }

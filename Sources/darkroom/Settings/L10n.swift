@@ -13,7 +13,7 @@ enum L10n {
         case stageEmulsion, stageDevelop, stageTone, stageEasel
         case filmStock, naturalRAW, naturalRAWDesc, importLUT, developerStrength, inputSpace
         case haldCategoryAll, haldCategoryColor, haldCategoryBW, favoritesFilter
-        case halation, halationAmount, halationThreshold, halationRadius, halationModeClassic, halationModeBloom, histogram
+        case halation, halationAmount, halationThreshold, halationRadius, halationModeClassic, halationModeBloom, filmAtmosphere, histogram
         case silverGrain, grainAmount, grainSize, grainRoughness, grainChroma
         case exposure, contrast, highlights, shadows, temperature, tint, saturation, doubleClickResetHint
         case opticsSection, clarity, sharpness, blackMist, vignette, filmFade, colorBalanceSection
@@ -34,7 +34,8 @@ enum L10n {
         case catalogSection, clearCatalogCache, cacheClearedMsg
         case grainNone, grainFine100, grainClassic400, grainCoarse800, grainMono400
         case aspectOriginal, aspectFree, aspect3x2, aspect4x3, aspect1x1, aspect4x5, aspect16x9
-        case menuWorkspace, menuDarkroom, toggleLoupeZoom
+        case menuWorkspace, menuDarkroom, toggleLoupeZoom, opticalLoupe, opticalLoupeHint
+        case lightTableBacklight, lightTableBacklightHint, lightTableShowDeveloped, lightTableShowOriginal
         case activeRollsTitle, addRoll, rescanRoll, renameRoll, finishRoll, rollOffline, rollOfflineHint, renameRollPrompt
         case cleanRejectedBtn, rejectReviewTitle, rejectReviewNotice, rescuePhoto, moveToTrashAction, confirmTrashTitle, confirmTrashBtn, allRejectedRescued, toggleSidebar
         case notice, ok, decodingRAW, noRAWsFoundInDrop
@@ -58,7 +59,13 @@ enum L10n {
         .filmstrip: ("底片条", "Filmstrip"),
         .menuWorkspace: ("工作区", "Workspace"),
         .menuDarkroom: ("暗房", "Darkroom"),
-        .toggleLoupeZoom: ("切换 300% 细节放大", "Toggle 300% Zoom"),
+        .toggleLoupeZoom: ("开关光学观片镜", "Toggle Optical Loupe"),
+        .opticalLoupe: ("观片镜", "Optical Loupe"),
+        .opticalLoupeHint: ("按 Z 开关观片镜 · 滚轮切换倍率", "Press Z to toggle Loupe · Scroll to change magnification"),
+        .lightTableBacklight: ("灯箱", "Light Table"),
+        .lightTableBacklightHint: ("开关 5000K 灯箱背光", "Toggle 5000K Light Table Backlight"),
+        .lightTableShowDeveloped: ("成片", "Developed"),
+        .lightTableShowOriginal: ("原片", "Original"),
         .activeRollsTitle: ("进行中批次", "Active Rolls"),
         .addRoll: ("导入新批次", "Add Roll"),
         .rescanRoll: ("重新扫描文件夹", "Rescan Folder"),
@@ -95,8 +102,8 @@ enum L10n {
         .filterRejected: ("废片", "Rejected"),
         .minRatingAll: ("全部星级", "All Stars"),
         .searchFilename: ("搜索文件名...", "Search filename..."),
-        .gridView: ("网格选片", "Grid"),
-        .loupeView: ("大图看片", "Loupe"),
+        .gridView: ("网格", "Grid"),
+        .loupeView: ("观片台", "Light Table"),
         .printPicked: ("批量导出精选", "Export Picked"),
         .pickAction: ("精选 (P)", "Pick (P)"),
         .rejectAction: ("废片 (X)", "Reject (X)"),
@@ -126,11 +133,12 @@ enum L10n {
         .haldCategoryBW: ("黑白", "B&W"),
         .favoritesFilter: ("收藏", "Favorites"),
         .halation: ("高光光晕", "Halation"),
-        .halationAmount: ("光晕强度", "Amount"),
+        .halationAmount: ("高光光晕", "Halation"),
         .halationThreshold: ("触发亮度", "Threshold"),
         .halationRadius: ("光晕范围", "Spread"),
         .halationModeClassic: ("红橙光晕", "Red Glow"),
         .halationModeBloom: ("原色柔光", "Soft Bloom"),
+        .filmAtmosphere: ("胶片氛围", "Film Atmosphere"),
         .histogram: ("直方图", "Histogram"),
         .silverGrain: ("胶片颗粒", "Film Grain"),
         .grainAmount: ("颗粒强度", "Amount"),

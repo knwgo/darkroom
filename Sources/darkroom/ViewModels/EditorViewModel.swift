@@ -1,6 +1,7 @@
 import Foundation
 import SwiftUI
 import Metal
+import CoreImage
 import AppKit
 import UniformTypeIdentifiers
 import DarkroomCore
@@ -10,9 +11,32 @@ enum WorkspaceMode: String, CaseIterable {
     case darkroom
 }
 
+enum LoupeMagnification: Int, CaseIterable, Identifiable {
+    case x2 = 2
+    case x4 = 4
+    case x8 = 8
+
+    var id: Int { rawValue }
+    var label: String { "\(rawValue)×" }
+    var factor: CGFloat { CGFloat(rawValue) }
+
+    func stepped(up: Bool) -> LoupeMagnification {
+        let all = Self.allCases
+        guard let idx = all.firstIndex(of: self) else { return self }
+        let next = up ? min(all.count - 1, idx + 1) : max(0, idx - 1)
+        return all[next]
+    }
+}
+
 @MainActor
 final class EditorViewModel: ObservableObject {
-    @Published var workspaceMode: WorkspaceMode = .contactSheet
+    @Published var workspaceMode: WorkspaceMode = .contactSheet {
+        didSet {
+            if workspaceMode == .contactSheet && isLoupeMode, let url = selectedItemURL {
+                loadLoupePreview(for: url)
+            }
+        }
+    }
 
     // Active Darkroom photo parameters
     @Published var params = EditParameters() {
@@ -34,6 +58,7 @@ final class EditorViewModel: ObservableObject {
         didSet {
             guard isCropping != oldValue else { return }
             if isCropping {
+                isOpticalLoupeActive = false
                 resetZoom()
                 draftCrop = CGRect(
                     x: CGFloat(params.geometry.cropX),
@@ -58,8 +83,25 @@ final class EditorViewModel: ObservableObject {
     }
     @Published var isStraightening = false
     @Published var draftCrop: CGRect = CGRect(x: 0, y: 0, width: 1, height: 1)
-    @Published var zoomScale: CGFloat = 1.0
+    @Published var zoomScale: CGFloat = 1.0 {
+        didSet {
+            if zoomScale > 1.01 && isOpticalLoupeActive {
+                isOpticalLoupeActive = false
+            }
+        }
+    }
     @Published var panOffset: CGSize = .zero
+    @Published var isOpticalLoupeActive: Bool = false {
+        didSet {
+            if isOpticalLoupeActive && zoomScale > 1.01 {
+                resetZoom()
+            }
+        }
+    }
+    @Published var loupeMagnification: LoupeMagnification = .x4
+    @Published var isLightTableLit: Bool = true
+    @Published var navigationDirection: Int = 1
+    @Published var frameTransitionToken: Int = 0
     @Published var showExportSheet = false
     @Published var showBatchExportSheet = false
     @Published var showSettingsSheet = false
@@ -73,6 +115,15 @@ final class EditorViewModel: ObservableObject {
     @Published var selectedItemURL: URL?
     @Published var thumbnails: [URL: NSImage] = [:]
     @Published var loupeImage: NSImage?
+    @Published var developedLoupeImage: NSImage?
+    @Published var isRenderingLoupeDeveloped: Bool = false
+    @Published var isLightTableShowDeveloped: Bool = true {
+        didSet {
+            if isLoupeMode, let url = selectedItemURL {
+                loadDevelopedLoupeIfNeeded(for: url)
+            }
+        }
+    }
     @Published var filter = LibraryFilter()
     @Published var gridColumnSize: CGFloat = 210
     @Published var isLoupeMode = false
@@ -98,6 +149,8 @@ final class EditorViewModel: ObservableObject {
     private(set) var fullResOutputTexture: MTLTexture?
     private var currentActiveURL: URL?
     private var thumbnailTask: Task<Void, Never>?
+    private var developedLoupeTask: Task<Void, Never>?
+    private var developedLoupeCache: [URL: (edits: EditParameters, image: NSImage)] = [:]
     private var fullResDecodeTask: Task<Void, Never>?
     private var fullResRenderTask: Task<Void, Never>?
     private var saveDebounceTask: Task<Void, Never>?
@@ -483,7 +536,7 @@ final class EditorViewModel: ObservableObject {
     func loadLoupePreview(for url: URL) {
         let loader = rawLoader
         Task.detached(priority: .userInitiated) {
-            if let cgImg = loader.loadThumbnail(from: url, maxPixelSize: 1600) {
+            if let cgImg = loader.loadThumbnail(from: url, maxPixelSize: 3200) {
                 await MainActor.run {
                     if self.selectedItemURL == url {
                         let nsImg = NSImage(cgImage: cgImg, size: NSSize(width: cgImg.width, height: cgImg.height))
@@ -492,11 +545,112 @@ final class EditorViewModel: ObservableObject {
                 }
             }
         }
+        loadDevelopedLoupeIfNeeded(for: url)
+    }
+
+    func loadDevelopedLoupeIfNeeded(for url: URL) {
+        developedLoupeTask?.cancel()
+        guard isLightTableShowDeveloped else {
+            developedLoupeImage = nil
+            isRenderingLoupeDeveloped = false
+            return
+        }
+
+        let edits = catalogStore.record(for: url).edits
+        guard edits != EditParameters() else {
+            developedLoupeImage = nil
+            isRenderingLoupeDeveloped = false
+            return
+        }
+
+        if let cached = developedLoupeCache[url], cached.edits == edits {
+            developedLoupeImage = cached.image
+            isRenderingLoupeDeveloped = false
+            return
+        }
+
+        guard let engine = renderEngine else { return }
+        let lut = resolveLUT(for: edits.filmLUT)
+        let grainPhysics = settings.grainPhysics
+        let loader = rawLoader
+
+        developedLoupeImage = nil
+        isRenderingLoupeDeveloped = true
+
+        developedLoupeTask = Task.detached(priority: .userInitiated) {
+            do {
+                let sourceTex = try loader.decodeToLinearTexture(
+                    url: url,
+                    maxLongEdge: 2048,
+                    device: engine.device,
+                    ciContext: engine.ciContext
+                )
+                if Task.isCancelled { return }
+
+                let renderedTex = try engine.render(
+                    source: sourceTex,
+                    params: edits,
+                    lut: lut,
+                    targetMaxLongEdge: 2048,
+                    grainPhysics: grainPhysics
+                )
+                if Task.isCancelled { return }
+
+                guard let srgbSpace = CGColorSpace(name: CGColorSpace.sRGB),
+                      var ciImage = CIImage(mtlTexture: renderedTex, options: [.colorSpace: srgbSpace]) else {
+                    await MainActor.run { self.isRenderingLoupeDeveloped = false }
+                    return
+                }
+                let w = CGFloat(renderedTex.width)
+                let h = CGFloat(renderedTex.height)
+                ciImage = ciImage.transformed(by: CGAffineTransform(scaleX: 1, y: -1).translatedBy(x: 0, y: -h))
+
+                let ctx = CIContext(mtlDevice: engine.device, options: [
+                    .workingColorSpace: srgbSpace,
+                    .cacheIntermediates: false
+                ])
+                guard let cgImage = ctx.createCGImage(
+                    ciImage,
+                    from: CGRect(x: 0, y: 0, width: w, height: h),
+                    format: .RGBA8,
+                    colorSpace: srgbSpace
+                ) else {
+                    await MainActor.run { self.isRenderingLoupeDeveloped = false }
+                    return
+                }
+                if Task.isCancelled { return }
+
+                let nsImgSize = NSSize(width: cgImage.width, height: cgImage.height)
+                await MainActor.run {
+                    let nsImg = NSImage(cgImage: cgImage, size: nsImgSize)
+                    if self.developedLoupeCache.count >= 24, let firstKey = self.developedLoupeCache.keys.first {
+                        self.developedLoupeCache.removeValue(forKey: firstKey)
+                    }
+                    self.developedLoupeCache[url] = (edits, nsImg)
+                    if self.selectedItemURL == url && self.isLightTableShowDeveloped {
+                        self.developedLoupeImage = nsImg
+                    }
+                    self.isRenderingLoupeDeveloped = false
+                }
+            } catch {
+                await MainActor.run {
+                    self.isRenderingLoupeDeveloped = false
+                }
+            }
+        }
     }
 
     // MARK: - Selection & Culling
 
     func selectItem(_ url: URL) {
+        if let oldURL = selectedItemURL, oldURL != url {
+            let list = filteredItems
+            if let oldIdx = list.firstIndex(where: { $0.url == oldURL }),
+               let newIdx = list.firstIndex(where: { $0.url == url }) {
+                navigationDirection = newIdx >= oldIdx ? 1 : -1
+                frameTransitionToken &+= 1
+            }
+        }
         selectedItemURL = url
         if isLoupeMode {
             loadLoupePreview(for: url)
@@ -561,7 +715,21 @@ final class EditorViewModel: ObservableObject {
 
     // MARK: - Darkroom Loading & Processing
 
+    func openInLightTable(_ url: URL) {
+        selectItem(url)
+        isLoupeMode = true
+        loadLoupePreview(for: url)
+    }
+
     func openInDarkroom(_ url: URL) {
+        if let oldURL = selectedItemURL, oldURL != url {
+            let list = filteredItems
+            if let oldIdx = list.firstIndex(where: { $0.url == oldURL }),
+               let newIdx = list.firstIndex(where: { $0.url == url }) {
+                navigationDirection = newIdx >= oldIdx ? 1 : -1
+                frameTransitionToken &+= 1
+            }
+        }
         selectedItemURL = url
         workspaceMode = .darkroom
         loadRAWIntoDarkroom(url: url)
@@ -856,8 +1024,19 @@ final class EditorViewModel: ObservableObject {
         }
     }
 
+    func toggleOpticalLoupe() {
+        guard !isCropping else { return }
+        isOpticalLoupeActive.toggle()
+    }
+
+    func stepLoupeMagnification(up: Bool) {
+        loupeMagnification = loupeMagnification.stepped(up: up)
+    }
+
     func clearCatalogCache() {
         catalogStore.clearCache()
+        developedLoupeCache.removeAll()
+        developedLoupeImage = nil
         for i in libraryItems.indices {
             libraryItems[i].flag = .unflagged
             libraryItems[i].rating = 0

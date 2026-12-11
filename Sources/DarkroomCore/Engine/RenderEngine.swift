@@ -50,6 +50,25 @@ public struct DisplayUniforms {
     }
 }
 
+public struct DisplayFragmentUniforms {
+    public var flags: SIMD4<Float>         // x: isLinearSource
+    public var viewTransform: SIMD4<Float> // scaleX, scaleY, offsetX, offsetY
+    public var loupe0: SIMD4<Float>        // centerPxX, centerPxY, radiusPx, magnification
+    public var loupe1: SIMD4<Float>        // active (0/1), drawableW, drawableH, 0
+
+    public init(
+        flags: SIMD4<Float>,
+        viewTransform: SIMD4<Float>,
+        loupe0: SIMD4<Float>,
+        loupe1: SIMD4<Float>
+    ) {
+        self.flags = flags
+        self.viewTransform = viewTransform
+        self.loupe0 = loupe0
+        self.loupe1 = loupe1
+    }
+}
+
 public struct BlindUniforms {
     public var meta: SIMD4<Float>
     public var leak0: SIMD4<Float>

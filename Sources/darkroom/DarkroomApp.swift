@@ -158,10 +158,10 @@ struct DarkroomApp: App {
                 .disabled(viewModel.metadata == nil)
 
                 Button(settings.t(.toggleLoupeZoom)) {
-                    viewModel.toggleDetailZoom()
+                    viewModel.toggleOpticalLoupe()
                 }
                 .keyboardShortcut("z", modifiers: [])
-                .disabled(viewModel.metadata == nil)
+                .disabled(viewModel.metadata == nil && !(viewModel.workspaceMode == .contactSheet && viewModel.isLoupeMode))
 
                 Divider()
 
