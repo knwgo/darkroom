@@ -3,6 +3,8 @@
   <h1>darkroom</h1>
   <p><strong>English</strong> | <a href="README_ZH.md">简体中文</a></p>
   <p>A native macOS film darkroom for camera RAW photography — combining lightweight culling, film color &amp; optical developing, and analog-inspired JPEG printing.</p>
+  <br />
+  <img src="docs/screenshots/darkroom.jpg" width="840" alt="darkroom workspace" />
 </div>
 
 ---
@@ -12,6 +14,10 @@
 ### 5000K Light Table & Optical Loupe
 - **35mm Slide Light Table**: Switch to Light Table mode to inspect frames on a soft 5000K backlit surface with perforated 35mm film borders and edge numbering — automatically rotating for portrait shots, with one-click backlight toggle and Developed / Original preview for edited RAWs.
 - **Optical Loupe (`2× / 4× / 8×`)**: Inspect focus, halation, and silver halide grain with a movable circular loupe in both Light Table and Darkroom without losing sight of the full frame.
+
+<p align="center">
+  <img src="docs/screenshots/light-table.jpg" width="820" alt="5000K 35mm Light Table" />
+</p>
 
 ### 46 Built-In Classic Film Stocks
 Includes 46 curated color negative, slide, instant, and monochrome stocks across Kodak, Fuji, Ilford, Agfa, Polaroid, Rollei, and Lomography, with favorites filtering and adjustable film strength.
@@ -24,6 +30,10 @@ Built for camera RAW files (`NEF`, `ARW`, `CR2/CR3`, `RAF`, `DNG`, etc.), crafte
 
 ### Analog Lab Print
 An optional, unrepeatable export mode with no live preview. Each print randomly combines light leaks, microscopic dust, organic fibers, uneven development, and transport scratches, stamped with its own edition number in EXIF.
+
+<p align="center">
+  <img src="docs/screenshots/analog-print.jpg" width="460" alt="Analog Lab Print result" />
+</p>
 
 ### Lightweight Culling & Export
 - **Active Rolls**: Import a folder as a working batch that remembers your progress across launches, and remove it cleanly once archived.
