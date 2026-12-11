@@ -1,63 +1,63 @@
 <div align="center">
   <img src="Sources/darkroom/Resources/AppIcon.png" width="128" height="128" alt="darkroom icon" />
   <h1>darkroom</h1>
-  <p><strong>English</strong> | <a href="README_ZH.md">简体中文</a></p>
-  <p>A native macOS film darkroom for camera RAW photography — combining lightweight culling, film color &amp; optical developing, and analog-inspired JPEG printing.</p>
+  <p><strong>简体中文</strong> | <a href="README_EN.md">English</a></p>
+  <p>原生 macOS 胶片暗房应用，专为相机 RAW 原片提供选片、胶片调色与冲印导出体验。</p>
   <br />
-  <img src="docs/screenshots/darkroom.jpg" width="840" alt="darkroom workspace" />
+  <img src="docs/screenshots/darkroom.jpg" width="840" alt="darkroom 暗房主界面" />
 </div>
 
 ---
 
-## Download & Install
+## 下载与安装
 
-1. Download the latest `darkroom-v*-macos-arm64.zip` from [**GitHub Releases**](https://github.com/knwgo/darkroom/releases/latest).
-2. Unzip it and drag `darkroom.app` into your `/Applications` folder.
+1. 前往 [**GitHub Releases**](https://github.com/knwgo/darkroom/releases/latest) 下载最新的 `darkroom-v*-macos-arm64.zip`。
+2. 解压后将 `darkroom.app` 拖入「应用程序（Applications）」文件夹。
 
 > [!IMPORTANT]
-> **First-Time Launch on macOS**: Because the app is not yet notarized with an Apple Developer certificate, macOS may say `"darkroom.app is damaged"` or `"cannot be verified"`. Open the **Terminal** app, paste this command, press **Return**, and then open `darkroom.app` normally:
+> **首次打开必看**：应用暂未购买 Apple 开发者公证，双击打开时 macOS 可能会提示<strong>「已损坏，无法打开」</strong>或<strong>「无法验证开发者」</strong>。打开系统自带的<strong>「终端（Terminal）」</strong>，复制粘贴下面这行命令并按回车，即可正常打开使用：
 > ```bash
 > xattr -cr /Applications/darkroom.app
 > ```
 
 ---
 
-## Highlights
+## 核心特色
 
-### 5000K Light Table & Optical Loupe
-- **35mm Slide Light Table**: Switch to Light Table mode to inspect frames on a soft 5000K backlit surface with perforated 35mm film borders and edge numbering — automatically rotating for portrait shots, with one-click backlight toggle and Developed / Original preview for edited RAWs.
-- **Optical Loupe (`2× / 4× / 8×`)**: Inspect focus, halation, and silver halide grain with a movable circular loupe in both Light Table and Darkroom without losing sight of the full frame.
-
-<p align="center">
-  <img src="docs/screenshots/light-table.jpg" width="820" alt="5000K 35mm Light Table" />
-</p>
-
-### 46 Built-In Classic Film Stocks
-Includes 46 curated color negative, slide, instant, and monochrome stocks across Kodak, Fuji, Ilford, Agfa, Polaroid, Rollei, and Lomography, with favorites filtering and adjustable film strength.
-
-### Film Atmosphere, Physical Grain & Darkroom Optics
-Built for camera RAW files (`NEF`, `ARW`, `CR2/CR3`, `RAF`, `DNG`, etc.), crafted around authentic analog texture:
-- **Film Atmosphere**: **Black Mist** optical veil, **Film Fade** shadow toe lift, and **Highlight Halation** (Red Glow / Soft Bloom / automatic B&W Silver).
-- **Physical Silver Halide Grain**: Discrete crystal-cluster grain across ISO-graded profiles, with independently toggleable physical simulations — multi-layer RGB color dye clouds, natural tone-density grain curve, optical micro-softening (MTF), and shadow/exposure push grain boost.
-- **Darkroom Color & Optics**: Exposure, Contrast, HDR Highlights & Shadows recovery, CMY Dichroic Color Head & Temp/Tint modes, RGB Tone Curves, Split Toning, Clarity, Sharpness & Vintage De-sharpening, and Lens Vignette.
-
-### Analog Lab Print
-An optional, unrepeatable export mode with no live preview. Each print randomly combines light leaks, microscopic dust, organic fibers, uneven development, and transport scratches, stamped with its own edition number in EXIF.
+### 5000K 观片台与光学观片镜
+- **反转片观片台**：切换到「观片台」即点亮低眩光 5000K 背光灯箱，以带透光齿孔与片边编号的单帧 35mm 反转片形式看图，竖构图自动旋转为竖向底片；支持随时开关灯箱背光，以及一键对照暗房成片与原片。
+- **光学观片镜（`2× / 4× / 8×`）**：观片台与暗房画布均支持呼出圆形光学观片镜，在不丢失整张构图全貌的前提下随光标查看合焦锐度、高光光晕与银盐颗粒。
 
 <p align="center">
-  <img src="docs/screenshots/analog-print.jpg" width="460" alt="Analog Lab Print result" />
+  <img src="docs/screenshots/light-table.jpg" width="820" alt="5000K 反转片观片台" />
 </p>
 
-### Lightweight Culling & Export
-- **Active Rolls**: Import a folder as a working batch that remembers your progress across launches, and remove it cleanly once archived.
-- **Safe Reject Cleanup & Print Status**: Track Picks, Stars, and `Ready to Print` / `Printed` status. Rejected RAWs go through a thumbnail review (with one-click rescue) and are moved strictly to the macOS Trash.
-- **Framing & Smart Export**: Classic film aspect-ratio cropping, 90° rotation, 3×3 straighten calibration grid, configurable default export folder, overwrite/suffix handling, quality-first MB size limits, and optional second-copy export (`_4k` / `_2048px` / `_1200px`).
+### 46 款内置经典胶片
+内置 Kodak、Fuji、Ilford、Agfa、Polaroid、Rollei、Lomography 七个品牌共 46 款经典胶片风格，涵盖彩色负片、反转片、一次成像与纯银盐黑白卷，支持收藏筛选与胶片浓度调节。
+
+### 胶片氛围、物理颗粒与暗房光学
+面向主流相机 RAW 格式（NEF、ARW、CR2/CR3、RAF、DNG 等），围绕真实的胶片光学与质感打造：
+- **胶片氛围**：**黑柔氛围**柔光晕染、**胶片灰雾**柔和抬升暗部，以及**高光光晕**（红橙光晕 / 原色柔光 / 黑白银盐自动适配）。
+- **多维物理胶片颗粒**：离散银盐晶粒结构配合多档位感光度预设，支持在设置中独立控制多项物理模拟——红绿蓝分层彩色颗粒、亮暗部真实颗粒分布、胶片光学微柔化（MTF）以及提亮暗部/过曝迫冲增强颗粒。
+- **暗房显影与镜头质感**：曝光、对比度、高光与阴影细节恢复、暗房 CMY 滤色头与色温/色调双模式、RGB 影调曲线、高光暗部染色、清晰度、锐度与复古去锐化、光学暗角。
+
+### 模拟真实冲印
+导出时可开启「模拟真实冲印」，无预览且每次不可复刻。成片会在导出时随机结合漏光、微尘、微纤维、显影不均与过片划痕，并为每张成片写入专属编号，还原暗房手工冲印的偶然性与独特性。
+
+<p align="center">
+  <img src="docs/screenshots/analog-print.jpg" width="460" alt="模拟真实冲印成片效果" />
+</p>
+
+### 轻量化选片与导出
+- **批次管理**：导入照片文件夹即建立一个工作批次，自动记忆进度与状态，处理归档后可随时移出工作台。
+- **状态与安全清废**：支持精选、星级与「待冲印 / 已冲印」状态标记；清理废片前提供缩略图复核与单张捞回，确认后仅移入 macOS 系统废纸篓。
+- **构图与导出**：提供经典画幅裁剪、90° 旋转与水平校准九宫格；导出支持默认目录、同名文件处理策略、画质优先的体积上限（MB），以及同时附带导出小尺寸副本（`_4k` / `_2048px` / `_1200px`）。
 
 ---
 
-## Tech Stack & Build
+## 技术栈与构建
 
-Built natively for macOS 14.0+ with **Swift**, **SwiftUI**, **Metal**, and **Core Image**, with zero third-party runtime dependencies.
+使用 **Swift**、**SwiftUI**、**Metal** 与 **Core Image** 原生构建，无第三方运行时依赖，支持 macOS 14.0+。
 
 ```bash
 git clone https://github.com/knwgo/darkroom.git
@@ -68,7 +68,7 @@ open darkroom.app
 
 ---
 
-## License & Credits
+## 开源协议与致谢
 
-- **Source Code**: [MIT License](LICENSE)
-- **Bundled Film Profiles**: Derived from the **RawTherapee Film Simulation Collection (2015-09-20)** under **CC BY-SA 4.0** (Pat David, Pavlov Dmitry, Michael Ezra). See [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) for full attribution and trademark disclaimer.
+- **软件源码**：[MIT License](LICENSE)
+- **内置胶片风格数据**：基于 **RawTherapee Film Simulation Collection (2015-09-20)** 制作，遵循 **CC BY-SA 4.0** 协议（原作者：Pat David、Pavlov Dmitry、Michael Ezra）。完整署名与商标说明见 [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md)。
