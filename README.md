@@ -9,13 +9,18 @@
 
 ## Highlights
 
+### 5000K Light Table & Optical Loupe
+- **35mm Slide Light Table**: Switch to Light Table mode to inspect frames on a soft 5000K backlit surface with perforated 35mm film borders and edge numbering — automatically rotating for portrait shots, with one-click backlight toggle and Developed / Original preview for edited RAWs.
+- **Optical Loupe (`2× / 4× / 8×`)**: Inspect focus, halation, and silver halide grain with a movable circular loupe in both Light Table and Darkroom without losing sight of the full frame.
+
 ### 46 Built-In Classic Film Stocks
 Includes 46 curated color negative, slide, instant, and monochrome stocks across Kodak, Fuji, Ilford, Agfa, Polaroid, Rollei, and Lomography, with favorites filtering and adjustable film strength.
 
-### Darkroom Color & Optical Controls
-Built for camera RAW files (`NEF`, `ARW`, `CR2/CR3`, `RAF`, `DNG`, etc.):
-- **Light & Color**: Exposure, Contrast, Highlights & Shadows recovery, CMY Dichroic Color Head & Temp/Tint modes, Saturation, RGB Tone Curves, Film Fade, and Split Toning.
-- **Optics & Grain**: Highlight Halation (Red Glow / Soft Bloom / B&W Silver), Black Mist, Clarity, Sharpness & De-sharpening, Lens Vignette, and ISO-graded Film Grain with customizable grain physics in Settings (`⌘,`).
+### Film Atmosphere, Physical Grain & Darkroom Optics
+Built for camera RAW files (`NEF`, `ARW`, `CR2/CR3`, `RAF`, `DNG`, etc.), crafted around authentic analog texture:
+- **Film Atmosphere**: **Black Mist** optical veil, **Film Fade** shadow toe lift, and **Highlight Halation** (Red Glow / Soft Bloom / automatic B&W Silver).
+- **Physical Silver Halide Grain**: Discrete crystal-cluster grain across ISO-graded profiles, with independently toggleable physical simulations — multi-layer RGB color dye clouds, natural tone-density grain curve, optical micro-softening (MTF), and shadow/exposure push grain boost.
+- **Darkroom Color & Optics**: Exposure, Contrast, HDR Highlights & Shadows recovery, CMY Dichroic Color Head & Temp/Tint modes, RGB Tone Curves, Split Toning, Clarity, Sharpness & Vintage De-sharpening, and Lens Vignette.
 
 ### Analog Lab Print
 An optional, unrepeatable export mode with no live preview. Each print randomly combines light leaks, microscopic dust, organic fibers, uneven development, and transport scratches, stamped with its own edition number in EXIF.
