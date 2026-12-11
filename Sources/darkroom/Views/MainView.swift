@@ -48,10 +48,7 @@ struct MainView: View {
             return true
         }
         .sheet(isPresented: $viewModel.showExportSheet) {
-            ExportSheetView(viewModel: viewModel, settings: settings, isBatchMode: false)
-        }
-        .sheet(isPresented: $viewModel.showBatchExportSheet) {
-            ExportSheetView(viewModel: viewModel, settings: settings, isBatchMode: true)
+            ExportSheetView(viewModel: viewModel, settings: settings)
         }
         .sheet(isPresented: $viewModel.showSettingsSheet) {
             SettingsView(settings: settings, viewModel: viewModel)
@@ -118,8 +115,8 @@ struct MainView: View {
                 DarkroomSegmentedControl(
                     selection: workspaceModeBinding,
                     options: [
-                        DarkroomSegmentOption(value: WorkspaceMode.contactSheet, title: settings.t(.contactSheet), icon: "square.grid.3x3"),
-                        DarkroomSegmentOption(value: WorkspaceMode.darkroom, title: settings.t(.darkroom), icon: "wand.and.stars")
+                        DarkroomSegmentOption(value: WorkspaceMode.contactSheet, title: settings.t(.contactSheet), icon: "light.panel"),
+                        DarkroomSegmentOption(value: WorkspaceMode.darkroom, title: settings.t(.darkroom), icon: "camera.filters")
                     ],
                     accentColor: DarkroomTheme.safelightAmber,
                     compact: true
@@ -440,7 +437,7 @@ struct MainView: View {
                         viewModel.toggleOpticalLoupe()
                     } label: {
                         HStack(spacing: 4) {
-                            Image(systemName: "scope")
+                            Image(systemName: "magnifyingglass")
                                 .font(.system(size: 10, weight: .semibold))
                             Text(viewModel.loupeMagnification.label)
                                 .font(.system(size: 10, weight: .semibold, design: .monospaced))

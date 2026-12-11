@@ -7,7 +7,7 @@ enum L10n {
         case zoomFit, zoomIn, zoomOut, zoomReset
         case emptyTitle, emptySubtitle, openFolderBtn, openSingleRAWBtn
         case filterAll, filterPicked, filterUnflagged, filterRejected
-        case minRatingAll, searchFilename, gridView, loupeView, printPicked
+        case minRatingAll, searchFilename, gridView, loupeView
         case pickAction, rejectAction, unflagAction, openInDarkroom, editedBadge, printedBadge
         case noMatchingFrames, cullingShortcutsHint
         case stageEmulsion, stageDevelop, stageTone, stageEasel
@@ -20,8 +20,8 @@ enum L10n {
         case colorBalanceModeCMY, colorBalanceModeTempTint, filterC, filterM, filterY
         case toneCurves, curveHint, splitToning, shadowTint, highlightTint, hue, balance
         case rotateCCW, rotateCW, straighten, filmFormat, cropFrame, doneCrop
-        case printOrderTitle, printBatchTitle, resolution, outputDimensions, colorSpace, jpegQuality
-        case preserveEXIF, stripGPS, cancel, exportAction, exportBatchAction, exportingProgress, done
+        case printOrderTitle, resolution, outputDimensions, colorSpace, jpegQuality
+        case preserveEXIF, stripGPS, cancel, exportAction, exportingProgress, done
         case oneOfOneToggle, oneOfOneSubtitle, bathDeveloping, bathStop, bathFixing, bathReady, showInFinder, editionStamp
         case grainPhysicsSection, physicsNPS, physicsCrowded, physicsMTF, physicsPush
         case settingsTitle, languageLabel, appearanceSection
@@ -47,7 +47,7 @@ enum L10n {
     }
 
     private static let translations: [Key: (String, String)] = [
-        .contactSheet: ("选片台", "Light Table"),
+        .contactSheet: ("观片台", "Light Table"),
         .darkroom: ("暗房冲洗", "Darkroom"),
         .openFolder: ("打开文件夹...", "Open Folder..."),
         .openRAW: ("打开 RAW...", "Open RAW..."),
@@ -98,13 +98,12 @@ enum L10n {
 
         .filterAll: ("全部", "All"),
         .filterPicked: ("精选", "Picked"),
-        .filterUnflagged: ("未标", "Unflagged"),
+        .filterUnflagged: ("未标记", "Unflagged"),
         .filterRejected: ("废片", "Rejected"),
         .minRatingAll: ("全部星级", "All Stars"),
         .searchFilename: ("搜索文件名...", "Search filename..."),
         .gridView: ("网格", "Grid"),
-        .loupeView: ("观片台", "Light Table"),
-        .printPicked: ("批量导出精选", "Export Picked"),
+        .loupeView: ("灯箱", "Slide"),
         .pickAction: ("精选 (P)", "Pick (P)"),
         .rejectAction: ("废片 (X)", "Reject (X)"),
         .unflagAction: ("取消标记 (U)", "Unflag (U)"),
@@ -195,7 +194,6 @@ enum L10n {
         .aspect16x9: ("16:9 · 宽画幅", "16:9 · Wide"),
 
         .printOrderTitle: ("冲印导出", "Print & Export"),
-        .printBatchTitle: ("批量导出精选照片", "Batch Export Picked"),
         .resolution: ("导出尺寸", "Resolution"),
         .outputDimensions: ("预计分辨率", "Output Size"),
         .colorSpace: ("色彩空间", "Color Space"),
@@ -204,7 +202,6 @@ enum L10n {
         .stripGPS: ("清除拍摄地点 (GPS)", "Remove Location (GPS)"),
         .cancel: ("取消", "Cancel"),
         .exportAction: ("导出照片...", "Export JPEG..."),
-        .exportBatchAction: ("选择文件夹并导出...", "Choose Folder & Export..."),
         .exportingProgress: ("正在冲印导出...", "Developing & exporting..."),
         .done: ("完成", "Done"),
         .oneOfOneToggle: ("模拟真实冲印", "Analog Lab Print"),

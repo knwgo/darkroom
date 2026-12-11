@@ -6,7 +6,6 @@ import DarkroomCore
 struct ExportSheetView: View {
     @ObservedObject var viewModel: EditorViewModel
     @ObservedObject var settings: AppSettings
-    let isBatchMode: Bool
     @Environment(\.dismiss) private var dismiss
 
     @State private var presetSelection: ExportResolutionOption = .webHD
@@ -83,10 +82,10 @@ struct ExportSheetView: View {
     private var exportFormView: some View {
         VStack(alignment: .leading, spacing: 16) {
             HStack {
-                Image(systemName: isBatchMode ? "printer.filled.and.paper" : "photo.artframe")
+                Image(systemName: "photo.artframe")
                     .font(.title2)
                     .foregroundStyle(DarkroomTheme.safelightAmber)
-                Text(isBatchMode ? "\(settings.t(.printBatchTitle)) (\(viewModel.pickedItems.count))" : settings.t(.printOrderTitle))
+                Text(settings.t(.printOrderTitle))
                     .font(.title3.bold())
                     .foregroundStyle(DarkroomTheme.paperIvory)
                 Spacer()
@@ -149,7 +148,7 @@ struct ExportSheetView: View {
                     }
                 }
 
-                if !isBatchMode && viewModel.metadata != nil {
+                if viewModel.metadata != nil {
                     HStack {
                         Text(settings.t(.outputDimensions))
                         Spacer()
@@ -265,17 +264,13 @@ struct ExportSheetView: View {
                 .disabled(isBathAnimating)
 
                 Button {
-                    if isBatchMode {
-                        startBatchExport()
-                    } else {
-                        startSingleExport()
-                    }
+                    startSingleExport()
                 } label: {
-                    Text(isBatchMode ? settings.t(.exportBatchAction) : settings.t(.exportAction))
+                    Text(settings.t(.exportAction))
                 }
                 .buttonStyle(.borderedProminent)
                 .tint(DarkroomTheme.safelightAmber)
-                .disabled(viewModel.isExporting || isBathAnimating || (isBatchMode ? viewModel.pickedItems.isEmpty : viewModel.metadata == nil))
+                .disabled(viewModel.isExporting || isBathAnimating || viewModel.metadata == nil)
             }
         }
     }
@@ -479,35 +474,6 @@ struct ExportSheetView: View {
                 case .failure(let err):
                     exportStatus = err.localizedDescription
                 }
-            }
-        }
-    }
-
-    private func startBatchExport() {
-        let folderURL: URL
-        var isDir: ObjCBool = false
-        if !exportFolderPath.isEmpty,
-           FileManager.default.fileExists(atPath: exportFolderPath, isDirectory: &isDir),
-           isDir.boolValue {
-            folderURL = URL(fileURLWithPath: exportFolderPath)
-        } else {
-            let panel = NSOpenPanel()
-            panel.title = settings.t(.exportBatchAction)
-            panel.canChooseDirectories = true
-            panel.canChooseFiles = false
-            panel.canCreateDirectories = true
-            guard panel.runModal() == .OK, let url = panel.url else { return }
-            folderURL = url
-        }
-
-        let spec = buildExportSpec()
-        exportStatus = settings.t(.exportingProgress)
-        viewModel.exportBatchPicked(spec: spec, toFolder: folderURL) { result in
-            switch result {
-            case .success:
-                dismiss()
-            case .failure(let err):
-                exportStatus = err.localizedDescription
             }
         }
     }

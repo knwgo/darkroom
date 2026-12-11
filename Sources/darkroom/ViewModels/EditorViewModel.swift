@@ -100,10 +100,10 @@ final class EditorViewModel: ObservableObject {
     }
     @Published var loupeMagnification: LoupeMagnification = .x4
     @Published var isLightTableLit: Bool = true
+    @Published var captureDates: [URL: String] = [:]
     @Published var navigationDirection: Int = 1
     @Published var frameTransitionToken: Int = 0
     @Published var showExportSheet = false
-    @Published var showBatchExportSheet = false
     @Published var showSettingsSheet = false
     @Published var histogram: HistogramData?
     @Published var isUpgradingFullRes = false
@@ -115,7 +115,9 @@ final class EditorViewModel: ObservableObject {
     @Published var selectedItemURL: URL?
     @Published var thumbnails: [URL: NSImage] = [:]
     @Published var loupeImage: NSImage?
+    @Published var loupeImageURL: URL?
     @Published var developedLoupeImage: NSImage?
+    @Published var developedLoupeImageURL: URL?
     @Published var isRenderingLoupeDeveloped: Bool = false
     @Published var isLightTableShowDeveloped: Bool = true {
         didSet {
@@ -124,9 +126,30 @@ final class EditorViewModel: ObservableObject {
             }
         }
     }
-    @Published var filter = LibraryFilter()
+    @Published var filter = LibraryFilter() {
+        didSet {
+            let items = filteredItems
+            let needsReselect = filter.flagFilter != oldValue.flagFilter
+                || selectedItemURL == nil
+                || !items.contains(where: { $0.url == selectedItemURL })
+            if needsReselect {
+                let firstURL = items.first?.url
+                selectedItemURL = firstURL
+                if isLoupeMode {
+                    if let firstURL {
+                        loadLoupePreview(for: firstURL)
+                    } else {
+                        loupeImage = nil
+                        loupeImageURL = nil
+                        developedLoupeImage = nil
+                        developedLoupeImageURL = nil
+                    }
+                }
+            }
+        }
+    }
     @Published var gridColumnSize: CGFloat = 210
-    @Published var isLoupeMode = false
+    @Published var isLoupeMode = true
 
     // Active Rolls Workbench & Safe Reject Trash
     @Published var rolls: [FilmRoll] = []
@@ -149,6 +172,7 @@ final class EditorViewModel: ObservableObject {
     private(set) var fullResOutputTexture: MTLTexture?
     private var currentActiveURL: URL?
     private var thumbnailTask: Task<Void, Never>?
+    private var loupePreviewTask: Task<Void, Never>?
     private var developedLoupeTask: Task<Void, Never>?
     private var developedLoupeCache: [URL: (edits: EditParameters, image: NSImage)] = [:]
     private var fullResDecodeTask: Task<Void, Never>?
@@ -158,10 +182,6 @@ final class EditorViewModel: ObservableObject {
 
     var filteredItems: [FilmFrame] {
         libraryItems.filter { filter.matches($0) }
-    }
-
-    var pickedItems: [FilmFrame] {
-        libraryItems.filter { $0.flag == .picked }
     }
 
     var rejectedItems: [FilmFrame] {
@@ -482,6 +502,9 @@ final class EditorViewModel: ObservableObject {
             if let sel = selectedItemURL, trashedSet.contains(sel) {
                 selectedItemURL = libraryItems.first?.url
                 loupeImage = nil
+                if isLoupeMode, let firstURL = selectedItemURL {
+                    loadLoupePreview(for: firstURL)
+                }
             }
             if let active = currentActiveURL, trashedSet.contains(active) {
                 currentActiveURL = nil
@@ -533,15 +556,38 @@ final class EditorViewModel: ObservableObject {
         }
     }
 
+    func appliedFilmStock(for url: URL) -> CuratedFilmStock? {
+        let presetID = catalogStore.record(for: url).edits.filmLUT.selectedPresetID
+        return CuratedFilmCatalog.stock(for: presetID)
+    }
+
     func loadLoupePreview(for url: URL) {
+        loupePreviewTask?.cancel()
+        if loupeImageURL != url {
+            loupeImage = nil
+            loupeImageURL = nil
+        }
+
         let loader = rawLoader
-        Task.detached(priority: .userInitiated) {
-            if let cgImg = loader.loadThumbnail(from: url, maxPixelSize: 3200) {
-                await MainActor.run {
-                    if self.selectedItemURL == url {
-                        let nsImg = NSImage(cgImage: cgImg, size: NSSize(width: cgImg.width, height: cgImg.height))
-                        self.loupeImage = nsImg
-                    }
+        let needsCaptureDate = captureDates[url] == nil
+        loupePreviewTask = Task.detached(priority: .userInitiated) {
+            // Brief debounce so holding arrow keys skips intermediate 3200px decodes
+            try? await Task.sleep(nanoseconds: 35_000_000)
+            if Task.isCancelled { return }
+
+            let cgImg = loader.loadThumbnail(from: url, maxPixelSize: 3200)
+            if Task.isCancelled { return }
+            let captureDate = needsCaptureDate ? loader.loadCaptureDateString(from: url) : nil
+            if Task.isCancelled { return }
+
+            await MainActor.run {
+                if let captureDate {
+                    self.captureDates[url] = captureDate
+                }
+                if self.selectedItemURL == url, let cgImg {
+                    let nsImg = NSImage(cgImage: cgImg, size: NSSize(width: cgImg.width, height: cgImg.height))
+                    self.loupeImage = nsImg
+                    self.loupeImageURL = url
                 }
             }
         }
@@ -552,6 +598,7 @@ final class EditorViewModel: ObservableObject {
         developedLoupeTask?.cancel()
         guard isLightTableShowDeveloped else {
             developedLoupeImage = nil
+            developedLoupeImageURL = nil
             isRenderingLoupeDeveloped = false
             return
         }
@@ -559,12 +606,14 @@ final class EditorViewModel: ObservableObject {
         let edits = catalogStore.record(for: url).edits
         guard edits != EditParameters() else {
             developedLoupeImage = nil
+            developedLoupeImageURL = nil
             isRenderingLoupeDeveloped = false
             return
         }
 
         if let cached = developedLoupeCache[url], cached.edits == edits {
             developedLoupeImage = cached.image
+            developedLoupeImageURL = url
             isRenderingLoupeDeveloped = false
             return
         }
@@ -575,10 +624,14 @@ final class EditorViewModel: ObservableObject {
         let loader = rawLoader
 
         developedLoupeImage = nil
+        developedLoupeImageURL = nil
         isRenderingLoupeDeveloped = true
 
         developedLoupeTask = Task.detached(priority: .userInitiated) {
             do {
+                try? await Task.sleep(nanoseconds: 35_000_000)
+                if Task.isCancelled { return }
+
                 let sourceTex = try loader.decodeToLinearTexture(
                     url: url,
                     maxLongEdge: 2048,
@@ -629,6 +682,7 @@ final class EditorViewModel: ObservableObject {
                     self.developedLoupeCache[url] = (edits, nsImg)
                     if self.selectedItemURL == url && self.isLightTableShowDeveloped {
                         self.developedLoupeImage = nsImg
+                        self.developedLoupeImageURL = url
                     }
                     self.isRenderingLoupeDeveloped = false
                 }
@@ -1113,64 +1167,6 @@ final class EditorViewModel: ObservableObject {
                     self.exportProgress = 1.0
                     self.isExporting = false
                     completion(.success((writtenURL, recipe)))
-                }
-            } catch {
-                await MainActor.run {
-                    self.isExporting = false
-                    self.errorMessage = error.localizedDescription
-                    completion(.failure(error))
-                }
-            }
-        }
-    }
-
-    func exportBatchPicked(spec: JPEGExportSpec, toFolder folderURL: URL, completion: @escaping (Result<Int, Error>) -> Void) {
-        guard let engine = renderEngine else { return }
-        let itemsToExport = pickedItems
-        guard !itemsToExport.isEmpty else {
-            completion(.success(0))
-            return
-        }
-
-        isExporting = true
-        exportProgress = 0
-
-        let jobs: [(url: URL, edits: EditParameters, lut: LUT3D?, recipe: BlindDevelopRecipe?)] = itemsToExport.map { item in
-            let rec = catalogStore.record(for: item.url)
-            let lut = resolveLUT(for: rec.edits.filmLUT)
-            let recipe: BlindDevelopRecipe? = spec.oneOfOnePrint
-                ? BlindDevelopRecipe.generate(editionNumber: settings.nextPrintEditionNumber())
-                : nil
-            return (item.url, rec.edits, lut, recipe)
-        }
-
-        let currentPhysics = settings.grainPhysics
-        Task.detached(priority: .userInitiated) { [rawLoader, exporter] in
-            do {
-                for (index, job) in jobs.enumerated() {
-                    let meta = try rawLoader.loadMetadata(from: job.url)
-                    let baseName = job.url.deletingPathExtension().lastPathComponent
-                    let dest = folderURL.appendingPathComponent("\(baseName)_darkroom.jpg")
-                    try exporter.export(
-                        rawURL: job.url,
-                        metadata: meta,
-                        params: job.edits,
-                        lut: job.lut,
-                        spec: spec,
-                        renderEngine: engine,
-                        destinationURL: dest,
-                        blindRecipe: job.recipe,
-                        grainPhysics: currentPhysics
-                    )
-                    let progress = Double(index + 1) / Double(jobs.count)
-                    await MainActor.run {
-                        self.exportProgress = progress
-                    }
-                }
-                await MainActor.run {
-                    self.markPrinted(jobs.map(\.url))
-                    self.isExporting = false
-                    completion(.success(jobs.count))
                 }
             } catch {
                 await MainActor.run {

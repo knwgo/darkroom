@@ -7,6 +7,7 @@ struct ContactSheetView: View {
 
     @FocusState private var isFocused: Bool
     @State private var hoveredItemURL: URL?
+    @State private var lastGridTap: (url: URL, time: Date)?
     @State private var stripTransportOffset: CGFloat = 0
 
     var body: some View {
@@ -170,12 +171,12 @@ struct ContactSheetView: View {
 
                 Spacer(minLength: 8)
 
-                // Grid / Light Table toggle
+                // Light Table / Grid toggle
                 DarkroomSegmentedControl(
                     selection: $viewModel.isLoupeMode,
                     options: [
-                        DarkroomSegmentOption(value: false, title: settings.t(.gridView), icon: "square.grid.3x3"),
-                        DarkroomSegmentOption(value: true, title: settings.t(.loupeView), icon: "sun.max")
+                        DarkroomSegmentOption(value: true, title: settings.t(.loupeView), icon: "light.panel"),
+                        DarkroomSegmentOption(value: false, title: settings.t(.gridView), icon: "square.grid.2x2")
                     ],
                     accentColor: DarkroomTheme.safelightAmber,
                     compact: true
@@ -202,17 +203,6 @@ struct ContactSheetView: View {
                     ) {
                         viewModel.showRejectReviewSheet = true
                     }
-                }
-
-                // Batch Print Picked button
-                DarkroomPillButton(
-                    "\(settings.t(.printPicked)) (\(counts.picked))",
-                    icon: "printer.filled.and.paper",
-                    style: .prominent,
-                    isDisabled: counts.picked == 0,
-                    compact: true
-                ) {
-                    viewModel.showBatchExportSheet = true
                 }
             }
             .padding(.horizontal, 12)
@@ -422,11 +412,17 @@ struct ContactSheetView: View {
         .onHover { hovering in
             hoveredItemURL = hovering ? item.url : (hoveredItemURL == item.url ? nil : hoveredItemURL)
         }
-        .onTapGesture(count: 2) {
-            viewModel.openInLightTable(item.url)
-        }
-        .onTapGesture(count: 1) {
-            viewModel.selectItem(item.url)
+        .onTapGesture {
+            let now = Date()
+            if let last = lastGridTap,
+               last.url == item.url,
+               now.timeIntervalSince(last.time) < 0.32 {
+                lastGridTap = nil
+                viewModel.openInLightTable(item.url)
+            } else {
+                lastGridTap = (item.url, now)
+                viewModel.selectItem(item.url)
+            }
         }
         .contextMenu {
             Button(settings.t(.openInDarkroom)) { viewModel.openInDarkroom(item.url) }
@@ -544,11 +540,17 @@ struct ContactSheetView: View {
         .onHover { hovering in
             hoveredItemURL = hovering ? item.url : (hoveredItemURL == item.url ? nil : hoveredItemURL)
         }
-        .onTapGesture(count: 2) {
-            viewModel.openInLightTable(item.url)
-        }
-        .onTapGesture(count: 1) {
-            viewModel.selectItem(item.url)
+        .onTapGesture {
+            let now = Date()
+            if let last = lastGridTap,
+               last.url == item.url,
+               now.timeIntervalSince(last.time) < 0.32 {
+                lastGridTap = nil
+                viewModel.openInLightTable(item.url)
+            } else {
+                lastGridTap = (item.url, now)
+                viewModel.selectItem(item.url)
+            }
         }
         .contextMenu {
             Button(settings.t(.openInDarkroom)) { viewModel.openInDarkroom(item.url) }
@@ -583,14 +585,19 @@ struct ContactSheetView: View {
                 lightTableSurface
 
                 if let item = viewModel.selectedLibraryItem {
-                    let displayImg = (viewModel.isLightTableShowDeveloped ? viewModel.developedLoupeImage : nil)
-                        ?? viewModel.loupeImage
-                        ?? viewModel.thumbnails[item.url]
+                    let devImg = (viewModel.isLightTableShowDeveloped && viewModel.developedLoupeImageURL == item.url)
+                        ? viewModel.developedLoupeImage
+                        : nil
+                    let hiImg = (viewModel.loupeImageURL == item.url) ? viewModel.loupeImage : nil
+                    let displayImg = devImg ?? hiImg ?? viewModel.thumbnails[item.url]
                     if viewModel.isLightTableLit {
+                        let appliedStock = viewModel.isLightTableShowDeveloped ? viewModel.appliedFilmStock(for: item.url) : nil
                         SingleSlideLightTableView(
                             item: item,
                             image: displayImg,
                             rollTitle: viewModel.activeRoll?.title ?? "DARKROOM",
+                            filmStock: appliedStock,
+                            captureDate: viewModel.captureDates[item.url],
                             isLoupeActive: viewModel.isOpticalLoupeActive,
                             magnification: viewModel.loupeMagnification,
                             navigationDirection: viewModel.navigationDirection,
@@ -615,20 +622,32 @@ struct ContactSheetView: View {
             if let item = viewModel.selectedLibraryItem {
                 HStack(spacing: 10) {
                     Text("\(item.frameCode)  •  \(item.fileName)")
-                        .font(.system(size: 12, weight: .medium, design: .monospaced))
+                        .font(.system(size: 11.5, weight: .medium, design: .monospaced))
                         .foregroundStyle(DarkroomTheme.paperIvory)
+
+                    HStack(spacing: 2.5) {
+                        ForEach(1...5, id: \.self) { star in
+                            Image(systemName: star <= item.rating ? "star.fill" : "star")
+                                .font(.system(size: 10))
+                                .foregroundStyle(star <= item.rating ? DarkroomTheme.safelightAmber : DarkroomTheme.warmStone.opacity(0.42))
+                                .onTapGesture {
+                                    viewModel.setRating(item.rating == star ? 0 : star, for: item.url)
+                                }
+                        }
+                    }
 
                     Spacer()
 
-                    if item.hasEdits {
-                        HStack(spacing: 4) {
+                    // Viewing tools group
+                    HStack(spacing: 6) {
+                        if item.hasEdits {
                             if viewModel.isRenderingLoupeDeveloped {
                                 ProgressView()
                                     .controlSize(.mini)
                             }
                             DarkroomPillButton(
                                 viewModel.isLightTableShowDeveloped ? settings.t(.lightTableShowDeveloped) : settings.t(.lightTableShowOriginal),
-                                icon: viewModel.isLightTableShowDeveloped ? "wand.and.stars" : "eye",
+                                icon: viewModel.isLightTableShowDeveloped ? "circle.lefthalf.filled" : "circle",
                                 style: .subtle,
                                 isActive: viewModel.isLightTableShowDeveloped,
                                 compact: true
@@ -636,66 +655,74 @@ struct ContactSheetView: View {
                                 viewModel.isLightTableShowDeveloped.toggle()
                             }
                         }
-                    }
 
-                    DarkroomPillButton(
-                        nil,
-                        icon: viewModel.isLightTableLit ? "sun.max.fill" : "sun.max",
-                        style: .subtle,
-                        isActive: viewModel.isLightTableLit,
-                        compact: true
-                    ) {
-                        withAnimation(.easeInOut(duration: 0.25)) {
-                            viewModel.isLightTableLit.toggle()
+                        DarkroomPillButton(
+                            nil,
+                            icon: viewModel.isLightTableLit ? "light.panel.fill" : "light.panel",
+                            style: .subtle,
+                            isActive: viewModel.isLightTableLit,
+                            compact: true
+                        ) {
+                            withAnimation(.easeInOut(duration: 0.25)) {
+                                viewModel.isLightTableLit.toggle()
+                            }
                         }
-                    }
-                    .help(settings.t(.lightTableBacklightHint))
+                        .help(settings.t(.lightTableBacklightHint))
 
-                    DarkroomPillButton(
-                        viewModel.loupeMagnification.label,
-                        icon: "scope",
-                        style: .subtle,
-                        isActive: viewModel.isOpticalLoupeActive,
-                        compact: true
-                    ) {
-                        viewModel.toggleOpticalLoupe()
-                    }
-                    .help(settings.t(.opticalLoupeHint))
-                    .contextMenu {
-                        ForEach(LoupeMagnification.allCases) { mag in
-                            Button(mag.label) {
-                                viewModel.loupeMagnification = mag
-                                viewModel.isOpticalLoupeActive = true
+                        DarkroomPillButton(
+                            viewModel.loupeMagnification.label,
+                            icon: "magnifyingglass",
+                            style: .subtle,
+                            isActive: viewModel.isOpticalLoupeActive,
+                            compact: true
+                        ) {
+                            viewModel.toggleOpticalLoupe()
+                        }
+                        .help(settings.t(.opticalLoupeHint))
+                        .contextMenu {
+                            ForEach(LoupeMagnification.allCases) { mag in
+                                Button(mag.label) {
+                                    viewModel.loupeMagnification = mag
+                                    viewModel.isOpticalLoupeActive = true
+                                }
                             }
                         }
                     }
 
-                    DarkroomPillButton(
-                        settings.t(.pickAction),
-                        icon: "flag.fill",
-                        style: .subtle,
-                        isActive: item.flag == .picked,
-                        compact: true
-                    ) {
-                        viewModel.setFlag(.picked, for: item.url)
-                    }
+                    Rectangle()
+                        .fill(DarkroomTheme.hairline)
+                        .frame(width: 1, height: 16)
+                        .padding(.horizontal, 2)
 
-                    DarkroomPillButton(
-                        settings.t(.rejectAction),
-                        icon: "xmark.circle",
-                        style: item.flag == .rejected ? .destructive : .subtle,
-                        compact: true
-                    ) {
-                        viewModel.setFlag(.rejected, for: item.url)
-                    }
+                    // Culling & Develop actions group
+                    HStack(spacing: 6) {
+                        DarkroomPillButton(
+                            settings.t(.filterPicked),
+                            icon: item.flag == .picked ? "flag.fill" : "flag",
+                            style: .subtle,
+                            isActive: item.flag == .picked,
+                            compact: true
+                        ) {
+                            viewModel.setFlag(item.flag == .picked ? .unflagged : .picked, for: item.url)
+                        }
 
-                    DarkroomPillButton(
-                        settings.t(.openInDarkroom),
-                        icon: "wand.and.stars",
-                        style: .prominent,
-                        compact: true
-                    ) {
-                        viewModel.openInDarkroom(item.url)
+                        DarkroomPillButton(
+                            settings.t(.filterRejected),
+                            icon: item.flag == .rejected ? "xmark.circle.fill" : "xmark.circle",
+                            style: item.flag == .rejected ? .destructive : .subtle,
+                            compact: true
+                        ) {
+                            viewModel.setFlag(item.flag == .rejected ? .unflagged : .rejected, for: item.url)
+                        }
+
+                        DarkroomPillButton(
+                            settings.t(.openInDarkroom),
+                            icon: "camera.filters",
+                            style: .prominent,
+                            compact: true
+                        ) {
+                            viewModel.openInDarkroom(item.url)
+                        }
                     }
                 }
                 .padding(.horizontal, 16)
@@ -936,19 +963,96 @@ private struct SingleSlideLightTableView: View {
     let item: FilmFrame
     let image: NSImage?
     let rollTitle: String
+    let filmStock: CuratedFilmStock?
+    let captureDate: String?
     let isLoupeActive: Bool
     let magnification: LoupeMagnification
     let navigationDirection: Int
     let transitionToken: Int
 
     @State private var transportOffset: CGFloat = 0
+    @State private var lastTransitionTime: Date = .distantPast
 
     private var frameNum: String {
         String(format: "%02d", item.frameNumber)
     }
 
+    private var edgeStyle: (primary: String, secondary: String, ink: Color) {
+        guard let stock = filmStock else {
+            return (
+                "DARKROOM SAFETY FILM",
+                rollTitle.uppercased(),
+                Color(red: 0.90, green: 0.62, blue: 0.22).opacity(0.92)
+            )
+        }
+
+        let cleanModel = stripBrandPrefix(stock.name, brand: stock.brand).uppercased()
+        let isBW = stock.category == .blackAndWhite
+        let silverInk = Color(red: 0.84, green: 0.83, blue: 0.79).opacity(0.90)
+
+        switch stock.brand.lowercased() {
+        case "kodak":
+            return (
+                "KODAK \(cleanModel)",
+                "SAFETY FILM  \(stock.code)",
+                isBW ? silverInk : Color(red: 0.93, green: 0.67, blue: 0.22).opacity(0.94)
+            )
+        case "fuji":
+            return (
+                "FUJIFILM  \(cleanModel)",
+                stock.code,
+                isBW ? silverInk : Color(red: 0.90, green: 0.72, blue: 0.28).opacity(0.92)
+            )
+        case "ilford":
+            return (
+                "ILFORD  \(cleanModel)",
+                "PAN  \(stock.code)",
+                silverInk
+            )
+        case "agfa":
+            return (
+                "AGFAPHOTO  \(cleanModel)",
+                stock.code,
+                isBW ? silverInk : Color(red: 0.88, green: 0.50, blue: 0.28).opacity(0.92)
+            )
+        case "polaroid":
+            return (
+                "POLAROID  \(cleanModel)",
+                stock.code,
+                Color(red: 0.85, green: 0.84, blue: 0.81).opacity(0.88)
+            )
+        case "rollei":
+            return (
+                "ROLLEI  \(cleanModel)",
+                stock.code,
+                silverInk
+            )
+        case "lomography":
+            return (
+                "LOMOGRAPHY  \(cleanModel)",
+                stock.code,
+                isBW ? silverInk : Color(red: 0.91, green: 0.60, blue: 0.26).opacity(0.92)
+            )
+        default:
+            return (
+                cleanModel,
+                stock.code,
+                Color(red: 0.90, green: 0.62, blue: 0.22).opacity(0.92)
+            )
+        }
+    }
+
+    private func stripBrandPrefix(_ name: String, brand: String) -> String {
+        let lowerName = name.lowercased()
+        let lowerBrand = brand.lowercased()
+        if lowerName.hasPrefix(lowerBrand + " ") {
+            return String(name.dropFirst(brand.count + 1))
+        }
+        return name
+    }
+
     private var edgeInk: Color {
-        Color(red: 0.90, green: 0.62, blue: 0.22).opacity(0.92)
+        edgeStyle.ink
     }
 
     var body: some View {
@@ -995,8 +1099,15 @@ private struct SingleSlideLightTableView: View {
                 .shadow(color: .black.opacity(0.45), radius: 18, y: 7)
                 .offset(x: transportOffset)
                 .onChange(of: transitionToken) { _, _ in
-                    transportOffset = CGFloat(navigationDirection) * 72
-                    withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
+                    let now = Date()
+                    let dt = now.timeIntervalSince(lastTransitionTime)
+                    lastTransitionTime = now
+                    if dt > 0.16 {
+                        transportOffset = CGFloat(navigationDirection) * 48
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                            transportOffset = 0
+                        }
+                    } else {
                         transportOffset = 0
                     }
                 }
@@ -1012,11 +1123,12 @@ private struct SingleSlideLightTableView: View {
 
         return VStack(spacing: 0) {
             HStack {
-                Text("DARKROOM SAFETY FILM")
+                Text(edgeStyle.primary)
                     .font(.system(size: 9, weight: .bold, design: .monospaced))
                     .tracking(1.4)
+                    .lineLimit(1)
                 Spacer()
-                Text(rollTitle.uppercased())
+                Text(edgeStyle.secondary)
                     .font(.system(size: 9, weight: .bold, design: .monospaced))
                     .tracking(1.2)
                     .lineLimit(1)
@@ -1042,8 +1154,9 @@ private struct SingleSlideLightTableView: View {
                 frameMarker(frameNum)
                 frameMarker(item.frameCode)
                 Spacer()
-                Text(item.fileName)
-                    .opacity(0.75)
+                if let date = captureDate {
+                    QuartzDateStampView(dateString: date)
+                }
             }
             .font(.system(size: 9.5, weight: .bold, design: .monospaced))
             .foregroundStyle(edgeInk)
@@ -1062,11 +1175,12 @@ private struct SingleSlideLightTableView: View {
             HStack(spacing: 0) {
                 rotatedEdgeStrip(height: totalH - 24, angle: -90) {
                     HStack {
-                        Text("DARKROOM SAFETY FILM")
+                        Text(edgeStyle.primary)
                             .font(.system(size: 9, weight: .bold, design: .monospaced))
                             .tracking(1.4)
+                            .lineLimit(1)
                         Spacer()
-                        Text(rollTitle.uppercased())
+                        Text(edgeStyle.secondary)
                             .font(.system(size: 9, weight: .bold, design: .monospaced))
                             .tracking(1.2)
                             .lineLimit(1)
@@ -1098,9 +1212,9 @@ private struct SingleSlideLightTableView: View {
                         frameMarker(frameNum)
                         frameMarker(item.frameCode)
                         Spacer()
-                        Text(item.fileName)
-                            .opacity(0.75)
-                            .lineLimit(1)
+                        if let date = captureDate {
+                            QuartzDateStampView(dateString: date)
+                        }
                     }
                     .font(.system(size: 9.5, weight: .bold, design: .monospaced))
                     .foregroundStyle(edgeInk)
@@ -1195,5 +1309,118 @@ private struct SingleFrameSprocketRow: View {
                 RoundedRectangle(cornerRadius: cornerRadius)
                     .stroke(Color.black.opacity(0.55), lineWidth: 1)
             )
+    }
+}
+
+// MARK: - 90s Quartz Date Back 7-Segment LED Stamp
+
+private struct QuartzDateStampView: View {
+    let dateString: String // "YYYY.MM.DD"
+
+    private var formattedStamp: String {
+        let parts = dateString.split(separator: ".")
+        guard parts.count == 3,
+              let yy = parts[0].suffix(2) as Substring?,
+              let m = Int(parts[1]),
+              let d = Int(parts[2]) else {
+            return dateString
+        }
+        return String(format: "'%@ %2d %2d", String(yy), m, d)
+    }
+
+    private var characters: [Character] {
+        Array(formattedStamp)
+    }
+
+    private let digitW: CGFloat = 6.0
+    private let digitH: CGFloat = 10.4
+    private let charStep: CGFloat = 7.5
+
+    var body: some View {
+        let chars = characters
+        let totalW = max(1, CGFloat(chars.count) * charStep)
+
+        Canvas { ctx, _ in
+            let coreColor = Color(red: 1.0, green: 0.60, blue: 0.22).opacity(0.95)
+            let thickness: CGFloat = 1.25
+            let slant: CGFloat = 0.75
+
+            for (idx, ch) in chars.enumerated() {
+                let ox = CGFloat(idx) * charStep + 1.0
+                if ch == " " { continue }
+                if ch == "'" {
+                    var tick = Path()
+                    tick.addRoundedRect(
+                        in: CGRect(x: ox + digitW * 0.68, y: 1.2, width: thickness, height: 2.6),
+                        cornerSize: CGSize(width: 0.5, height: 0.5)
+                    )
+                    ctx.fill(tick, with: .color(coreColor))
+                    continue
+                }
+                guard let d = ch.wholeNumberValue else { continue }
+                let mask = segmentMask(for: d)
+                drawDigit(mask: mask, at: CGPoint(x: ox, y: 1.6), w: digitW, h: digitH - 1.2, t: thickness, slant: slant, in: &ctx, color: coreColor)
+            }
+        }
+        .frame(width: totalW + 2.0, height: digitH + 2.4)
+        .shadow(color: Color(red: 1.0, green: 0.36, blue: 0.08).opacity(0.75), radius: 2.2)
+    }
+
+    // Segments bitmask: 0=top, 1=topRight, 2=botRight, 3=bot, 4=botLeft, 5=topLeft, 6=mid
+    private func segmentMask(for digit: Int) -> Int {
+        switch digit {
+        case 0: return 0b0111111
+        case 1: return 0b0000110
+        case 2: return 0b1011011
+        case 3: return 0b1001111
+        case 4: return 0b1100110
+        case 5: return 0b1101101
+        case 6: return 0b1111101
+        case 7: return 0b0000111
+        case 8: return 0b1111111
+        case 9: return 0b1101111
+        default: return 0
+        }
+    }
+
+    private func drawDigit(
+        mask: Int,
+        at origin: CGPoint,
+        w: CGFloat,
+        h: CGFloat,
+        t: CGFloat,
+        slant: CGFloat,
+        in ctx: inout GraphicsContext,
+        color: Color
+    ) {
+        let halfH = h * 0.5
+        let gap: CGFloat = 0.65
+
+        func strokeSeg(_ p1: CGPoint, _ p2: CGPoint) {
+            var p = Path()
+            p.move(to: p1)
+            p.addLine(to: p2)
+            ctx.stroke(p, with: .color(color), style: StrokeStyle(lineWidth: t, lineCap: .round))
+        }
+
+        let topY = origin.y
+        let midY = origin.y + halfH
+        let botY = origin.y + h
+
+        // Slight italic slant like real quartz date back LEDs
+        let xT0 = origin.x + slant
+        let xT1 = origin.x + w + slant
+        let xM0 = origin.x + slant * 0.5
+        let xM1 = origin.x + w + slant * 0.5
+        let xB0 = origin.x
+        let xB1 = origin.x + w
+
+        if (mask & (1 << 0)) != 0 { strokeSeg(CGPoint(x: xT0 + gap, y: topY), CGPoint(x: xT1 - gap, y: topY)) }
+        if (mask & (1 << 1)) != 0 { strokeSeg(CGPoint(x: xT1, y: topY + gap), CGPoint(x: xM1, y: midY - gap)) }
+        if (mask & (1 << 2)) != 0 { strokeSeg(CGPoint(x: xM1, y: midY + gap), CGPoint(x: xB1, y: botY - gap)) }
+        if (mask & (1 << 3)) != 0 { strokeSeg(CGPoint(x: xB0 + gap, y: botY), CGPoint(x: xB1 - gap, y: botY)) }
+        if (mask & (1 << 4)) != 0 { strokeSeg(CGPoint(x: xM0, y: midY + gap), CGPoint(x: xB0, y: botY - gap)) }
+        if (mask & (1 << 5)) != 0 { strokeSeg(CGPoint(x: xT0, y: topY + gap), CGPoint(x: xM0, y: midY - gap)) }
+        if (mask & (1 << 6)) != 0 { strokeSeg(CGPoint(x: xM0 + gap, y: midY), CGPoint(x: xM1 - gap, y: midY)) }
     }
 }

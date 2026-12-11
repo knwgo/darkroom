@@ -232,7 +232,7 @@ struct DarkroomPillButton: View {
             HStack(spacing: 5) {
                 if let icon = icon {
                     Image(systemName: icon)
-                        .font(.system(size: compact ? 10.5 : 11.5, weight: .semibold))
+                        .font(.system(size: compact ? 10.5 : 11.5, weight: style == .prominent ? .semibold : .medium))
                 }
                 if let title = title, !title.isEmpty {
                     Text(title)
