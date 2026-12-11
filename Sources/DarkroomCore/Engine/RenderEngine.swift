@@ -392,9 +392,22 @@ public final class RenderEngine: @unchecked Sendable {
 
         let isBWStock = CuratedFilmCatalog.stock(for: params.filmLUT.selectedPresetID)?.category == .blackAndWhite
 
+        // Resolution-independent glow working dimensions (capped at 512px long edge)
+        // so 2048px live preview, full-res HQ, and JPEG export share identical optical spread.
+        func makeGlowDimensions() -> (w: Int, h: Int) {
+            let longEdge = max(dims.width, dims.height)
+            let targetLong = min(512, max(16, longEdge / 2))
+            let scale = Double(targetLong) / Double(max(1, longEdge))
+            return (
+                w: max(16, Int((Double(dims.width) * scale).rounded())),
+                h: max(16, Int((Double(dims.height) * scale).rounded()))
+            )
+        }
+
         if useMist {
-            let mistW = max(16, dims.width / 4)
-            let mistH = max(16, dims.height / 4)
+            let glowDims = makeGlowDimensions()
+            let mistW = glowDims.w
+            let mistH = glowDims.h
             let mistDesc = MTLTextureDescriptor.texture2DDescriptor(
                 pixelFormat: .rgba16Float,
                 width: mistW,
@@ -449,8 +462,9 @@ public final class RenderEngine: @unchecked Sendable {
         }
 
         if useHalation {
-            let haloW = max(16, dims.width / 4)
-            let haloH = max(16, dims.height / 4)
+            let glowDims = makeGlowDimensions()
+            let haloW = glowDims.w
+            let haloH = glowDims.h
             let haloDesc = MTLTextureDescriptor.texture2DDescriptor(
                 pixelFormat: .rgba16Float,
                 width: haloW,
@@ -479,21 +493,23 @@ public final class RenderEngine: @unchecked Sendable {
             encoder.setBytes(&extractParams, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
             encoder.dispatchThreadgroups(haloGroups, threadsPerThreadgroup: threadsPerGroup)
 
-            // 2. Horizontal blur
+            // 2. Cascaded 2-stage separable Gaussian blur (smooth wide-spread halation, zero ghosting)
             let r = max(0.5, params.halation.radius)
-            var blurH = SIMD4<Float>(r, 0, Float(haloW), Float(haloH))
             encoder.setComputePipelineState(halationBlurPipeline)
-            encoder.setTexture(haloA, index: 0)
-            encoder.setTexture(haloB, index: 1)
-            encoder.setBytes(&blurH, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
-            encoder.dispatchThreadgroups(haloGroups, threadsPerThreadgroup: threadsPerGroup)
+            for passScale: Float in [0.65, 1.25] {
+                let passRadius = r * passScale
+                var blurH = SIMD4<Float>(passRadius, 0, Float(haloW), Float(haloH))
+                encoder.setTexture(haloA, index: 0)
+                encoder.setTexture(haloB, index: 1)
+                encoder.setBytes(&blurH, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
+                encoder.dispatchThreadgroups(haloGroups, threadsPerThreadgroup: threadsPerGroup)
 
-            // 3. Vertical blur
-            var blurV = SIMD4<Float>(0, r, Float(haloW), Float(haloH))
-            encoder.setTexture(haloB, index: 0)
-            encoder.setTexture(haloA, index: 1)
-            encoder.setBytes(&blurV, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
-            encoder.dispatchThreadgroups(haloGroups, threadsPerThreadgroup: threadsPerGroup)
+                var blurV = SIMD4<Float>(0, passRadius, Float(haloW), Float(haloH))
+                encoder.setTexture(haloB, index: 0)
+                encoder.setTexture(haloA, index: 1)
+                encoder.setBytes(&blurV, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
+                encoder.dispatchThreadgroups(haloGroups, threadsPerThreadgroup: threadsPerGroup)
+            }
 
             // 4. Composite onto postHalationTarget
             var compParams = SIMD4<Float>(params.halation.intensity, Float(dims.width), Float(dims.height), 0)

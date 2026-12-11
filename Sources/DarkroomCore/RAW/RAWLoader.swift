@@ -93,6 +93,34 @@ public final class RAWLoader: Sendable {
         )
     }
 
+    /// Reads the strict EXIF capture date (`DateTimeOriginal`, falling back only to `DateTimeDigitized`).
+    /// Never uses file modification date or TIFF DateTime. Returns `YYYY.MM.DD` or `nil`.
+    public func loadCaptureDateString(from url: URL) -> String? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let exif = props[kCGImagePropertyExifDictionary] as? [CFString: Any] else {
+            return nil
+        }
+
+        let rawDate = (exif[kCGImagePropertyExifDateTimeOriginal] as? String)
+            ?? (exif[kCGImagePropertyExifDateTimeDigitized] as? String)
+        guard let dateStr = rawDate?.trimmingCharacters(in: .whitespacesAndNewlines),
+              dateStr.count >= 10 else {
+            return nil
+        }
+
+        let datePart = String(dateStr.prefix(10))
+        let parts = datePart.split(separator: ":")
+        guard parts.count == 3,
+              let year = Int(parts[0]), (1900...2100).contains(year),
+              let month = Int(parts[1]), (1...12).contains(month),
+              let day = Int(parts[2]), (1...31).contains(day) else {
+            return nil
+        }
+
+        return String(format: "%04d.%02d.%02d", year, month, day)
+    }
+
     /// Decodes a RAW file into a 16-bit half-float linear sRGB Metal texture.
     /// Top-left of the photo corresponds to Metal texture (0, 0).
     public func decodeToLinearTexture(

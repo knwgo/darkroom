@@ -308,6 +308,14 @@ struct VerifyRunner {
             let monoSample = try sampleCenter(try engine.render(source: grayTex, params: monoGrainParams, lut: nil))
             try check(abs(monoSample.0 - monoSample.1) < 1e-4 && abs(monoSample.1 - monoSample.2) < 1e-4, "Silver Mono grain preserves R=G=B neutrality (\(monoSample))")
 
+            // 8i. B&W Film LUT + Split Toning preserves toning tint (Split Toning runs post-LUT)
+            let bwStockLUT = CuratedFilmCatalog().loadLUT(for: "ilfordHP5")
+            var bwToneParams = EditParameters()
+            bwToneParams.filmLUT.selectedPresetID = "ilfordHP5"
+            bwToneParams.splitToning = SplitToning(shadowHue: 0.58, shadowSaturation: 0.85, highlightHue: 0.10, highlightSaturation: 0.85, balance: 0.0)
+            let bwToned = try sampleCenter(try engine.render(source: darkTex, params: bwToneParams, lut: bwStockLUT))
+            try check(abs(bwToned.0 - bwToned.2) > 0.02, "B&W film stock + Split Toning applies visible split tone (\(bwToned))")
+
             print("[PASS] 8. GPU Color Pipeline (Shadows, Temp/Tint, Contrast, Split Toning, Fade, Vignette, Optics, Grain std=\(String(format: "%.3f", stdR)))")
         }
 

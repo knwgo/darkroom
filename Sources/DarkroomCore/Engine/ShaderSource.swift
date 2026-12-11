@@ -300,21 +300,21 @@ public enum ShaderSource {
         }
 
         float3 rgb = srcTex.sample(linearSampler, uvSrc).rgb;
+        float resScale = max(srcW, srcH) / 2048.0f;
+        float2 pxUnit = float2(resScale / srcW, resScale / srcH);
 
-        // Emulsion MTF Micro-Softening (optical scatter before grain)
+        // Emulsion MTF Micro-Softening (resolution-normalized optical scatter before grain)
         if (u.grain0.x > 1e-4f && u.grainPhysics.z > 0.5f) {
-            float mtfRadius = (0.70f / max(srcW, srcH)) * (0.5f + max(u.grain0.y, 0.25f) * 0.5f) * u.grain0.x;
-            float3 n1 = srcTex.sample(linearSampler, uvSrc + float2( mtfRadius,  mtfRadius)).rgb;
-            float3 n2 = srcTex.sample(linearSampler, uvSrc + float2(-mtfRadius,  mtfRadius)).rgb;
-            float3 n3 = srcTex.sample(linearSampler, uvSrc + float2( mtfRadius, -mtfRadius)).rgb;
-            float3 n4 = srcTex.sample(linearSampler, uvSrc + float2(-mtfRadius, -mtfRadius)).rgb;
+            float2 mtfRadius = pxUnit * (0.70f * (0.5f + max(u.grain0.y, 0.25f) * 0.5f) * u.grain0.x);
+            float3 n1 = srcTex.sample(linearSampler, uvSrc + float2( mtfRadius.x,  mtfRadius.y)).rgb;
+            float3 n2 = srcTex.sample(linearSampler, uvSrc + float2(-mtfRadius.x,  mtfRadius.y)).rgb;
+            float3 n3 = srcTex.sample(linearSampler, uvSrc + float2( mtfRadius.x, -mtfRadius.y)).rgb;
+            float3 n4 = srcTex.sample(linearSampler, uvSrc + float2(-mtfRadius.x, -mtfRadius.y)).rgb;
             float3 blurred = (rgb * 2.0f + n1 + n2 + n3 + n4) / 6.0f;
             rgb = mix(rgb, blurred, u.grain0.x * 0.42f);
         }
 
         // Sharpness / Vintage De-sharpening (resolution-normalized in linear space)
-        float resScale = max(srcW, srcH) / 2048.0f;
-        float2 pxUnit = float2(resScale / srcW, resScale / srcH);
         float sharpness = u.optics1.x;
         if (sharpness < -1e-4f) {
             float2 o1 = pxUnit * 1.25f;
@@ -361,7 +361,7 @@ public enum ShaderSource {
             if (shadows > 1e-4f) {
                 float shDetailGain = 1.0f;
                 if (shMask > 0.05f) {
-                    float2 pxStep = float2(3.5f / srcW, 3.5f / srcH);
+                    float2 pxStep = pxUnit * 3.5f;
                     float3 wbExp = max(u.wbGain.xyz, float3(0.2f)) * exp2(u.basic0.x);
                     float3 s1 = srcTex.sample(linearSampler, uvSrc + float2( pxStep.x,  pxStep.y)).rgb * wbExp;
                     float3 s2 = srcTex.sample(linearSampler, uvSrc + float2(-pxStep.x,  pxStep.y)).rgb * wbExp;
@@ -388,7 +388,7 @@ public enum ShaderSource {
                 // Subtle local micro-contrast preservation in recovered highlights
                 float detailGain = 1.0f;
                 if (peakLuma > 0.35f) {
-                    float2 pxStep = float2(3.5f / srcW, 3.5f / srcH);
+                    float2 pxStep = pxUnit * 3.5f;
                     float3 wbExp = max(u.wbGain.xyz, float3(0.2f)) * exp2(u.basic0.x);
                     float3 h1 = srcTex.sample(linearSampler, uvSrc + float2( pxStep.x,  pxStep.y)).rgb * wbExp;
                     float3 h2 = srcTex.sample(linearSampler, uvSrc + float2(-pxStep.x,  pxStep.y)).rgb * wbExp;
@@ -481,36 +481,15 @@ public enum ShaderSource {
         // 3. Perceptual Space (sRGB) for Curves & Split Toning
         float3 srgb = clamp(linearToSRGB(rgb), 0.0f, 1.0f);
 
-        // Curves (1D LUT: R, G, B, Master)
-        float mR = curveTex.sample(linearSampler, srgb.r).a;
-        float mG = curveTex.sample(linearSampler, srgb.g).a;
-        float mB = curveTex.sample(linearSampler, srgb.b).a;
+        // Curves (1D LUT: R, G, B, Master with half-texel center alignment)
+        float mR = curveTex.sample(linearSampler, (clamp(srgb.r, 0.0f, 1.0f) * 1023.0f + 0.5f) / 1024.0f).a;
+        float mG = curveTex.sample(linearSampler, (clamp(srgb.g, 0.0f, 1.0f) * 1023.0f + 0.5f) / 1024.0f).a;
+        float mB = curveTex.sample(linearSampler, (clamp(srgb.b, 0.0f, 1.0f) * 1023.0f + 0.5f) / 1024.0f).a;
         srgb = float3(
-            curveTex.sample(linearSampler, mR).r,
-            curveTex.sample(linearSampler, mG).g,
-            curveTex.sample(linearSampler, mB).b
+            curveTex.sample(linearSampler, (clamp(mR, 0.0f, 1.0f) * 1023.0f + 0.5f) / 1024.0f).r,
+            curveTex.sample(linearSampler, (clamp(mG, 0.0f, 1.0f) * 1023.0f + 0.5f) / 1024.0f).g,
+            curveTex.sample(linearSampler, (clamp(mB, 0.0f, 1.0f) * 1023.0f + 0.5f) / 1024.0f).b
         );
-
-        // Split Toning
-        float shSat = u.split0.y;
-        float hiSat = u.split0.w;
-        if (shSat > 1e-4f || hiSat > 1e-4f) {
-            float pLuma = dot(srgb, float3(0.2126f, 0.7152f, 0.0722f));
-            float pivot = clamp(0.5f + u.split1.x * 0.35f, 0.1f, 0.9f);
-            float shWeight = clamp((pivot - pLuma) / pivot, 0.0f, 1.0f);
-            float hiWeight = clamp((pLuma - pivot) / (1.0f - pivot), 0.0f, 1.0f);
-
-            float blackGuard = smoothstep(0.0f, 0.10f, pLuma);
-            float whiteGuard = smoothstep(1.0f, 0.90f, pLuma);
-            float3 shColor = hslToRGB(u.split0.x, 1.0f, 0.5f) - 0.5f;
-            float3 hiColor = hslToRGB(u.split0.z, 1.0f, 0.5f) - 0.5f;
-            shColor -= dot(shColor, float3(0.2126f, 0.7152f, 0.0722f));
-            hiColor -= dot(hiColor, float3(0.2126f, 0.7152f, 0.0722f));
-
-            srgb += shColor * (shSat * 0.42f * shWeight * shWeight * blackGuard);
-            srgb += hiColor * (hiSat * 0.42f * hiWeight * hiWeight * whiteGuard);
-            srgb = clamp(srgb, 0.0f, 1.0f);
-        }
 
         // 4. Film 3D LUT with Tetrahedral Interpolation
         float hasLUT = u.lutMin.w;
@@ -537,6 +516,27 @@ public enum ShaderSource {
                 u.lutMax.xyz
             );
             srgb = mix(srgb, clamp(lutOut, 0.0f, 1.0f), lutIntensity);
+        }
+
+        // Split Toning (applied after Film LUT so B&W stocks can be toned & color LUTs don't shift hue)
+        float shSat = u.split0.y;
+        float hiSat = u.split0.w;
+        if (shSat > 1e-4f || hiSat > 1e-4f) {
+            float pLuma = dot(srgb, float3(0.2126f, 0.7152f, 0.0722f));
+            float pivot = clamp(0.5f + u.split1.x * 0.35f, 0.1f, 0.9f);
+            float shWeight = clamp((pivot - pLuma) / pivot, 0.0f, 1.0f);
+            float hiWeight = clamp((pLuma - pivot) / (1.0f - pivot), 0.0f, 1.0f);
+
+            float blackGuard = smoothstep(0.0f, 0.10f, pLuma);
+            float whiteGuard = smoothstep(1.0f, 0.90f, pLuma);
+            float3 shColor = hslToRGB(u.split0.x, 1.0f, 0.5f) - 0.5f;
+            float3 hiColor = hslToRGB(u.split0.z, 1.0f, 0.5f) - 0.5f;
+            shColor -= dot(shColor, float3(0.2126f, 0.7152f, 0.0722f));
+            hiColor -= dot(hiColor, float3(0.2126f, 0.7152f, 0.0722f));
+
+            srgb += shColor * (shSat * 0.42f * shWeight * shWeight * blackGuard);
+            srgb += hiColor * (hiSat * 0.42f * hiWeight * hiWeight * whiteGuard);
+            srgb = clamp(srgb, 0.0f, 1.0f);
         }
 
         // Film Fade / Matte Black (lifts deep shadow toe smoothly)
