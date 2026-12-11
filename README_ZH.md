@@ -9,6 +9,19 @@
 
 ---
 
+## 下载与安装
+
+1. 前往 [**GitHub Releases**](https://github.com/knwgo/darkroom/releases/latest) 下载最新的 `darkroom-v*-macos-arm64.zip`。
+2. 解压后将 `darkroom.app` 拖入「应用程序（Applications）」文件夹。
+
+> [!IMPORTANT]
+> **首次打开必看**：应用暂未购买 Apple 开发者公证，双击打开时 macOS 可能会提示**「已损坏，无法打开」**或**「无法验证开发者」**。打开系统自带的**「终端（Terminal）」**，复制粘贴下面这行命令并按回车，即可正常打开使用：
+> ```bash
+> xattr -cr /Applications/darkroom.app
+> ```
+
+---
+
 ## 核心特色
 
 ### 5000K 观片台与光学观片镜
@@ -39,17 +52,6 @@
 - **批次管理**：导入照片文件夹即建立一个工作批次，自动记忆进度与状态，处理归档后可随时移出工作台。
 - **状态与安全清废**：支持精选、星级与「待冲印 / 已冲印」状态标记；清理废片前提供缩略图复核与单张捞回，确认后仅移入 macOS 系统废纸篓。
 - **构图与导出**：提供经典画幅裁剪、90° 旋转与水平校准九宫格；导出支持默认目录、同名文件处理策略、画质优先的体积上限（MB），以及同时附带导出小尺寸副本（`_4k` / `_2048px` / `_1200px`）。
-
----
-
-## 下载与安装
-
-前往 [**GitHub Releases**](https://github.com/knwgo/darkroom/releases/latest) 下载最新的 `darkroom-v*-macos-arm64.zip`，解压后将 `darkroom.app` 拖入「应用程序」即可。
-
-> 安装包采用本地自签名，首次打开如遇 macOS 安全拦截，在终端执行一次即可：
-> ```bash
-> xattr -cr /Applications/darkroom.app
-> ```
 
 ---
 

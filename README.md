@@ -9,6 +9,19 @@
 
 ---
 
+## Download & Install
+
+1. Download the latest `darkroom-v*-macos-arm64.zip` from [**GitHub Releases**](https://github.com/knwgo/darkroom/releases/latest).
+2. Unzip it and drag `darkroom.app` into your `/Applications` folder.
+
+> [!IMPORTANT]
+> **First-Time Launch on macOS**: Because the app is not yet notarized with an Apple Developer certificate, macOS may say `"darkroom.app is damaged"` or `"cannot be verified"`. Open the **Terminal** app, paste this command, press **Return**, and then open `darkroom.app` normally:
+> ```bash
+> xattr -cr /Applications/darkroom.app
+> ```
+
+---
+
 ## Highlights
 
 ### 5000K Light Table & Optical Loupe
@@ -39,17 +52,6 @@ An optional, unrepeatable export mode with no live preview. Each print randomly 
 - **Active Rolls**: Import a folder as a working batch that remembers your progress across launches, and remove it cleanly once archived.
 - **Safe Reject Cleanup & Print Status**: Track Picks, Stars, and `Ready to Print` / `Printed` status. Rejected RAWs go through a thumbnail review (with one-click rescue) and are moved strictly to the macOS Trash.
 - **Framing & Smart Export**: Classic film aspect-ratio cropping, 90° rotation, 3×3 straighten calibration grid, configurable default export folder, overwrite/suffix handling, quality-first MB size limits, and optional second-copy export (`_4k` / `_2048px` / `_1200px`).
-
----
-
-## Download & Install
-
-Download the latest `darkroom-v*-macos-arm64.zip` from [**GitHub Releases**](https://github.com/knwgo/darkroom/releases/latest), unzip it, and move `darkroom.app` to `/Applications`.
-
-> Releases are ad-hoc signed. If macOS blocks the first launch, run once in Terminal:
-> ```bash
-> xattr -cr /Applications/darkroom.app
-> ```
 
 ---
 
