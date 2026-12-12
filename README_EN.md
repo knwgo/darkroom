@@ -32,8 +32,8 @@
   <img src="docs/screenshots/light-table.jpg" width="820" alt="5000K 35mm Light Table" />
 </p>
 
-### 46 Built-In Classic Film Stocks
-Includes 46 curated color negative, slide, instant, and monochrome stocks across Kodak, Fuji, Ilford, Agfa, Polaroid, Rollei, and Lomography, with favorites filtering and adjustable film strength.
+### 49 Built-In Film Stocks (Including 3 Darkroom Neutral Standards)
+Includes 3 neutral-gray-axis Darkroom standard stocks (`Neutral 100` / `Print 200` / `Slide 50`) that preserve original colors while adding filmic highlight roll-off and subtractive color density, alongside 46 curated color negative, slide, instant, and monochrome stocks across Kodak, Fuji, Ilford, Agfa, Polaroid, Rollei, and Lomography, with favorites filtering and adjustable film strength.
 
 ### Film Atmosphere, Physical Grain & Darkroom Optics
 Built for camera RAW files (`NEF`, `ARW`, `CR2/CR3`, `RAF`, `DNG`, etc.), crafted around authentic analog texture:

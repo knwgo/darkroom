@@ -37,6 +37,8 @@ enum DarkroomTheme {
 
     static func brandAccentColor(for brand: String) -> Color {
         switch brand.lowercased() {
+        case "darkroom":
+            return Color(red: 0.86, green: 0.46, blue: 0.36)
         case "kodak":
             return Color(red: 0.92, green: 0.70, blue: 0.24)
         case "fuji":

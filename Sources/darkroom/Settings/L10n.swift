@@ -12,6 +12,7 @@ enum L10n {
         case noMatchingFrames, cullingShortcutsHint
         case stageEmulsion, stageDevelop, stageTone, stageEasel
         case filmStock, naturalRAW, naturalRAWDesc, importLUT, developerStrength, inputSpace
+        case darkroomBuiltInBadge, stockTagNeutral, stockTagPrint, stockTagSlide
         case haldCategoryAll, haldCategoryColor, haldCategoryBW, favoritesFilter
         case halation, halationAmount, halationThreshold, halationRadius, halationModeClassic, halationModeBloom, filmAtmosphere, histogram
         case silverGrain, grainAmount, grainSize, grainRoughness, grainChroma
@@ -123,6 +124,10 @@ enum L10n {
 
         .filmStock: ("胶片风格", "Film Stock"),
         .naturalRAW: ("原片直出", "Original RAW"),
+        .darkroomBuiltInBadge: ("内置标准", "BUILT-IN"),
+        .stockTagNeutral: ("中性", "NEUTRAL"),
+        .stockTagPrint: ("相纸", "PRINT"),
+        .stockTagSlide: ("反转", "SLIDE"),
         .naturalRAWDesc: ("不套用胶片滤镜", "No film look"),
         .importLUT: ("导入 .cube / .3dl / HaldCLUT", "Import .cube / .3dl / HaldCLUT"),
         .developerStrength: ("胶片浓度", "Film Strength"),

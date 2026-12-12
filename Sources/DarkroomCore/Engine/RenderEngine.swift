@@ -107,15 +107,30 @@ public final class RenderEngine: @unchecked Sendable {
     public let halationBlurPipeline: MTLComputePipelineState
     public let halationCompositePipeline: MTLComputePipelineState
     public let blindDevelopPipeline: MTLComputePipelineState
+    public let histogramPipeline: MTLComputePipelineState
     public let displayPipeline: MTLRenderPipelineState
 
     private let dummyLUTTexture: MTLTexture
+    private let cacheLock = NSLock()
     private var cachedCurveTexture: MTLTexture?
     private var cachedCurves: ToneCurves?
 
     private var cachedLUTTexture: MTLTexture?
     private var cachedLUTTitle: String?
     private var cachedLUTSize: Int = 0
+
+    // Dedicated scratch pool for interactive preview rendering (used only by renderPreviewAsync)
+    private let previewLock = NSLock()
+    private var previewOutputRing: [MTLTexture] = []
+    private var previewRingIndex: Int = 0
+    private var previewWorkTex0: MTLTexture?
+    private var previewWorkTex1: MTLTexture?
+    private var previewMistA: MTLTexture?
+    private var previewMistB: MTLTexture?
+    private var previewHaloA: MTLTexture?
+    private var previewHaloB: MTLTexture?
+    private let previewHistogramBuffer: MTLBuffer
+    private let histogramBins: Int = 64
 
     public init() throws {
         guard let device = MTLCreateSystemDefaultDevice(),
@@ -142,7 +157,8 @@ public final class RenderEngine: @unchecked Sendable {
               let extractFn = library.makeFunction(name: "halation_extract"),
               let blurFn = library.makeFunction(name: "halation_blur"),
               let compFn = library.makeFunction(name: "halation_composite"),
-              let blindFn = library.makeFunction(name: "blind_develop_apply") else {
+              let blindFn = library.makeFunction(name: "blind_develop_apply"),
+              let histFn = library.makeFunction(name: "darkroom_histogram") else {
             throw RenderEngineError.pipelineCreationFailed("Missing compute kernels")
         }
         do {
@@ -151,6 +167,7 @@ public final class RenderEngine: @unchecked Sendable {
             self.halationBlurPipeline = try device.makeComputePipelineState(function: blurFn)
             self.halationCompositePipeline = try device.makeComputePipelineState(function: compFn)
             self.blindDevelopPipeline = try device.makeComputePipelineState(function: blindFn)
+            self.histogramPipeline = try device.makeComputePipelineState(function: histFn)
         } catch {
             throw RenderEngineError.pipelineCreationFailed(error.localizedDescription)
         }
@@ -192,6 +209,12 @@ public final class RenderEngine: @unchecked Sendable {
             )
         }
         self.dummyLUTTexture = dummy
+
+        let histByteCount = (64 * 4 + 2) * MemoryLayout<UInt32>.stride
+        guard let histBuf = device.makeBuffer(length: histByteCount, options: .storageModeShared) else {
+            throw RenderEngineError.textureAllocationFailed
+        }
+        self.previewHistogramBuffer = histBuf
     }
 
     public static func computeOutputDimensions(
@@ -251,6 +274,261 @@ public final class RenderEngine: @unchecked Sendable {
             throw RenderEngineError.textureAllocationFailed
         }
 
+        guard let cmdBuffer = commandQueue.makeCommandBuffer(),
+              let encoder = cmdBuffer.makeComputeCommandEncoder() else {
+            throw RenderEngineError.commandBufferFailed
+        }
+
+        var workTextures: [MTLTexture] = []
+        try encodePipeline(
+            encoder: encoder,
+            source: source,
+            dstTexture: dstTexture,
+            dims: dims,
+            params: params,
+            lut: lut,
+            blindRecipe: blindRecipe,
+            grainPhysics: grainPhysics,
+            workTexProvider: { index in
+                let workDesc = MTLTextureDescriptor.texture2DDescriptor(
+                    pixelFormat: .rgba16Float,
+                    width: dims.width,
+                    height: dims.height,
+                    mipmapped: false
+                )
+                workDesc.usage = [.shaderRead, .shaderWrite]
+                workDesc.storageMode = .private
+                while workTextures.count <= index {
+                    guard let t = self.device.makeTexture(descriptor: workDesc) else {
+                        throw RenderEngineError.textureAllocationFailed
+                    }
+                    workTextures.append(t)
+                }
+                return workTextures[index]
+            },
+            glowTexProvider: { _, w, h in
+                let desc = MTLTextureDescriptor.texture2DDescriptor(
+                    pixelFormat: .rgba16Float,
+                    width: w,
+                    height: h,
+                    mipmapped: false
+                )
+                desc.usage = [.shaderRead, .shaderWrite]
+                desc.storageMode = .private
+                guard let t = self.device.makeTexture(descriptor: desc) else {
+                    throw RenderEngineError.textureAllocationFailed
+                }
+                return t
+            }
+        )
+
+        encoder.endEncoding()
+
+        cmdBuffer.commit()
+        cmdBuffer.waitUntilCompleted()
+
+        if cmdBuffer.status != .completed {
+            throw RenderEngineError.commandBufferFailed
+        }
+
+        return dstTexture
+    }
+
+    /// Asynchronous, texture-pooled interactive preview render with GPU-computed histogram.
+    /// Does not block the caller thread; invokes `completion` from Metal's completion handler.
+    public func renderPreviewAsync(
+        source: MTLTexture,
+        params: EditParameters,
+        lut: LUT3D?,
+        grainPhysics: GrainPhysicsOptions = GrainPhysicsOptions(),
+        completion: @escaping @Sendable (Result<(MTLTexture, HistogramData), Error>) -> Void
+    ) {
+        do {
+            let dims = Self.computeOutputDimensions(
+                sourceWidth: source.width,
+                sourceHeight: source.height,
+                geometry: params.geometry,
+                targetMaxLongEdge: nil
+            )
+
+            previewLock.lock()
+            let dstTexture: MTLTexture
+            let work0: MTLTexture
+            let work1: MTLTexture
+            let mistA: MTLTexture
+            let mistB: MTLTexture
+            let haloA: MTLTexture
+            let haloB: MTLTexture
+            do {
+                dstTexture = try nextPreviewOutputTexture(width: dims.width, height: dims.height)
+                let glowDims = Self.computeGlowDimensions(dims: dims)
+                work0 = try ensureScratchTexture(&previewWorkTex0, width: dims.width, height: dims.height)
+                work1 = try ensureScratchTexture(&previewWorkTex1, width: dims.width, height: dims.height)
+                mistA = try ensureScratchTexture(&previewMistA, width: glowDims.w, height: glowDims.h)
+                mistB = try ensureScratchTexture(&previewMistB, width: glowDims.w, height: glowDims.h)
+                haloA = try ensureScratchTexture(&previewHaloA, width: glowDims.w, height: glowDims.h)
+                haloB = try ensureScratchTexture(&previewHaloB, width: glowDims.w, height: glowDims.h)
+                previewLock.unlock()
+            } catch {
+                previewLock.unlock()
+                throw error
+            }
+
+            guard let cmdBuffer = commandQueue.makeCommandBuffer(),
+                  let encoder = cmdBuffer.makeComputeCommandEncoder() else {
+                throw RenderEngineError.commandBufferFailed
+            }
+
+            let workPool = [work0, work1]
+            let glowPool = [mistA, mistB, haloA, haloB]
+
+            try encodePipeline(
+                encoder: encoder,
+                source: source,
+                dstTexture: dstTexture,
+                dims: dims,
+                params: params,
+                lut: lut,
+                blindRecipe: nil,
+                grainPhysics: grainPhysics,
+                workTexProvider: { idx in workPool[idx] },
+                glowTexProvider: { slot, _, _ in glowPool[slot] }
+            )
+
+            // Zero histogram buffer and encode GPU histogram pass on the same command buffer
+            memset(previewHistogramBuffer.contents(), 0, previewHistogramBuffer.length)
+            let gridW: UInt32 = 160
+            let gridH: UInt32 = 120
+            let bins = UInt32(histogramBins)
+            var gridInfo = SIMD4<UInt32>(gridW, gridH, bins, 0)
+
+            encoder.setComputePipelineState(histogramPipeline)
+            encoder.setTexture(dstTexture, index: 0)
+            encoder.setBuffer(previewHistogramBuffer, offset: 0, index: 0)
+            encoder.setBytes(&gridInfo, length: MemoryLayout<SIMD4<UInt32>>.stride, index: 1)
+
+            let hw = histogramPipeline.threadExecutionWidth
+            let hh = max(1, histogramPipeline.maxTotalThreadsPerThreadgroup / hw)
+            encoder.dispatchThreadgroups(
+                MTLSize(width: (Int(gridW) + hw - 1) / hw, height: (Int(gridH) + hh - 1) / hh, depth: 1),
+                threadsPerThreadgroup: MTLSize(width: hw, height: hh, depth: 1)
+            )
+
+            encoder.endEncoding()
+
+            let histBuf = previewHistogramBuffer
+            let binCount = histogramBins
+            let sampledTotal = Int(gridW * gridH)
+            cmdBuffer.addCompletedHandler { buf in
+                if buf.status != .completed {
+                    completion(.failure(RenderEngineError.commandBufferFailed))
+                    return
+                }
+                let hist = Self.parseHistogramBuffer(histBuf, bins: binCount, sampledTotal: sampledTotal)
+                completion(.success((dstTexture, hist)))
+            }
+
+            cmdBuffer.commit()
+        } catch {
+            completion(.failure(error))
+        }
+    }
+
+    private static func computeGlowDimensions(dims: (width: Int, height: Int)) -> (w: Int, h: Int) {
+        let longEdge = max(dims.width, dims.height)
+        let targetLong = min(512, max(16, longEdge / 2))
+        let scale = Double(targetLong) / Double(max(1, longEdge))
+        return (
+            w: max(16, Int((Double(dims.width) * scale).rounded())),
+            h: max(16, Int((Double(dims.height) * scale).rounded()))
+        )
+    }
+
+    private func nextPreviewOutputTexture(width: Int, height: Int) throws -> MTLTexture {
+        if previewOutputRing.count < 2 ||
+            previewOutputRing[0].width != width ||
+            previewOutputRing[0].height != height {
+            previewOutputRing.removeAll(keepingCapacity: true)
+            let desc = MTLTextureDescriptor.texture2DDescriptor(
+                pixelFormat: .rgba16Float,
+                width: width,
+                height: height,
+                mipmapped: false
+            )
+            desc.usage = [.shaderRead, .shaderWrite, .renderTarget]
+            desc.storageMode = .private
+            for _ in 0..<2 {
+                guard let tex = device.makeTexture(descriptor: desc) else {
+                    throw RenderEngineError.textureAllocationFailed
+                }
+                previewOutputRing.append(tex)
+            }
+            previewRingIndex = 0
+        }
+        let tex = previewOutputRing[previewRingIndex]
+        previewRingIndex = (previewRingIndex + 1) % previewOutputRing.count
+        return tex
+    }
+
+    private func ensureScratchTexture(_ slot: inout MTLTexture?, width: Int, height: Int) throws -> MTLTexture {
+        if let existing = slot, existing.width == width, existing.height == height {
+            return existing
+        }
+        let desc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .rgba16Float,
+            width: width,
+            height: height,
+            mipmapped: false
+        )
+        desc.usage = [.shaderRead, .shaderWrite]
+        desc.storageMode = .private
+        guard let tex = device.makeTexture(descriptor: desc) else {
+            throw RenderEngineError.textureAllocationFailed
+        }
+        slot = tex
+        return tex
+    }
+
+    private static func parseHistogramBuffer(_ buffer: MTLBuffer, bins: Int, sampledTotal: Int) -> HistogramData {
+        let ptr = buffer.contents().bindMemory(to: UInt32.self, capacity: bins * 4 + 2)
+        var rBins = [Int](repeating: 0, count: bins)
+        var gBins = [Int](repeating: 0, count: bins)
+        var bBins = [Int](repeating: 0, count: bins)
+        var lBins = [Int](repeating: 0, count: bins)
+
+        for i in 0..<bins {
+            rBins[i] = Int(ptr[i])
+            gBins[i] = Int(ptr[bins + i])
+            bBins[i] = Int(ptr[bins * 2 + i])
+            lBins[i] = Int(ptr[bins * 3 + i])
+        }
+        let shadowClipCount = Int(ptr[bins * 4])
+        let hiClipCount = Int(ptr[bins * 4 + 1])
+
+        let peak = max(1, max(rBins.max() ?? 1, gBins.max() ?? 1, bBins.max() ?? 1, lBins.max() ?? 1))
+        let denom = Float(peak)
+        return HistogramData(
+            red: rBins.map { Float($0) / denom },
+            green: gBins.map { Float($0) / denom },
+            blue: bBins.map { Float($0) / denom },
+            luma: lBins.map { Float($0) / denom },
+            shadowClipped: Float(shadowClipCount) / Float(max(1, sampledTotal)) > 0.015,
+            highlightClipped: Float(hiClipCount) / Float(max(1, sampledTotal)) > 0.015
+        )
+    }
+
+    private func encodePipeline(
+        encoder: MTLComputeCommandEncoder,
+        source: MTLTexture,
+        dstTexture: MTLTexture,
+        dims: (width: Int, height: Int),
+        params: EditParameters,
+        lut: LUT3D?,
+        blindRecipe: BlindDevelopRecipe?,
+        grainPhysics: GrainPhysicsOptions,
+        workTexProvider: (Int) throws -> MTLTexture,
+        glowTexProvider: (Int, Int, Int) throws -> MTLTexture
+    ) throws {
         let curveTex = try getOrBuildCurveTexture(curves: params.curves)
         let lutTex: MTLTexture
         if let lut = lut {
@@ -342,35 +620,22 @@ public final class RenderEngine: @unchecked Sendable {
             )
         )
 
-        guard let cmdBuffer = commandQueue.makeCommandBuffer(),
-              let encoder = cmdBuffer.makeComputeCommandEncoder() else {
-            throw RenderEngineError.commandBufferFailed
-        }
-
         let useMist = params.mist > 0.001
         let useHalation = params.halation.intensity > 0.001
         let useBlind = blindRecipe != nil
 
-        func makePrivateWorkTex() throws -> MTLTexture {
-            let workDesc = MTLTextureDescriptor.texture2DDescriptor(
-                pixelFormat: .rgba16Float,
-                width: dims.width,
-                height: dims.height,
-                mipmapped: false
-            )
-            workDesc.usage = [.shaderRead, .shaderWrite]
-            workDesc.storageMode = .private
-            guard let t = device.makeTexture(descriptor: workDesc) else {
-                throw RenderEngineError.textureAllocationFailed
-            }
+        var nextWorkIdx = 0
+        func allocWorkTex() throws -> MTLTexture {
+            let t = try workTexProvider(nextWorkIdx)
+            nextWorkIdx += 1
             return t
         }
 
-        let blindInputTex: MTLTexture? = useBlind ? try makePrivateWorkTex() : nil
+        let blindInputTex: MTLTexture? = useBlind ? try allocWorkTex() : nil
         let postHalationTarget = blindInputTex ?? dstTexture
-        let halationInputTex: MTLTexture? = useHalation ? try makePrivateWorkTex() : nil
+        let halationInputTex: MTLTexture? = useHalation ? try allocWorkTex() : nil
         let postMistTarget = halationInputTex ?? postHalationTarget
-        let processTarget: MTLTexture = useMist ? try makePrivateWorkTex() : postMistTarget
+        let processTarget: MTLTexture = useMist ? try allocWorkTex() : postMistTarget
 
         encoder.setComputePipelineState(computePipeline)
         encoder.setTexture(source, index: 0)
@@ -391,35 +656,13 @@ public final class RenderEngine: @unchecked Sendable {
         encoder.dispatchThreadgroups(threadgroups, threadsPerThreadgroup: threadsPerGroup)
 
         let isBWStock = CuratedFilmCatalog.stock(for: params.filmLUT.selectedPresetID)?.category == .blackAndWhite
-
-        // Resolution-independent glow working dimensions (capped at 512px long edge)
-        // so 2048px live preview, full-res HQ, and JPEG export share identical optical spread.
-        func makeGlowDimensions() -> (w: Int, h: Int) {
-            let longEdge = max(dims.width, dims.height)
-            let targetLong = min(512, max(16, longEdge / 2))
-            let scale = Double(targetLong) / Double(max(1, longEdge))
-            return (
-                w: max(16, Int((Double(dims.width) * scale).rounded())),
-                h: max(16, Int((Double(dims.height) * scale).rounded()))
-            )
-        }
+        let glowDims = Self.computeGlowDimensions(dims: dims)
 
         if useMist {
-            let glowDims = makeGlowDimensions()
             let mistW = glowDims.w
             let mistH = glowDims.h
-            let mistDesc = MTLTextureDescriptor.texture2DDescriptor(
-                pixelFormat: .rgba16Float,
-                width: mistW,
-                height: mistH,
-                mipmapped: false
-            )
-            mistDesc.usage = [.shaderRead, .shaderWrite]
-            mistDesc.storageMode = .private
-            guard let mistA = device.makeTexture(descriptor: mistDesc),
-                  let mistB = device.makeTexture(descriptor: mistDesc) else {
-                throw RenderEngineError.textureAllocationFailed
-            }
+            let mistA = try glowTexProvider(0, mistW, mistH)
+            let mistB = try glowTexProvider(1, mistW, mistH)
 
             let mistGroups = MTLSize(
                 width: (mistW + w - 1) / w,
@@ -427,7 +670,6 @@ public final class RenderEngine: @unchecked Sendable {
                 depth: 1
             )
 
-            // 1. Extract broad highlight veil
             var mistExtract = SIMD4<Float>(0.28, Float(mistW), Float(mistH), isBWStock ? 4.0 : 3.0)
             encoder.setComputePipelineState(halationExtractPipeline)
             encoder.setTexture(processTarget, index: 0)
@@ -435,7 +677,6 @@ public final class RenderEngine: @unchecked Sendable {
             encoder.setBytes(&mistExtract, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
             encoder.dispatchThreadgroups(mistGroups, threadsPerThreadgroup: threadsPerGroup)
 
-            // 2. Cascaded separable Gaussian blur (smooth optical diffusion, zero ghosting)
             encoder.setComputePipelineState(halationBlurPipeline)
             for radius: Float in [1.6, 3.2] {
                 var blurH = SIMD4<Float>(radius, 0, Float(mistW), Float(mistH))
@@ -451,7 +692,6 @@ public final class RenderEngine: @unchecked Sendable {
                 encoder.dispatchThreadgroups(mistGroups, threadsPerThreadgroup: threadsPerGroup)
             }
 
-            // 3. Soft screen composite onto postMistTarget
             var mistComp = SIMD4<Float>(params.mist * 0.55, Float(dims.width), Float(dims.height), 0)
             encoder.setComputePipelineState(halationCompositePipeline)
             encoder.setTexture(processTarget, index: 0)
@@ -462,21 +702,10 @@ public final class RenderEngine: @unchecked Sendable {
         }
 
         if useHalation {
-            let glowDims = makeGlowDimensions()
             let haloW = glowDims.w
             let haloH = glowDims.h
-            let haloDesc = MTLTextureDescriptor.texture2DDescriptor(
-                pixelFormat: .rgba16Float,
-                width: haloW,
-                height: haloH,
-                mipmapped: false
-            )
-            haloDesc.usage = [.shaderRead, .shaderWrite]
-            haloDesc.storageMode = .private
-            guard let haloA = device.makeTexture(descriptor: haloDesc),
-                  let haloB = device.makeTexture(descriptor: haloDesc) else {
-                throw RenderEngineError.textureAllocationFailed
-            }
+            let haloA = try glowTexProvider(2, haloW, haloH)
+            let haloB = try glowTexProvider(3, haloW, haloH)
 
             let haloGroups = MTLSize(
                 width: (haloW + w - 1) / w,
@@ -484,7 +713,6 @@ public final class RenderEngine: @unchecked Sendable {
                 depth: 1
             )
 
-            // 1. Extract bright highlights
             let modeCode: Float = isBWStock ? 2.0 : (params.halation.mode == .bloom ? 1.0 : 0.0)
             var extractParams = SIMD4<Float>(params.halation.threshold, Float(haloW), Float(haloH), modeCode)
             encoder.setComputePipelineState(halationExtractPipeline)
@@ -493,7 +721,6 @@ public final class RenderEngine: @unchecked Sendable {
             encoder.setBytes(&extractParams, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
             encoder.dispatchThreadgroups(haloGroups, threadsPerThreadgroup: threadsPerGroup)
 
-            // 2. Cascaded 2-stage separable Gaussian blur (smooth wide-spread halation, zero ghosting)
             let r = max(0.5, params.halation.radius)
             encoder.setComputePipelineState(halationBlurPipeline)
             for passScale: Float in [0.65, 1.25] {
@@ -511,7 +738,6 @@ public final class RenderEngine: @unchecked Sendable {
                 encoder.dispatchThreadgroups(haloGroups, threadsPerThreadgroup: threadsPerGroup)
             }
 
-            // 4. Composite onto postHalationTarget
             var compParams = SIMD4<Float>(params.halation.intensity, Float(dims.width), Float(dims.height), 0)
             encoder.setComputePipelineState(halationCompositePipeline)
             encoder.setTexture(postMistTarget, index: 0)
@@ -522,7 +748,6 @@ public final class RenderEngine: @unchecked Sendable {
         }
 
         if let recipe = blindRecipe, let inputTex = blindInputTex {
-            let isBWStock = CuratedFilmCatalog.stock(for: params.filmLUT.selectedPresetID)?.category == .blackAndWhite
             let seedFloat = Float(recipe.seed % 65521) + 1.0
             var blindUniforms = BlindUniforms(
                 meta: SIMD4<Float>(seedFloat, Float(dims.width), Float(dims.height), isBWStock ? 1.0 : 0.0),
@@ -540,41 +765,28 @@ public final class RenderEngine: @unchecked Sendable {
             encoder.setBytes(&blindUniforms, length: MemoryLayout<BlindUniforms>.stride, index: 0)
             encoder.dispatchThreadgroups(threadgroups, threadsPerThreadgroup: threadsPerGroup)
         }
-
-        encoder.endEncoding()
-
-        cmdBuffer.commit()
-        cmdBuffer.waitUntilCompleted()
-
-        if cmdBuffer.status != .completed {
-            throw RenderEngineError.commandBufferFailed
-        }
-
-        return dstTexture
     }
 
     // MARK: - Texture Caches
 
     private func getOrBuildCurveTexture(curves: ToneCurves) throws -> MTLTexture {
+        cacheLock.lock()
         if let cached = cachedCurveTexture, cachedCurves == curves {
+            cacheLock.unlock()
             return cached
         }
+        cacheLock.unlock()
+
         let resolution = 1024
         let baked = SplineCurve.bake(curves: curves, resolution: resolution)
 
-        let tex: MTLTexture
-        if let existing = cachedCurveTexture {
-            tex = existing
-        } else {
-            let desc = MTLTextureDescriptor()
-            desc.textureType = .type1D
-            desc.pixelFormat = .rgba32Float
-            desc.width = resolution
-            desc.usage = [.shaderRead]
-            guard let created = device.makeTexture(descriptor: desc) else {
-                throw RenderEngineError.textureAllocationFailed
-            }
-            tex = created
+        let desc = MTLTextureDescriptor()
+        desc.textureType = .type1D
+        desc.pixelFormat = .rgba32Float
+        desc.width = resolution
+        desc.usage = [.shaderRead]
+        guard let tex = device.makeTexture(descriptor: desc) else {
+            throw RenderEngineError.textureAllocationFailed
         }
 
         baked.withUnsafeBytes { ptr in
@@ -585,17 +797,23 @@ public final class RenderEngine: @unchecked Sendable {
                 bytesPerRow: resolution * MemoryLayout<SIMD4<Float>>.stride
             )
         }
+
+        cacheLock.lock()
         cachedCurveTexture = tex
         cachedCurves = curves
+        cacheLock.unlock()
         return tex
     }
 
     private func getOrBuildLUTTexture(lut: LUT3D) throws -> MTLTexture {
+        cacheLock.lock()
         if let cached = cachedLUTTexture,
            cachedLUTTitle == lut.title,
            cachedLUTSize == lut.size {
+            cacheLock.unlock()
             return cached
         }
+        cacheLock.unlock()
 
         let n = lut.size
         let desc = MTLTextureDescriptor()
@@ -622,9 +840,11 @@ public final class RenderEngine: @unchecked Sendable {
             )
         }
 
+        cacheLock.lock()
         cachedLUTTexture = tex
         cachedLUTTitle = lut.title
         cachedLUTSize = lut.size
+        cacheLock.unlock()
         return tex
     }
 

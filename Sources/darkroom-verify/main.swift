@@ -116,7 +116,7 @@ struct VerifyRunner {
 
         // 5. Curated 24-Stock Bundled .dlut Catalog & B&W Neutrality (zero HaldCLUT/ dependency)
         let catalog = CuratedFilmCatalog()
-        try check(CuratedFilmCatalog.allStocks.count == 46, "CuratedFilmCatalog has 46 stocks")
+        try check(CuratedFilmCatalog.allStocks.count == 49, "CuratedFilmCatalog has 49 stocks")
         for stock in CuratedFilmCatalog.allStocks {
             let lut = catalog.loadLUT(for: stock.id)
             try check(lut != nil && (lut?.size ?? 0) == 48, "Curated bundled .dlut \(stock.code) (\(stock.name)) size 48")
@@ -126,8 +126,16 @@ struct VerifyRunner {
                     try check(abs(v.x - v.y) < 1e-4 && abs(v.y - v.z) < 1e-4, "B&W stock \(stock.code) must be pure monochrome")
                 }
             }
+            if stock.brand == "Darkroom", let lut = lut {
+                let n = lut.size
+                for i in 0..<n {
+                    let idx = i + i * n + i * n * n
+                    let v = lut.data[idx]
+                    try check(abs(v.x - v.y) < 1e-4 && abs(v.y - v.z) < 1e-4, "Darkroom stock \(stock.code) must preserve neutral gray axis")
+                }
+            }
         }
-        print("[PASS] 5. CuratedFilmCatalog (46 bundled .dlut stocks, size 48, B&W pure monochrome)")
+        print("[PASS] 5. CuratedFilmCatalog (49 stocks: 3 Darkroom neutral + 46 bundled .dlut, size 48)")
 
         // 6. Orthogonal BlindDevelopRecipe Probabilities
         var sawLeakOnly = false, sawDustOnly = false, sawUnevenOnly = false, sawClean = false
@@ -525,7 +533,7 @@ struct VerifyRunner {
             try checkEqual(c111.z, 1, accuracy: 0.02, "Identity (1,1,1) B")
 
             let catalog = CuratedFilmCatalog()
-            try check(CuratedFilmCatalog.allStocks.count == 46, "CuratedFilmCatalog has 46 stocks")
+            try check(CuratedFilmCatalog.allStocks.count == 49, "CuratedFilmCatalog has 49 stocks")
             for stock in CuratedFilmCatalog.allStocks {
                 let lut = catalog.loadLUT(for: stock.id)
                 try check(lut != nil && (lut?.size ?? 0) == 48, "Curated bundled .dlut \(stock.code) (\(stock.name)) size 48")

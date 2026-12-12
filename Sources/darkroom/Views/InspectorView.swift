@@ -123,7 +123,7 @@ struct InspectorView: View {
     }
 
     private var groupedStocks: [(brand: String, stocks: [CuratedFilmStock])] {
-        let brandOrder = ["Kodak", "Fuji", "Ilford", "Agfa", "Polaroid", "Rollei", "Lomography"]
+        let brandOrder = ["Darkroom", "Kodak", "Fuji", "Ilford", "Agfa", "Polaroid", "Rollei", "Lomography"]
         return brandOrder.compactMap { brand in
             let matching = filteredStocks.filter { $0.brand == brand }
             return matching.isEmpty ? nil : (brand, matching)
@@ -170,6 +170,17 @@ struct InspectorView: View {
                                         .font(.system(size: 9, weight: .bold, design: .monospaced))
                                         .tracking(1.1)
                                         .foregroundStyle(DarkroomTheme.warmStone.opacity(0.85))
+                                    if group.brand == "Darkroom" {
+                                        Text(settings.t(.darkroomBuiltInBadge))
+                                            .font(.system(size: 8.5, weight: .semibold))
+                                            .foregroundStyle(DarkroomTheme.brandAccentColor(for: group.brand))
+                                            .padding(.horizontal, 5)
+                                            .padding(.vertical, 1.5)
+                                            .background(
+                                                DarkroomTheme.brandAccentColor(for: group.brand).opacity(0.14),
+                                                in: Capsule()
+                                            )
+                                    }
                                 }
                                 .padding(.top, 2)
                                 .padding(.leading, 2)
@@ -182,11 +193,19 @@ struct InspectorView: View {
                                         title: stock.name,
                                         accent: cardAccent,
                                         isMonochrome: isBW,
+                                        tag: stockTag(for: stock),
                                         isSelected: viewModel.params.filmLUT.selectedPresetID == stock.id,
                                         isFavorite: settings.favoriteStockIDs.contains(stock.id),
                                         onSelect: { viewModel.selectStock(stock) },
                                         onToggleFavorite: { settings.toggleFavorite(stock.id) }
                                     )
+                                }
+
+                                if group.brand == "Darkroom" {
+                                    Rectangle()
+                                        .fill(DarkroomTheme.hairline)
+                                        .frame(height: 1)
+                                        .padding(.top, 4)
                                 }
                             }
                         }
@@ -549,6 +568,15 @@ struct InspectorView: View {
         }
     }
 
+    private func stockTag(for stock: CuratedFilmStock) -> String? {
+        switch stock.id {
+        case "darkroomNeutral100": return settings.t(.stockTagNeutral)
+        case "darkroomPrint200": return settings.t(.stockTagPrint)
+        case "darkroomSlide50": return settings.t(.stockTagSlide)
+        default: return nil
+        }
+    }
+
     private func grainProfileLabel(_ profile: GrainProfile) -> String {
         switch profile {
         case .none: return settings.t(.grainNone)
@@ -579,6 +607,7 @@ private struct FilmBoxCard: View {
     let title: String
     let accent: Color
     let isMonochrome: Bool
+    var tag: String? = nil
     let isSelected: Bool
     let isFavorite: Bool?
     let onSelect: () -> Void
@@ -610,7 +639,14 @@ private struct FilmBoxCard: View {
 
                     Spacer(minLength: 4)
 
-                    if isMonochrome {
+                    if let tag = tag, !tag.isEmpty {
+                        Text(tag)
+                            .font(.system(size: 8, weight: .bold, design: .monospaced))
+                            .foregroundStyle(accent)
+                            .padding(.horizontal, 4)
+                            .padding(.vertical, 2)
+                            .background(accent.opacity(0.14), in: RoundedRectangle(cornerRadius: 3))
+                    } else if isMonochrome {
                         Text("B&W")
                             .font(.system(size: 8, weight: .bold, design: .monospaced))
                             .foregroundStyle(Color(white: 0.72))

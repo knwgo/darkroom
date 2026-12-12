@@ -229,30 +229,50 @@ struct MetalCanvasView: NSViewRepresentable {
     }
 
     func updateNSView(_ nsView: InteractiveMTKView, context: Context) {
+        let effectiveLoupeActive = isLoupeActive && isInteractive
+        let coord = context.coordinator
+        let textureID = texture.map(ObjectIdentifier.init)
+        let displayChanged = coord.lastRenderVersion != renderVersion
+            || coord.lastTextureID != textureID
+            || coord.lastIsLinearSource != isLinearSource
+            || coord.lastZoomScale != zoomScale
+            || coord.lastPanOffset != panOffset
+            || coord.lastIsLoupeActive != effectiveLoupeActive
+            || coord.lastLoupeMagnification != loupeMagnification
+
         nsView.isInteractive = isInteractive
         nsView.currentZoomScale = zoomScale
-        nsView.isLoupeActive = isLoupeActive && isInteractive
+        nsView.isLoupeActive = effectiveLoupeActive
 
-        context.coordinator.texture = texture
-        context.coordinator.isLinearSource = isLinearSource
-        context.coordinator.zoomScale = zoomScale
-        context.coordinator.panOffset = panOffset
-        context.coordinator.isLoupeActive = isLoupeActive && isInteractive
-        context.coordinator.loupeMagnification = loupeMagnification
+        coord.texture = texture
+        coord.isLinearSource = isLinearSource
+        coord.zoomScale = zoomScale
+        coord.panOffset = panOffset
+        coord.isLoupeActive = effectiveLoupeActive
+        coord.loupeMagnification = loupeMagnification
 
-        if !(isLoupeActive && isInteractive) {
-            context.coordinator.loupePointInView = nil
-        } else if context.coordinator.loupePointInView == nil,
+        if !effectiveLoupeActive {
+            coord.loupePointInView = nil
+        } else if coord.loupePointInView == nil,
                   let win = nsView.window {
             let winPt = win.mouseLocationOutsideOfEventStream
             let viewPt = nsView.convert(winPt, from: nil)
             if nsView.bounds.contains(viewPt) {
-                context.coordinator.loupePointInView = viewPt
+                coord.loupePointInView = viewPt
             }
         }
 
-        context.coordinator.updateBadgeLayer(in: nsView)
-        nsView.setNeedsDisplay(nsView.bounds)
+        if displayChanged {
+            coord.lastRenderVersion = renderVersion
+            coord.lastTextureID = textureID
+            coord.lastIsLinearSource = isLinearSource
+            coord.lastZoomScale = zoomScale
+            coord.lastPanOffset = panOffset
+            coord.lastIsLoupeActive = effectiveLoupeActive
+            coord.lastLoupeMagnification = loupeMagnification
+            coord.updateBadgeLayer(in: nsView)
+            nsView.setNeedsDisplay(nsView.bounds)
+        }
     }
 
     final class Coordinator: NSObject, MTKViewDelegate {
@@ -264,6 +284,14 @@ struct MetalCanvasView: NSViewRepresentable {
         var isLoupeActive: Bool = false
         var loupeMagnification: LoupeMagnification = .x4
         var loupePointInView: CGPoint?
+
+        var lastRenderVersion: Int = -1
+        var lastTextureID: ObjectIdentifier?
+        var lastIsLinearSource: Bool = false
+        var lastZoomScale: CGFloat = 1.0
+        var lastPanOffset: CGSize = .zero
+        var lastIsLoupeActive: Bool = false
+        var lastLoupeMagnification: LoupeMagnification = .x4
 
         private let loupeRadiusPt: CGFloat = 118.0
         private var badgeLayer: CATextLayer?

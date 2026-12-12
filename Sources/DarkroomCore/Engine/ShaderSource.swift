@@ -1027,6 +1027,43 @@ public enum ShaderSource {
         dstTex.write(float4(clamp(rgb, 0.0f, 1.0f), 1.0f), gid);
     }
 
+    // MARK: - GPU Histogram Kernel
+
+    kernel void darkroom_histogram(
+        texture2d<float, access::sample> srcTex [[texture(0)]],
+        device atomic_uint* histBuf [[buffer(0)]],
+        constant uint4& gridInfo [[buffer(1)]],
+        uint2 gid [[thread_position_in_grid]]
+    ) {
+        uint gridW = gridInfo.x;
+        uint gridH = gridInfo.y;
+        uint bins = gridInfo.z;
+        if (gid.x >= gridW || gid.y >= gridH || bins < 2) return;
+
+        constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::nearest);
+        float2 uv = (float2(gid) + 0.5f) / float2(gridW, gridH);
+        float3 rgb = clamp(srcTex.sample(s, uv).rgb, 0.0f, 1.0f);
+        float l = 0.2126f * rgb.x + 0.7152f * rgb.y + 0.0722f * rgb.z;
+
+        uint maxIdx = bins - 1;
+        uint rBin = min(maxIdx, uint(rgb.x * float(maxIdx)));
+        uint gBin = min(maxIdx, uint(rgb.y * float(maxIdx)));
+        uint bBin = min(maxIdx, uint(rgb.z * float(maxIdx)));
+        uint lBin = min(maxIdx, uint(l * float(maxIdx)));
+
+        atomic_fetch_add_explicit(&histBuf[rBin], 1u, memory_order_relaxed);
+        atomic_fetch_add_explicit(&histBuf[bins + gBin], 1u, memory_order_relaxed);
+        atomic_fetch_add_explicit(&histBuf[bins * 2u + bBin], 1u, memory_order_relaxed);
+        atomic_fetch_add_explicit(&histBuf[bins * 3u + lBin], 1u, memory_order_relaxed);
+
+        if (l <= 0.005f) {
+            atomic_fetch_add_explicit(&histBuf[bins * 4u], 1u, memory_order_relaxed);
+        }
+        if (l >= 0.995f) {
+            atomic_fetch_add_explicit(&histBuf[bins * 4u + 1u], 1u, memory_order_relaxed);
+        }
+    }
+
     // MARK: - Display Shaders for MTKView
 
     struct VertexOut {

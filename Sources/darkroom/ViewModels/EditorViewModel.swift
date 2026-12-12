@@ -179,6 +179,9 @@ final class EditorViewModel: ObservableObject {
     private var fullResRenderTask: Task<Void, Never>?
     private var saveDebounceTask: Task<Void, Never>?
     private var isSuppressingPersist = false
+    private var isPreviewRendering = false
+    private var hasPendingPreviewRender = false
+    private var previewGeneration: Int = 0
 
     var filteredItems: [FilmFrame] {
         libraryItems.filter { filter.matches($0) }
@@ -439,6 +442,8 @@ final class EditorViewModel: ObservableObject {
             loupeImage = nil
             currentActiveURL = nil
             metadata = nil
+            previewGeneration &+= 1
+            hasPendingPreviewRender = false
             proxyTexture = nil
             outputTexture = nil
             fullResTexture = nil
@@ -509,6 +514,8 @@ final class EditorViewModel: ObservableObject {
             if let active = currentActiveURL, trashedSet.contains(active) {
                 currentActiveURL = nil
                 metadata = nil
+                previewGeneration &+= 1
+                hasPendingPreviewRender = false
                 proxyTexture = nil
                 outputTexture = nil
                 fullResTexture = nil
@@ -827,6 +834,8 @@ final class EditorViewModel: ObservableObject {
                     self.isSuppressingPersist = true
                     self.currentActiveURL = url
                     self.metadata = meta
+                    self.previewGeneration &+= 1
+                    self.hasPendingPreviewRender = false
                     self.proxyTexture = tex
                     self.params = savedEdits
                     self.draftCrop = CGRect(
@@ -901,11 +910,20 @@ final class EditorViewModel: ObservableObject {
         let snapshotParams = params
         let snapshotLUT = activeLUT
         let snapshotPhysics = settings.grainPhysics
-        isUpgradingFullRes = true
+        if immediate && !isUpgradingFullRes {
+            isUpgradingFullRes = true
+        }
 
         fullResRenderTask = Task.detached(priority: .userInitiated) {
             if !immediate {
-                try? await Task.sleep(nanoseconds: 180_000_000)
+                try? await Task.sleep(nanoseconds: 260_000_000)
+                if Task.isCancelled { return }
+                await MainActor.run {
+                    guard self.currentActiveURL == url, !Task.isCancelled else { return }
+                    if !self.isUpgradingFullRes {
+                        self.isUpgradingFullRes = true
+                    }
+                }
             }
             if Task.isCancelled { return }
 
@@ -943,8 +961,10 @@ final class EditorViewModel: ObservableObject {
         catalogStore.update(url: url, edits: params)
         let edited = params != EditParameters()
         if let idx = libraryItems.firstIndex(where: { $0.url == url }) {
-            libraryItems[idx].hasEdits = edited
-            libraryItems[idx].isPrinted = false
+            if libraryItems[idx].hasEdits != edited || libraryItems[idx].isPrinted {
+                libraryItems[idx].hasEdits = edited
+                libraryItems[idx].isPrinted = false
+            }
         }
         saveDebounceTask?.cancel()
         saveDebounceTask = Task { [weak self] in
@@ -955,6 +975,21 @@ final class EditorViewModel: ObservableObject {
     }
 
     func reprocess() {
+        guard renderEngine != nil, proxyTexture != nil else { return }
+
+        fullResRenderTask?.cancel()
+        if !isCropping && fullResTexture != nil {
+            scheduleFullResRender(immediate: false)
+        }
+
+        if isPreviewRendering {
+            hasPendingPreviewRender = true
+            return
+        }
+        startPreviewRender()
+    }
+
+    private func startPreviewRender() {
         guard let engine = renderEngine, let source = proxyTexture else { return }
         var effectiveParams = params
         if isCropping {
@@ -963,23 +998,37 @@ final class EditorViewModel: ObservableObject {
             effectiveParams.geometry.cropWidth = 1
             effectiveParams.geometry.cropHeight = 1
         }
-        do {
-            let outTex = try engine.render(
-                source: source,
-                params: effectiveParams,
-                lut: activeLUT,
-                targetMaxLongEdge: nil,
-                grainPhysics: settings.grainPhysics
-            )
-            outputTexture = outTex
-            fullResOutputTexture = nil
-            histogram = engine.computeHistogram(from: outTex)
-            renderVersion &+= 1
-            if !isCropping && fullResTexture != nil {
-                scheduleFullResRender(immediate: false)
+
+        isPreviewRendering = true
+        hasPendingPreviewRender = false
+        let generation = previewGeneration
+        let lut = activeLUT
+        let physics = settings.grainPhysics
+
+        engine.renderPreviewAsync(
+            source: source,
+            params: effectiveParams,
+            lut: lut,
+            grainPhysics: physics
+        ) { result in
+            Task { @MainActor [weak self] in
+                guard let self = self else { return }
+                self.isPreviewRendering = false
+                if self.previewGeneration == generation {
+                    switch result {
+                    case .success(let (outTex, hist)):
+                        self.outputTexture = outTex
+                        self.fullResOutputTexture = nil
+                        self.histogram = hist
+                        self.renderVersion &+= 1
+                    case .failure(let error):
+                        self.errorMessage = error.localizedDescription
+                    }
+                }
+                if self.hasPendingPreviewRender && self.proxyTexture != nil {
+                    self.startPreviewRender()
+                }
             }
-        } catch {
-            errorMessage = error.localizedDescription
         }
     }
 

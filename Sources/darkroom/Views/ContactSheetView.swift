@@ -991,6 +991,12 @@ private struct SingleSlideLightTableView: View {
         let silverInk = Color(red: 0.84, green: 0.83, blue: 0.79).opacity(0.90)
 
         switch stock.brand.lowercased() {
+        case "darkroom":
+            return (
+                "DARKROOM  \(cleanModel)",
+                "STANDARD  \(stock.code)",
+                Color(red: 0.90, green: 0.62, blue: 0.22).opacity(0.92)
+            )
         case "kodak":
             return (
                 "KODAK \(cleanModel)",

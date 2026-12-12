@@ -32,8 +32,8 @@
   <img src="docs/screenshots/light-table.jpg" width="820" alt="5000K 反转片观片台" />
 </p>
 
-### 46 款内置经典胶片
-内置 Kodak、Fuji、Ilford、Agfa、Polaroid、Rollei、Lomography 七个品牌共 46 款经典胶片风格，涵盖彩色负片、反转片、一次成像与纯银盐黑白卷，支持收藏筛选与胶片浓度调节。
+### 49 款内置胶片风格（含 3 款 Darkroom 内置标准卷）
+包含 3 款保留原始色彩、仅赋予胶片高光滚降与减色法密度的 Darkroom 中性标准卷（`Neutral 100` / `Print 200` / `Slide 50`），以及 Kodak、Fuji、Ilford、Agfa、Polaroid、Rollei、Lomography 七个品牌共 46 款经典胶片风格，涵盖彩色负片、反转片、一次成像与纯银盐黑白卷，支持收藏筛选与胶片浓度调节。
 
 ### 胶片氛围、物理颗粒与暗房光学
 面向主流相机 RAW 格式（NEF、ARW、CR2/CR3、RAF、DNG 等），围绕真实的胶片光学与质感打造：

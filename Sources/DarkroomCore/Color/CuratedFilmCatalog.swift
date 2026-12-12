@@ -37,6 +37,41 @@ public struct CuratedFilmStock: Identifiable, Hashable, Sendable {
 
 public final class CuratedFilmCatalog: @unchecked Sendable {
     public static let allStocks: [CuratedFilmStock] = [
+        // MARK: - Darkroom (3)
+        CuratedFilmStock(
+            id: "darkroomNeutral100",
+            code: "DR100",
+            name: "Darkroom Neutral 100",
+            brand: "Darkroom",
+            category: .color,
+            subtitleZh: "严格中性标准负片，柔和高光滚降与自然色彩厚度",
+            subtitleEn: "Neutral color negative with smooth highlight roll-off",
+            haldRelativePath: "",
+            fallbackBuiltinID: "darkroomNeutral100"
+        ),
+        CuratedFilmStock(
+            id: "darkroomPrint200",
+            code: "DR200",
+            name: "Darkroom Print 200",
+            brand: "Darkroom",
+            category: .color,
+            subtitleZh: "温润暗房相纸质感，柔和反差与空气感暗部",
+            subtitleEn: "Soft matte print tone with gentle contrast & airy shadows",
+            haldRelativePath: "",
+            fallbackBuiltinID: "darkroomPrint200"
+        ),
+        CuratedFilmStock(
+            id: "darkroomSlide50",
+            code: "DR50",
+            name: "Darkroom Slide 50",
+            brand: "Darkroom",
+            category: .color,
+            subtitleZh: "中性通透反转片，扎实暗部与深邃减色法色彩密度",
+            subtitleEn: "Neutral positive slide with deep shadows & rich color density",
+            haldRelativePath: "",
+            fallbackBuiltinID: "darkroomSlide50"
+        ),
+
         // MARK: - Kodak (14)
         CuratedFilmStock(
             id: "portra400",
