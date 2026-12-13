@@ -29,16 +29,11 @@ enum DarkroomStage: Int, CaseIterable, Identifiable {
     }
 }
 
-private enum FilmShelfFilter: String, CaseIterable {
-    case all, favorites, color, bw
-}
-
 struct InspectorView: View {
     @ObservedObject var viewModel: EditorViewModel
     @ObservedObject var settings: AppSettings
 
     @State private var activeStage: DarkroomStage = .emulsion
-    @State private var shelfFilter: FilmShelfFilter = .all
 
     var body: some View {
         VStack(spacing: 0) {
@@ -113,7 +108,7 @@ struct InspectorView: View {
 
     private var filteredStocks: [CuratedFilmStock] {
         CuratedFilmCatalog.allStocks.filter { stock in
-            switch shelfFilter {
+            switch viewModel.filmShelfFilter {
             case .all: return true
             case .favorites: return settings.favoriteStockIDs.contains(stock.id)
             case .color: return stock.category == .color
@@ -134,7 +129,7 @@ struct InspectorView: View {
         VStack(alignment: .leading, spacing: 12) {
             DarkroomSectionCard(title: settings.t(.filmStock)) {
                 DarkroomSegmentedControl(
-                    selection: $shelfFilter,
+                    selection: $viewModel.filmShelfFilter,
                     options: [
                         DarkroomSegmentOption(value: FilmShelfFilter.all, title: settings.t(.haldCategoryAll)),
                         DarkroomSegmentOption(value: FilmShelfFilter.favorites, title: "★ \(settings.t(.favoritesFilter))"),
@@ -158,67 +153,78 @@ struct InspectorView: View {
                 )
 
                 // Brand-Grouped Film Stock List
-                ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 10) {
-                        ForEach(groupedStocks, id: \.brand) { group in
-                            VStack(alignment: .leading, spacing: 4) {
-                                HStack(spacing: 6) {
-                                    Circle()
-                                        .fill(DarkroomTheme.brandAccentColor(for: group.brand))
-                                        .frame(width: 4.5, height: 4.5)
-                                    Text(group.brand.uppercased())
-                                        .font(.system(size: 9, weight: .bold, design: .monospaced))
-                                        .tracking(1.1)
-                                        .foregroundStyle(DarkroomTheme.warmStone.opacity(0.85))
-                                    if group.brand == "Darkroom" {
-                                        Text(settings.t(.darkroomBuiltInBadge))
-                                            .font(.system(size: 8.5, weight: .semibold))
-                                            .foregroundStyle(DarkroomTheme.brandAccentColor(for: group.brand))
-                                            .padding(.horizontal, 5)
-                                            .padding(.vertical, 1.5)
-                                            .background(
-                                                DarkroomTheme.brandAccentColor(for: group.brand).opacity(0.14),
-                                                in: Capsule()
-                                            )
+                ScrollViewReader { scrollProxy in
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 10) {
+                            ForEach(groupedStocks, id: \.brand) { group in
+                                VStack(alignment: .leading, spacing: 4) {
+                                    HStack(spacing: 6) {
+                                        Circle()
+                                            .fill(DarkroomTheme.brandAccentColor(for: group.brand))
+                                            .frame(width: 4.5, height: 4.5)
+                                        Text(group.brand.uppercased())
+                                            .font(.system(size: 9, weight: .bold, design: .monospaced))
+                                            .tracking(1.1)
+                                            .foregroundStyle(DarkroomTheme.warmStone.opacity(0.85))
+                                        if group.brand == "Darkroom" {
+                                            Text(settings.t(.darkroomBuiltInBadge))
+                                                .font(.system(size: 8.5, weight: .semibold))
+                                                .foregroundStyle(DarkroomTheme.brandAccentColor(for: group.brand))
+                                                .padding(.horizontal, 5)
+                                                .padding(.vertical, 1.5)
+                                                .background(
+                                                    DarkroomTheme.brandAccentColor(for: group.brand).opacity(0.14),
+                                                    in: Capsule()
+                                                )
+                                        }
                                     }
-                                }
-                                .padding(.top, 2)
-                                .padding(.leading, 2)
+                                    .padding(.top, 2)
+                                    .padding(.leading, 2)
 
-                                ForEach(group.stocks) { stock in
-                                    let isBW = stock.category == .blackAndWhite
-                                    let cardAccent = isBW ? Color(white: 0.78) : DarkroomTheme.brandAccentColor(for: stock.brand)
-                                    FilmBoxCard(
-                                        code: stock.code,
-                                        title: stock.name,
-                                        accent: cardAccent,
-                                        isMonochrome: isBW,
-                                        tag: stockTag(for: stock),
-                                        isSelected: viewModel.params.filmLUT.selectedPresetID == stock.id,
-                                        isFavorite: settings.favoriteStockIDs.contains(stock.id),
-                                        onSelect: { viewModel.selectStock(stock) },
-                                        onToggleFavorite: { settings.toggleFavorite(stock.id) }
-                                    )
-                                }
+                                    ForEach(group.stocks) { stock in
+                                        let isBW = stock.category == .blackAndWhite
+                                        let cardAccent = isBW ? Color(white: 0.78) : DarkroomTheme.brandAccentColor(for: stock.brand)
+                                        FilmBoxCard(
+                                            code: stock.code,
+                                            title: stock.name,
+                                            accent: cardAccent,
+                                            isMonochrome: isBW,
+                                            tag: stockTag(for: stock),
+                                            isSelected: viewModel.params.filmLUT.selectedPresetID == stock.id,
+                                            isFavorite: settings.favoriteStockIDs.contains(stock.id),
+                                            onSelect: { viewModel.selectStock(stock) },
+                                            onToggleFavorite: { settings.toggleFavorite(stock.id) }
+                                        )
+                                        .id(stock.id)
+                                    }
 
-                                if group.brand == "Darkroom" {
-                                    Rectangle()
-                                        .fill(DarkroomTheme.hairline)
-                                        .frame(height: 1)
-                                        .padding(.top, 4)
+                                    if group.brand == "Darkroom" {
+                                        Rectangle()
+                                            .fill(DarkroomTheme.hairline)
+                                            .frame(height: 1)
+                                            .padding(.top, 4)
+                                    }
                                 }
                             }
                         }
                     }
+                    .frame(height: 244)
+                    .onChange(of: viewModel.params.filmLUT.selectedPresetID) { _, newID in
+                        if let id = newID {
+                            withAnimation(.easeInOut(duration: 0.15)) {
+                                scrollProxy.scrollTo(id, anchor: .center)
+                            }
+                        }
+                    }
                 }
-                .frame(height: 244)
 
-                if viewModel.activeLUT != nil {
+                let selectedStock = CuratedFilmCatalog.stock(for: viewModel.params.filmLUT.selectedPresetID)
+                if viewModel.activeLUT != nil && selectedStock?.category != .blackAndWhite {
                     DarkroomSlider(
                         title: settings.t(.developerStrength),
                         value: $viewModel.params.filmLUT.intensity,
                         range: 0...1,
-                        defaultValue: 1.0,
+                        defaultValue: 0.75,
                         format: "%.0f%%",
                         multiplier: 100
                     )

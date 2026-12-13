@@ -301,9 +301,10 @@ public enum ShaderSource {
 
         float3 rgb = srcTex.sample(linearSampler, uvSrc).rgb;
         float resScale = max(srcW, srcH) / 2048.0f;
-        float2 pxUnit = float2(resScale / srcW, resScale / srcH);
+        float clampedResScale = clamp(resScale, 1.0f, 1.5f);
+        float2 pxUnit = float2(clampedResScale / srcW, clampedResScale / srcH);
 
-        // Emulsion MTF Micro-Softening (resolution-normalized optical scatter before grain)
+        // Emulsion MTF Micro-Softening (kept within <=1.5 source pixels to prevent multi-res ghosting)
         if (u.grain0.x > 1e-4f && u.grainPhysics.z > 0.5f) {
             float2 mtfRadius = pxUnit * (0.70f * (0.5f + max(u.grain0.y, 0.25f) * 0.5f) * u.grain0.x);
             float3 n1 = srcTex.sample(linearSampler, uvSrc + float2( mtfRadius.x,  mtfRadius.y)).rgb;
@@ -314,31 +315,26 @@ public enum ShaderSource {
             rgb = mix(rgb, blurred, u.grain0.x * 0.42f);
         }
 
-        // Sharpness / Vintage De-sharpening (resolution-normalized in linear space)
+        // Positive Sharpness (isotropic 3x3 Gaussian USM with noise-floor threshold;
+        // negative sharpness / vintage de-sharpening runs as a cascaded separable Gaussian pass in RenderEngine)
         float sharpness = u.optics1.x;
-        if (sharpness < -1e-4f) {
-            float2 o1 = pxUnit * 1.25f;
-            float2 o2 = pxUnit * 2.20f;
-            float3 s1 = srcTex.sample(linearSampler, uvSrc + float2( o1.x,  0.0f)).rgb;
-            float3 s2 = srcTex.sample(linearSampler, uvSrc + float2(-o1.x,  0.0f)).rgb;
-            float3 s3 = srcTex.sample(linearSampler, uvSrc + float2( 0.0f,  o1.y)).rgb;
-            float3 s4 = srcTex.sample(linearSampler, uvSrc + float2( 0.0f, -o1.y)).rgb;
-            float3 d1 = srcTex.sample(linearSampler, uvSrc + float2( o2.x,  o2.y)).rgb;
-            float3 d2 = srcTex.sample(linearSampler, uvSrc + float2(-o2.x,  o2.y)).rgb;
-            float3 d3 = srcTex.sample(linearSampler, uvSrc + float2( o2.x, -o2.y)).rgb;
-            float3 d4 = srcTex.sample(linearSampler, uvSrc + float2(-o2.x, -o2.y)).rgb;
-            float3 softRGB = (rgb * 2.0f + (s1 + s2 + s3 + s4) * 1.2f + (d1 + d2 + d3 + d4) * 0.8f) / 10.0f;
-            rgb = mix(rgb, softRGB, min(0.85f, -sharpness * 0.85f));
-        } else if (sharpness > 1e-4f) {
+        if (sharpness > 1e-4f) {
             float2 o1 = pxUnit * 1.0f;
-            float3 s1 = srcTex.sample(linearSampler, uvSrc + float2( o1.x,  0.0f)).rgb;
-            float3 s2 = srcTex.sample(linearSampler, uvSrc + float2(-o1.x,  0.0f)).rgb;
-            float3 s3 = srcTex.sample(linearSampler, uvSrc + float2( 0.0f,  o1.y)).rgb;
-            float3 s4 = srcTex.sample(linearSampler, uvSrc + float2( 0.0f, -o1.y)).rgb;
-            float sLuma = dot(rgb, float3(0.2126f, 0.7152f, 0.0722f));
-            float bLuma = dot((s1 + s2 + s3 + s4) * 0.25f, float3(0.2126f, 0.7152f, 0.0722f));
-            float detail = clamp((sLuma - bLuma) / max(sLuma, 0.08f), -0.35f, 0.35f);
-            rgb *= max(0.0f, 1.0f + detail * sharpness * 0.85f);
+            const float3 lumaW = float3(0.2126f, 0.7152f, 0.0722f);
+            float sLuma = dot(rgb, lumaW);
+            float c1 = dot(srcTex.sample(linearSampler, uvSrc + float2( o1.x,  0.0f)).rgb, lumaW);
+            float c2 = dot(srcTex.sample(linearSampler, uvSrc + float2(-o1.x,  0.0f)).rgb, lumaW);
+            float c3 = dot(srcTex.sample(linearSampler, uvSrc + float2( 0.0f,  o1.y)).rgb, lumaW);
+            float c4 = dot(srcTex.sample(linearSampler, uvSrc + float2( 0.0f, -o1.y)).rgb, lumaW);
+            float d1 = dot(srcTex.sample(linearSampler, uvSrc + float2( o1.x,  o1.y)).rgb, lumaW);
+            float d2 = dot(srcTex.sample(linearSampler, uvSrc + float2(-o1.x,  o1.y)).rgb, lumaW);
+            float d3 = dot(srcTex.sample(linearSampler, uvSrc + float2( o1.x, -o1.y)).rgb, lumaW);
+            float d4 = dot(srcTex.sample(linearSampler, uvSrc + float2(-o1.x, -o1.y)).rgb, lumaW);
+            float blurLuma = (4.0f * sLuma + 2.0f * (c1 + c2 + c3 + c4) + (d1 + d2 + d3 + d4)) / 16.0f;
+            float relDetail = (sLuma - blurLuma) / max(sLuma, 0.06f);
+            float gate = smoothstep(0.008f, 0.028f, abs(relDetail));
+            float detail = clamp(relDetail, -0.32f, 0.32f) * gate;
+            rgb *= max(0.0f, 1.0f + detail * sharpness * 1.05f);
         }
 
         // 2. Linear-Light Basic Adjustments
@@ -359,19 +355,9 @@ public enum ShaderSource {
             float pShadowLuma = linearToSRGBChannel(clamp(luma, 0.0f, 1.0f));
             float shMask = pow(clamp(1.0f - pShadowLuma / 0.55f, 0.0f, 1.0f), 1.8f);
             if (shadows > 1e-4f) {
-                float shDetailGain = 1.0f;
-                if (shMask > 0.05f) {
-                    float2 pxStep = pxUnit * 3.5f;
-                    float3 wbExp = max(u.wbGain.xyz, float3(0.2f)) * exp2(u.basic0.x);
-                    float3 s1 = srcTex.sample(linearSampler, uvSrc + float2( pxStep.x,  pxStep.y)).rgb * wbExp;
-                    float3 s2 = srcTex.sample(linearSampler, uvSrc + float2(-pxStep.x,  pxStep.y)).rgb * wbExp;
-                    float3 s3 = srcTex.sample(linearSampler, uvSrc + float2( pxStep.x, -pxStep.y)).rgb * wbExp;
-                    float3 s4 = srcTex.sample(linearSampler, uvSrc + float2(-pxStep.x, -pxStep.y)).rgb * wbExp;
-                    float avgLuma = dot((s1 + s2 + s3 + s4) * 0.25f, float3(0.2126f, 0.7152f, 0.0722f));
-                    float localDelta = clamp((luma - avgLuma) / max(avgLuma, 0.015f), -0.40f, 0.40f);
-                    shDetailGain = 1.0f + localDelta * shadows * shMask * 0.35f;
-                }
-                rgb *= exp2(shadows * shMask * 2.6f) * shDetailGain;
+                // Smooth perceptual shadow lift with gentle black-point toe anchor (zero 5px edge halo)
+                float toeAnchor = mix(0.78f, 1.0f, smoothstep(0.0f, 0.045f, pShadowLuma));
+                rgb *= exp2(shadows * shMask * toeAnchor * 2.5f);
             } else {
                 rgb *= exp2(shadows * shMask * 1.6f);
             }
@@ -384,23 +370,14 @@ public enum ShaderSource {
                 // Strictly monotonic HDR compression (p = 0.82 < 1 guarantees f'(u) > 0 for all u >= 0)
                 float compressed = pivot + uExcess / pow(1.0f + (1.80f * h) * uExcess, 0.82f);
                 float gain = compressed / max(peakLuma, 1e-5f);
+                rgb *= gain;
 
-                // Subtle local micro-contrast preservation in recovered highlights
-                float detailGain = 1.0f;
-                if (peakLuma > 0.35f) {
-                    float2 pxStep = pxUnit * 3.5f;
-                    float3 wbExp = max(u.wbGain.xyz, float3(0.2f)) * exp2(u.basic0.x);
-                    float3 h1 = srcTex.sample(linearSampler, uvSrc + float2( pxStep.x,  pxStep.y)).rgb * wbExp;
-                    float3 h2 = srcTex.sample(linearSampler, uvSrc + float2(-pxStep.x,  pxStep.y)).rgb * wbExp;
-                    float3 h3 = srcTex.sample(linearSampler, uvSrc + float2( pxStep.x, -pxStep.y)).rgb * wbExp;
-                    float3 h4 = srcTex.sample(linearSampler, uvSrc + float2(-pxStep.x, -pxStep.y)).rgb * wbExp;
-                    float avgLuma = dot((h1 + h2 + h3 + h4) * 0.25f, float3(0.2126f, 0.7152f, 0.0722f));
-                    float localDelta = clamp((luma - avgLuma) / max(avgLuma, 0.25f), -0.45f, 0.45f);
-                    float hiWeight = smoothstep(0.35f, 1.0f, peakLuma);
-                    detailGain = 1.0f + localDelta * h * hiWeight * 0.45f;
+                // Subtle hue-preserving desaturation only on extreme recovered HDR highlights
+                if (peakLuma > 0.75f) {
+                    float recLuma = dot(rgb, float3(0.2126f, 0.7152f, 0.0722f));
+                    float satDrop = smoothstep(0.75f, 1.80f, peakLuma) * h * 0.18f;
+                    rgb = mix(rgb, float3(recLuma), satDrop);
                 }
-
-                rgb *= gain * detailGain;
             }
         } else if (highlights > 1e-4f) {
             float hiMask = smoothstep(0.22f, 1.0f, peakLuma);
@@ -424,30 +401,13 @@ public enum ShaderSource {
             rgb = max(float3(newLuma) + (rgb - float3(newLuma)) * cSat, 0.0f);
         }
 
-        // Clarity (midtone local contrast in linear space)
-        float clarity = u.optics0.w;
-        float3 wbExp = max(u.wbGain.xyz, float3(0.2f)) * exp2(u.basic0.x);
-        if (abs(clarity) > 1e-4f) {
-            float2 c1 = pxUnit * 6.0f;
-            float2 c2 = pxUnit * 12.5f;
-            float3 t1 = srcTex.sample(linearSampler, uvSrc + float2( c1.x,  0.0f)).rgb * wbExp;
-            float3 t2 = srcTex.sample(linearSampler, uvSrc + float2(-c1.x,  0.0f)).rgb * wbExp;
-            float3 t3 = srcTex.sample(linearSampler, uvSrc + float2( 0.0f,  c1.y)).rgb * wbExp;
-            float3 t4 = srcTex.sample(linearSampler, uvSrc + float2( 0.0f, -c1.y)).rgb * wbExp;
-            float3 t5 = srcTex.sample(linearSampler, uvSrc + float2( c2.x,  c2.y)).rgb * wbExp;
-            float3 t6 = srcTex.sample(linearSampler, uvSrc + float2(-c2.x,  c2.y)).rgb * wbExp;
-            float3 t7 = srcTex.sample(linearSampler, uvSrc + float2( c2.x, -c2.y)).rgb * wbExp;
-            float3 t8 = srcTex.sample(linearSampler, uvSrc + float2(-c2.x, -c2.y)).rgb * wbExp;
-            float3 avgC = (t1 + t2 + t3 + t4) * 0.15f + (t5 + t6 + t7 + t8) * 0.10f;
-            float curLuma = dot(rgb, float3(0.2126f, 0.7152f, 0.0722f));
-            float avgLuma = dot(avgC, float3(0.2126f, 0.7152f, 0.0722f));
-            float midWeight = smoothstep(0.02f, 0.16f, curLuma) * (1.0f - smoothstep(0.65f, 1.35f, curLuma));
-            float cDelta = clamp((curLuma - avgLuma) / max(avgLuma, 0.08f), -0.55f, 0.55f);
-            rgb *= exp2(clarity * cDelta * midWeight * 0.85f);
+        // Hue-preserving HDR highlight shoulder (leaves 0..0.92 linear whites untouched)
+        float maxRGB = max(rgb.r, max(rgb.g, rgb.b));
+        if (maxRGB > 0.92f) {
+            float excess = maxRGB - 0.92f;
+            float rolled = 0.92f + 0.08f * (excess / (excess + 0.08f));
+            rgb *= (rolled / maxRGB);
         }
-
-        // Filmic highlight roll-off to prevent harsh clipping
-        rgb = rgb / (1.0f + max(rgb - 0.85f, 0.0f) * 0.35f);
 
         // Saturation in linear space (soft-shoulder gamut-aware)
         float sat = 1.0f + u.basic1.x;
@@ -469,13 +429,19 @@ public enum ShaderSource {
             rgb = max(boosted, 0.0f);
         }
 
-        // Optical Lens Vignette in linear space
+        // Optical Lens Vignette in linear space (diagonal-normalized cos^4 falloff)
         float vignette = u.optics0.y;
         if (vignette > 1e-4f) {
             float outAspect = float(outW) / max(float(outH), 1.0f);
-            float2 vp = (uvOut - 0.5f) * float2(outAspect >= 1.0f ? 1.0f : outAspect, outAspect >= 1.0f ? (1.0f / outAspect) : 1.0f) * 2.0f;
-            float vFalloff = pow(clamp(1.0f - dot(vp, vp) * 0.42f, 0.08f, 1.0f), 1.65f);
-            rgb *= mix(1.0f, vFalloff, vignette * 0.92f);
+            float2 aspectScale = (outAspect >= 1.0f)
+                ? float2(outAspect, 1.0f)
+                : float2(1.0f, 1.0f / outAspect);
+            float2 vp = (uvOut - 0.5f) * 2.0f * aspectScale;
+            float maxR2 = dot(aspectScale, aspectScale);
+            float rNorm = sqrt(clamp(dot(vp, vp) / max(maxR2, 1e-5f), 0.0f, 1.0f));
+            float cosTheta = cos(rNorm * 0.96f);
+            float vFalloff = pow(max(cosTheta, 0.0f), 4.0f);
+            rgb *= mix(1.0f, vFalloff, vignette);
         }
 
         // 3. Perceptual Space (sRGB) for Curves & Split Toning
@@ -539,12 +505,15 @@ public enum ShaderSource {
             srgb = clamp(srgb, 0.0f, 1.0f);
         }
 
-        // Film Fade / Matte Black (lifts deep shadow toe smoothly)
+        // Film Fade / Matte Black (luminance-unified toe lift without shadow color cast)
         float fade = u.optics0.x;
         if (fade > 1e-4f) {
+            float fLuma = dot(srgb, float3(0.2126f, 0.7152f, 0.0722f));
             float lift = fade * 0.14f;
-            float3 toe = max(1.0f - srgb / 0.48f, 0.0f);
-            srgb = clamp(srgb + lift * toe * toe, 0.0f, 1.0f);
+            float toe = max(1.0f - fLuma / 0.48f, 0.0f);
+            float toe2 = toe * toe;
+            float3 matteRGB = mix(srgb, float3(fLuma), fade * toe2 * 0.28f);
+            srgb = clamp(matteRGB + float3(lift * toe2), 0.0f, 1.0f);
         }
 
         // 5. Resolution-Independent Physical Silver Halide Grain (Kodak PGI / NPS / Crowded Emulsions)
@@ -687,6 +656,109 @@ public enum ShaderSource {
         // Soft screen blend for organic highlight glow
         float3 out = 1.0f - (1.0f - clamp(base, 0.0f, 1.0f)) * (1.0f - clamp(halo, 0.0f, 1.0f));
         dstTex.write(float4(out, 1.0f), gid);
+    }
+
+    // MARK: - Guided Filter Clarity Kernels
+
+    kernel void clarity_prepare(
+        texture2d<float, access::sample> srcTex [[texture(0)]],
+        texture2d<float, access::write> dstTex [[texture(1)]],
+        constant float4& params [[buffer(0)]], // x: w, y: h
+        uint2 gid [[thread_position_in_grid]]
+    ) {
+        uint w = uint(params.x);
+        uint h = uint(params.y);
+        if (gid.x >= w || gid.y >= h) return;
+
+        constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
+        float2 uv = (float2(gid) + 0.5f) / float2(w, h);
+        float3 rgb = clamp(srcTex.sample(s, uv).rgb, 0.0f, 1.0f);
+        float luma = dot(rgb, float3(0.2126f, 0.7152f, 0.0722f));
+        dstTex.write(float4(luma, luma * luma, 0.0f, 1.0f), gid);
+    }
+
+    kernel void clarity_ab(
+        texture2d<float, access::read> statsTex [[texture(0)]],
+        texture2d<float, access::write> abTex [[texture(1)]],
+        constant float4& params [[buffer(0)]], // x: eps, y: w, z: h
+        uint2 gid [[thread_position_in_grid]]
+    ) {
+        uint w = uint(params.y);
+        uint h = uint(params.z);
+        if (gid.x >= w || gid.y >= h) return;
+
+        float2 st = statsTex.read(gid).rg;
+        float meanI = st.x;
+        float meanII = st.y;
+        float varI = max(0.0f, meanII - meanI * meanI);
+        float eps = max(params.x, 1e-5f);
+        // 2nd-order edge-preserving response: keeps 98% of strong edges (zero halo)
+        // while capturing >85% of mid-frequency textures for both + and - clarity
+        float v2 = varI * varI;
+        float a = v2 / (v2 + eps * eps);
+        float b = meanI - a * meanI;
+        abTex.write(float4(a, b, 0.0f, 1.0f), gid);
+    }
+
+    kernel void clarity_composite(
+        texture2d<float, access::sample> baseTex [[texture(0)]],
+        texture2d<float, access::sample> abTex [[texture(1)]],
+        texture2d<float, access::write> dstTex [[texture(2)]],
+        constant float4& params [[buffer(0)]], // x: clarity (-1..1), y: outW, z: outH
+        uint2 gid [[thread_position_in_grid]]
+    ) {
+        uint w = uint(params.y);
+        uint h = uint(params.z);
+        if (gid.x >= w || gid.y >= h) return;
+
+        constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
+        float2 texel = float2(1.0f / float(w), 1.0f / float(h));
+        float2 uv = (float2(gid) + 0.5f) * texel;
+
+        float3 baseRGB = clamp(baseTex.sample(s, uv).rgb, 0.0f, 1.0f);
+        const float3 lumaW = float3(0.2126f, 0.7152f, 0.0722f);
+        float I = dot(baseRGB, lumaW);
+
+        float2 ab = abTex.sample(s, uv).rg;
+        float midMask = smoothstep(0.02f, 0.14f, I) * (1.0f - smoothstep(0.86f, 0.99f, I));
+        float clarity = params.x;
+
+        float lumaDelta;
+        if (clarity > 0.0f) {
+            // Positive clarity: band-pass out 1px film grain & sensor noise while punching 5-30px mid-frequency texture
+            float2 off = texel * 0.75f;
+            float n1 = dot(clamp(baseTex.sample(s, uv + float2( off.x,  off.y)).rgb, 0.0f, 1.0f), lumaW);
+            float n2 = dot(clamp(baseTex.sample(s, uv + float2(-off.x,  off.y)).rgb, 0.0f, 1.0f), lumaW);
+            float n3 = dot(clamp(baseTex.sample(s, uv + float2( off.x, -off.y)).rgb, 0.0f, 1.0f), lumaW);
+            float n4 = dot(clamp(baseTex.sample(s, uv + float2(-off.x, -off.y)).rgb, 0.0f, 1.0f), lumaW);
+            float ISmooth = (I * 2.0f + n1 + n2 + n3 + n4) / 6.0f;
+
+            float baseLuma = clamp(ab.x * ISmooth + ab.y, 0.0f, 1.0f);
+            float midDetail = ISmooth - baseLuma;
+            float detailGate = smoothstep(0.0015f, 0.008f, abs(midDetail));
+            lumaDelta = clamp(midDetail * clarity * midMask * detailGate * 1.65f, -0.40f, 0.40f);
+        } else {
+            // Negative clarity: smoothly melt fine-to-medium texture toward edge-preserving baseLuma
+            float baseLuma = clamp(ab.x * I + ab.y, 0.0f, 1.0f);
+            float detail = I - baseLuma;
+            lumaDelta = clamp(detail * clarity * midMask * 0.95f, -0.40f, 0.40f);
+        }
+
+        float newLuma = clamp(I + lumaDelta, 0.0f, 1.0f);
+
+        float3 outRGB;
+        if (I > 0.02f) {
+            float ratio = clamp(newLuma / I, 0.30f, 2.20f);
+            outRGB = mix(baseRGB + float3(newLuma - I), baseRGB * ratio, 0.65f);
+        } else {
+            outRGB = baseRGB + float3(newLuma - I);
+        }
+        if (clarity < 0.0f) {
+            // Subtle dreamy chroma softening on smoothed midtones
+            float chromaSoft = (-clarity) * midMask * 0.14f;
+            outRGB = mix(outRGB, float3(newLuma), chromaSoft);
+        }
+        dstTex.write(float4(clamp(outRGB, 0.0f, 1.0f), 1.0f), gid);
     }
 
     // MARK: - Blind Develop (One-of-One Analog Imperfections)

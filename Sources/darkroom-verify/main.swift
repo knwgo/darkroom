@@ -281,13 +281,226 @@ struct VerifyRunner {
             try check(abs(vigCenter - lumaBase) < 0.02, "Vignette preserves center (\(lumaBase) vs \(vigCenter))")
             try check(vigCorner < vigCenter - 0.12, "Vignette darkens corner (\(vigCorner) < \(vigCenter))")
 
-            // 8g. Clarity + De-sharpen + Black Mist render cleanly without NaN
+            // 8g. Clarity + De-sharpen + Black Mist render cleanly without NaN, halo, or ghosting
             var optParams = EditParameters()
             optParams.clarity = 0.6
             optParams.sharpness = -0.5
             optParams.mist = 0.4
             let optCenter = try sampleCenter(try engine.render(source: grayTex, params: optParams, lut: nil))
             try check(!optCenter.0.isNaN && !optCenter.1.isNaN && !optCenter.2.isNaN, "Clarity/Sharpness/Mist clean render")
+
+            // Step-edge synthetic texture (128x128: left 0.04, right 0.35)
+            let edgeSize = 128
+            let edgeDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: edgeSize, height: edgeSize, mipmapped: false)
+            edgeDesc.usage = [.shaderRead]
+            edgeDesc.storageMode = .shared
+            let edgeTex = try XCTUnwrapCompat(engine.device.makeTexture(descriptor: edgeDesc))
+            var edgeBytes = [UInt16](repeating: 0, count: edgeSize * edgeSize * 4)
+            let leftF16 = Float16(0.04).bitPattern
+            let rightF16 = Float16(0.35).bitPattern
+            let oneF16 = Float16(1.0).bitPattern
+            for y in 0..<edgeSize {
+                for x in 0..<edgeSize {
+                    let val = x < (edgeSize / 2) ? leftF16 : rightF16
+                    let i = (y * edgeSize + x) * 4
+                    edgeBytes[i] = val
+                    edgeBytes[i + 1] = val
+                    edgeBytes[i + 2] = val
+                    edgeBytes[i + 3] = oneF16
+                }
+            }
+            edgeBytes.withUnsafeBytes { ptr in
+                edgeTex.replace(region: MTLRegionMake2D(0, 0, edgeSize, edgeSize), mipmapLevel: 0, withBytes: ptr.baseAddress!, bytesPerRow: edgeSize * 8)
+            }
+
+            func readRowLuma(_ tex: MTLTexture, y: Int) -> [Float] {
+                var px = [UInt16](repeating: 0, count: edgeSize * 4)
+                tex.getBytes(&px, bytesPerRow: edgeSize * 8, from: MTLRegionMake2D(0, y, edgeSize, 1), mipmapLevel: 0)
+                return (0..<edgeSize).map { Float(Float16(bitPattern: px[$0 * 4])) }
+            }
+
+            for clarVal: Float in [1.0, -1.0] {
+                var p = EditParameters()
+                p.clarity = clarVal
+                let out = try engine.render(source: edgeTex, params: p, lut: nil)
+                let row = readRowLuma(out, y: edgeSize / 2)
+                let farDark = row[16]
+                let nearDark = row[60]
+                let nearBright = row[68]
+                let farBright = row[112]
+                try check(abs(nearDark - farDark) < 0.035 && abs(nearBright - farBright) < 0.035,
+                          "Clarity \(clarVal) must not create strong-edge halo (dark \(farDark) vs \(nearDark), bright \(farBright) vs \(nearBright))")
+            }
+
+            var desharpParams = EditParameters()
+            desharpParams.sharpness = -1.0
+            let desharpOut = try engine.render(source: edgeTex, params: desharpParams, lut: nil)
+            let desharpRow = readRowLuma(desharpOut, y: edgeSize / 2)
+            for x in 58..<70 {
+                try check(desharpRow[x] <= desharpRow[x + 1] + 1e-4,
+                          "De-sharpen -1.0 must be monotonic across step edge without ghosting at x=\(x)")
+            }
+
+            // High-res (4096x32, resScale = 2.0) step-edge test to verify zero multi-res grid/ghosting
+            let hiW = 4096, hiH = 32
+            let hiDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: hiW, height: hiH, mipmapped: false)
+            hiDesc.usage = [.shaderRead]
+            hiDesc.storageMode = .shared
+            let hiEdgeTex = try XCTUnwrapCompat(engine.device.makeTexture(descriptor: hiDesc))
+            var hiBytes = [UInt16](repeating: 0, count: hiW * hiH * 4)
+            for y in 0..<hiH {
+                for x in 0..<hiW {
+                    let val = x < (hiW / 2) ? leftF16 : rightF16
+                    let i = (y * hiW + x) * 4
+                    hiBytes[i] = val; hiBytes[i + 1] = val; hiBytes[i + 2] = val; hiBytes[i + 3] = oneF16
+                }
+            }
+            hiBytes.withUnsafeBytes { ptr in
+                hiEdgeTex.replace(region: MTLRegionMake2D(0, 0, hiW, hiH), mipmapLevel: 0, withBytes: ptr.baseAddress!, bytesPerRow: hiW * 8)
+            }
+            let hiDesharpOut = try engine.render(source: hiEdgeTex, params: desharpParams, lut: nil)
+            var hiRowPx = [UInt16](repeating: 0, count: hiW * 4)
+            hiDesharpOut.getBytes(&hiRowPx, bytesPerRow: hiW * 8, from: MTLRegionMake2D(0, hiH / 2, hiW, 1), mipmapLevel: 0)
+            let hiRow = (0..<hiW).map { Float(Float16(bitPattern: hiRowPx[$0 * 4])) }
+            for x in (hiW / 2 - 20)..<(hiW / 2 + 20) {
+                try check(hiRow[x] <= hiRow[x + 1] + 1e-4,
+                          "High-res 4096px De-sharpen -1.0 must be strictly monotonic without grid ghosting at x=\(x)")
+            }
+
+            // Mid-frequency stripe texture (6px bars: 0.14 vs 0.24 linear) verifying both +1.0 and -1.0 Clarity work
+            let stripeTex = try XCTUnwrapCompat(engine.device.makeTexture(descriptor: edgeDesc))
+            var stripeBytes = [UInt16](repeating: 0, count: edgeSize * edgeSize * 4)
+            let loBar = Float16(0.14).bitPattern
+            let hiBar = Float16(0.24).bitPattern
+            for y in 0..<edgeSize {
+                for x in 0..<edgeSize {
+                    let val = ((x / 6) % 2 == 0) ? loBar : hiBar
+                    let i = (y * edgeSize + x) * 4
+                    stripeBytes[i] = val
+                    stripeBytes[i + 1] = val
+                    stripeBytes[i + 2] = val
+                    stripeBytes[i + 3] = oneF16
+                }
+            }
+            stripeBytes.withUnsafeBytes { ptr in
+                stripeTex.replace(region: MTLRegionMake2D(0, 0, edgeSize, edgeSize), mipmapLevel: 0, withBytes: ptr.baseAddress!, bytesPerRow: edgeSize * 8)
+            }
+            func stripeContrast(_ tex: MTLTexture) -> Float {
+                let row = readRowLuma(tex, y: edgeSize / 2)
+                let slice = row[24..<104]
+                return (slice.max() ?? 0) - (slice.min() ?? 0)
+            }
+            let baseStripeC = stripeContrast(try engine.render(source: stripeTex, params: EditParameters(), lut: nil))
+            var clarPosParams = EditParameters(); clarPosParams.clarity = 1.0
+            var clarNegParams = EditParameters(); clarNegParams.clarity = -1.0
+            let posStripeC = stripeContrast(try engine.render(source: stripeTex, params: clarPosParams, lut: nil))
+            let negStripeC = stripeContrast(try engine.render(source: stripeTex, params: clarNegParams, lut: nil))
+            try check(posStripeC > baseStripeC * 1.25, "Clarity +1.0 boosts mid-frequency contrast (\(baseStripeC) -> \(posStripeC))")
+            try check(negStripeC < baseStripeC * 0.65, "Clarity -1.0 meaningfully softens mid-frequency contrast (\(baseStripeC) -> \(negStripeC))")
+
+            // 8i. Shadows +1.0 & Highlights -1.0 must not introduce 5px sparse-tap edge halos
+            for (label, mod): (String, (inout EditParameters) -> Void) in [
+                ("Shadows +1.0", { $0.shadows = 1.0 }),
+                ("Highlights -1.0", { $0.highlights = -1.0 })
+            ] {
+                var p = EditParameters()
+                mod(&p)
+                let out = try engine.render(source: edgeTex, params: p, lut: nil)
+                let row = readRowLuma(out, y: edgeSize / 2)
+                try check(abs(row[60] - row[16]) < 0.01 && abs(row[68] - row[112]) < 0.01,
+                          "\(label) must not create edge halo (dark \(row[16]) vs \(row[60]), bright \(row[112]) vs \(row[68]))")
+            }
+
+            // 8j. Clean Original RAW whites (<=0.92 untouched) & hue-preserving HDR shoulder
+            let nearWhiteOut = try sampleCenter(try engine.render(source: makeSolidTex(0.90, 0.90, 0.90), params: EditParameters(), lut: nil)).0
+            try check(nearWhiteOut > 0.945, "Original RAW 0.90 linear stays crisp without dulling (\(nearWhiteOut))")
+            let hdrRedOut = try sampleCenter(try engine.render(source: makeSolidTex(1.50, 0.30, 0.10), params: EditParameters(), lut: nil))
+            func srgbToLin(_ c: Float) -> Float { c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4) }
+            let linRatioGR = srgbToLin(hdrRedOut.1) / max(srgbToLin(hdrRedOut.0), 1e-5)
+            try check(abs(linRatioGR - 0.20) < 0.025, "HDR shoulder preserves hue ratio G/R (~0.20, got \(linRatioGR))")
+
+            // 8k. Diagonal-normalized Vignette consistency between 1:1 and 3:2 aspect ratios
+            func vignetteCornerRatio(width vw: Int, height vh: Int) throws -> Float {
+                let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: vw, height: vh, mipmapped: false)
+                d.usage = [.shaderRead]
+                let t = try XCTUnwrapCompat(engine.device.makeTexture(descriptor: d))
+                var px = [UInt16](repeating: 0, count: vw * vh * 4)
+                let g16 = Float16(0.18).bitPattern
+                for i in stride(from: 0, to: px.count, by: 4) {
+                    px[i] = g16; px[i + 1] = g16; px[i + 2] = g16; px[i + 3] = oneF16
+                }
+                t.replace(region: MTLRegionMake2D(0, 0, vw, vh), mipmapLevel: 0, withBytes: px, bytesPerRow: vw * 8)
+                let out = try engine.render(source: t, params: vigParams, lut: nil)
+                var outPx = [UInt16](repeating: 0, count: vw * vh * 4)
+                out.getBytes(&outPx, bytesPerRow: vw * 8, from: MTLRegionMake2D(0, 0, vw, vh), mipmapLevel: 0)
+                let cVal = Float(Float16(bitPattern: outPx[((vh / 2) * vw + (vw / 2)) * 4]))
+                let kVal = Float(Float16(bitPattern: outPx[0]))
+                return kVal / max(cVal, 1e-4)
+            }
+            let vigRatio1x1 = try vignetteCornerRatio(width: 128, height: 128)
+            let vigRatio3x2 = try vignetteCornerRatio(width: 192, height: 128)
+            try check(abs(vigRatio1x1 - vigRatio3x2) < 0.03,
+                      "Vignette corner falloff consistent across 1:1 (\(vigRatio1x1)) and 3:2 (\(vigRatio3x2))")
+
+            // 8l. Luminance-unified Film Fade avoids shadow color cast
+            let darkRedFade = try sampleCenter(try engine.render(source: makeSolidTex(0.08, 0.005, 0.005), params: fadeParams, lut: nil))
+            try check(darkRedFade.0 > darkRedFade.1 + 0.10 && abs(darkRedFade.1 - darkRedFade.2) < 1e-3,
+                      "Film Fade preserves dark red hue without cyan cast (\(darkRedFade))")
+
+            // 8m. Positive Sharpness suppresses flat-wall micro-noise while boosting real edges
+            let flatNoiseTex = try XCTUnwrapCompat(engine.device.makeTexture(descriptor: edgeDesc))
+            var noiseBytes = [UInt16](repeating: 0, count: edgeSize * edgeSize * 4)
+            let nLo = Float16(0.180).bitPattern
+            let nHi = Float16(0.181).bitPattern
+            for y in 0..<edgeSize {
+                for x in 0..<edgeSize {
+                    let v = ((x + y) % 2 == 0) ? nLo : nHi
+                    let i = (y * edgeSize + x) * 4
+                    noiseBytes[i] = v; noiseBytes[i + 1] = v; noiseBytes[i + 2] = v; noiseBytes[i + 3] = oneF16
+                }
+            }
+            noiseBytes.withUnsafeBytes { ptr in
+                flatNoiseTex.replace(region: MTLRegionMake2D(0, 0, edgeSize, edgeSize), mipmapLevel: 0, withBytes: ptr.baseAddress!, bytesPerRow: edgeSize * 8)
+            }
+            var sharpPosParams = EditParameters(); sharpPosParams.sharpness = 1.0
+            let flatBaseC = stripeContrast(try engine.render(source: flatNoiseTex, params: EditParameters(), lut: nil))
+            let flatSharpC = stripeContrast(try engine.render(source: flatNoiseTex, params: sharpPosParams, lut: nil))
+            try check(abs(flatSharpC - flatBaseC) < 0.003,
+                      "Positive Sharpness +1.0 suppresses flat-wall micro-noise (\(flatBaseC) -> \(flatSharpC))")
+            let edgeSharpC = stripeContrast(try engine.render(source: stripeTex, params: sharpPosParams, lut: nil))
+            try check(edgeSharpC > baseStripeC * 1.05,
+                      "Positive Sharpness +1.0 boosts real edge contrast (\(baseStripeC) -> \(edgeSharpC))")
+
+            // 8n. Film LUT default strength is 75% and B&W stocks lock to 100% pure monochrome
+            try check(abs(EditParameters().filmLUT.intensity - 0.75) < 1e-4, "Default film LUT intensity is 75%")
+            var bwLowInt = EditParameters()
+            bwLowInt.filmLUT.selectedPresetID = "ilfordHP5"
+            bwLowInt.filmLUT.intensity = 0.40
+            let bwLUT = catalog.loadLUT(for: "ilfordHP5")
+            let bwOut = try sampleCenter(try engine.render(source: makeSolidTex(0.50, 0.10, 0.05), params: bwLowInt, lut: bwLUT))
+            try check(abs(bwOut.0 - bwOut.1) < 0.002 && abs(bwOut.1 - bwOut.2) < 0.002,
+                      "B&W stock renders 100% pure monochrome regardless of intensity (\(bwOut))")
+
+            // 8o. Async preview pool + GPU histogram parity with CPU computeHistogram
+            let cpuOut = try engine.render(source: edgeTex, params: EditParameters(), lut: nil)
+            let cpuHist = engine.computeHistogram(from: cpuOut)
+            for iter in 0..<5 {
+                let sem = DispatchSemaphore(value: 0)
+                var asyncRes: Result<(MTLTexture, HistogramData), Error>?
+                engine.renderPreviewAsync(source: edgeTex, params: EditParameters(), lut: nil) { res in
+                    asyncRes = res
+                    sem.signal()
+                }
+                try check(sem.wait(timeout: .now() + 5.0) == .success, "renderPreviewAsync completed within timeout (iter \(iter))")
+                let (tex, gpuHist) = try XCTUnwrapCompat(asyncRes).get()
+                try check(tex.width == edgeSize && tex.height == edgeSize, "renderPreviewAsync output dimensions match")
+                try check(gpuHist.luma.count == 64 && (gpuHist.luma.max() ?? 0) > 0.99, "GPU histogram normalized cleanly")
+                try check(gpuHist.shadowClipped == cpuHist.shadowClipped && gpuHist.highlightClipped == cpuHist.highlightClipped,
+                          "GPU histogram clipping flags match CPU")
+                let cpuPeakBin = cpuHist.luma.enumerated().max(by: { $0.element < $1.element })?.offset ?? -1
+                let gpuPeakBin = gpuHist.luma.enumerated().max(by: { $0.element < $1.element })?.offset ?? -2
+                try check(abs(cpuPeakBin - gpuPeakBin) <= 1, "GPU histogram peak bin (\(gpuPeakBin)) matches CPU (\(cpuPeakBin))")
+            }
 
             // 8h. Film Grain: zero-bias mean, perceptible stdDev, and B&W monochrome neutrality
             var grainParams = EditParameters()

@@ -106,6 +106,9 @@ public final class RenderEngine: @unchecked Sendable {
     public let halationExtractPipeline: MTLComputePipelineState
     public let halationBlurPipeline: MTLComputePipelineState
     public let halationCompositePipeline: MTLComputePipelineState
+    public let clarityPreparePipeline: MTLComputePipelineState
+    public let clarityABPipeline: MTLComputePipelineState
+    public let clarityCompositePipeline: MTLComputePipelineState
     public let blindDevelopPipeline: MTLComputePipelineState
     public let histogramPipeline: MTLComputePipelineState
     public let displayPipeline: MTLRenderPipelineState
@@ -157,6 +160,9 @@ public final class RenderEngine: @unchecked Sendable {
               let extractFn = library.makeFunction(name: "halation_extract"),
               let blurFn = library.makeFunction(name: "halation_blur"),
               let compFn = library.makeFunction(name: "halation_composite"),
+              let clarPrepFn = library.makeFunction(name: "clarity_prepare"),
+              let clarABFn = library.makeFunction(name: "clarity_ab"),
+              let clarCompFn = library.makeFunction(name: "clarity_composite"),
               let blindFn = library.makeFunction(name: "blind_develop_apply"),
               let histFn = library.makeFunction(name: "darkroom_histogram") else {
             throw RenderEngineError.pipelineCreationFailed("Missing compute kernels")
@@ -166,6 +172,9 @@ public final class RenderEngine: @unchecked Sendable {
             self.halationExtractPipeline = try device.makeComputePipelineState(function: extractFn)
             self.halationBlurPipeline = try device.makeComputePipelineState(function: blurFn)
             self.halationCompositePipeline = try device.makeComputePipelineState(function: compFn)
+            self.clarityPreparePipeline = try device.makeComputePipelineState(function: clarPrepFn)
+            self.clarityABPipeline = try device.makeComputePipelineState(function: clarABFn)
+            self.clarityCompositePipeline = try device.makeComputePipelineState(function: clarCompFn)
             self.blindDevelopPipeline = try device.makeComputePipelineState(function: blindFn)
             self.histogramPipeline = try device.makeComputePipelineState(function: histFn)
         } catch {
@@ -554,6 +563,9 @@ public final class RenderEngine: @unchecked Sendable {
             wbGain = SIMD4<Float>(r / lumaNorm, g / lumaNorm, b / lumaNorm, 1.0)
         }
 
+        let isBWStock = CuratedFilmCatalog.stock(for: params.filmLUT.selectedPresetID)?.category == .blackAndWhite
+        let effectiveLUTIntensity: Float = isBWStock ? 1.0 : params.filmLUT.intensity
+
         var uniforms = ProcessUniforms(
             basic0: SIMD4<Float>(params.exposure, params.contrast, params.highlights, params.shadows),
             basic1: SIMD4<Float>(params.saturation, params.temperature, params.tint, straightenRad),
@@ -565,7 +577,7 @@ public final class RenderEngine: @unchecked Sendable {
             ),
             split1: SIMD4<Float>(
                 params.splitToning.balance,
-                params.filmLUT.intensity,
+                effectiveLUTIntensity,
                 Float(lut?.size ?? 2),
                 Float(params.filmLUT.inputSpace.shaderCode)
             ),
@@ -620,22 +632,23 @@ public final class RenderEngine: @unchecked Sendable {
             )
         )
 
-        let useMist = params.mist > 0.001
-        let useHalation = params.halation.intensity > 0.001
-        let useBlind = blindRecipe != nil
-
-        var nextWorkIdx = 0
-        func allocWorkTex() throws -> MTLTexture {
-            let t = try workTexProvider(nextWorkIdx)
-            nextWorkIdx += 1
-            return t
+        enum PostPass {
+            case desharpen, clarity, mist, halation, blind
         }
 
-        let blindInputTex: MTLTexture? = useBlind ? try allocWorkTex() : nil
-        let postHalationTarget = blindInputTex ?? dstTexture
-        let halationInputTex: MTLTexture? = useHalation ? try allocWorkTex() : nil
-        let postMistTarget = halationInputTex ?? postHalationTarget
-        let processTarget: MTLTexture = useMist ? try allocWorkTex() : postMistTarget
+        var activePasses: [PostPass] = []
+        if params.sharpness < -0.001 { activePasses.append(.desharpen) }
+        if abs(params.clarity) > 0.001 { activePasses.append(.clarity) }
+        if params.mist > 0.001 { activePasses.append(.mist) }
+        if params.halation.intensity > 0.001 { activePasses.append(.halation) }
+        if blindRecipe != nil { activePasses.append(.blind) }
+
+        let processTarget: MTLTexture
+        if activePasses.isEmpty {
+            processTarget = dstTexture
+        } else {
+            processTarget = try workTexProvider(0)
+        }
 
         encoder.setComputePipelineState(computePipeline)
         encoder.setTexture(source, index: 0)
@@ -655,115 +668,182 @@ public final class RenderEngine: @unchecked Sendable {
 
         encoder.dispatchThreadgroups(threadgroups, threadsPerThreadgroup: threadsPerGroup)
 
-        let isBWStock = CuratedFilmCatalog.stock(for: params.filmLUT.selectedPresetID)?.category == .blackAndWhite
         let glowDims = Self.computeGlowDimensions(dims: dims)
 
-        if useMist {
-            let mistW = glowDims.w
-            let mistH = glowDims.h
-            let mistA = try glowTexProvider(0, mistW, mistH)
-            let mistB = try glowTexProvider(1, mistW, mistH)
-
-            let mistGroups = MTLSize(
-                width: (mistW + w - 1) / w,
-                height: (mistH + h - 1) / h,
-                depth: 1
-            )
-
-            var mistExtract = SIMD4<Float>(0.28, Float(mistW), Float(mistH), isBWStock ? 4.0 : 3.0)
-            encoder.setComputePipelineState(halationExtractPipeline)
-            encoder.setTexture(processTarget, index: 0)
-            encoder.setTexture(mistA, index: 1)
-            encoder.setBytes(&mistExtract, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
-            encoder.dispatchThreadgroups(mistGroups, threadsPerThreadgroup: threadsPerGroup)
-
+        func runBlurPasses(texA: MTLTexture, texB: MTLTexture, width: Int, height: Int, groups: MTLSize, radii: [Float]) {
             encoder.setComputePipelineState(halationBlurPipeline)
-            for radius: Float in [1.6, 3.2] {
-                var blurH = SIMD4<Float>(radius, 0, Float(mistW), Float(mistH))
-                encoder.setTexture(mistA, index: 0)
-                encoder.setTexture(mistB, index: 1)
+            for radius in radii {
+                var blurH = SIMD4<Float>(radius, 0, Float(width), Float(height))
+                encoder.setTexture(texA, index: 0)
+                encoder.setTexture(texB, index: 1)
                 encoder.setBytes(&blurH, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
-                encoder.dispatchThreadgroups(mistGroups, threadsPerThreadgroup: threadsPerGroup)
+                encoder.dispatchThreadgroups(groups, threadsPerThreadgroup: threadsPerGroup)
 
-                var blurV = SIMD4<Float>(0, radius, Float(mistW), Float(mistH))
-                encoder.setTexture(mistB, index: 0)
+                var blurV = SIMD4<Float>(0, radius, Float(width), Float(height))
+                encoder.setTexture(texB, index: 0)
+                encoder.setTexture(texA, index: 1)
+                encoder.setBytes(&blurV, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
+                encoder.dispatchThreadgroups(groups, threadsPerThreadgroup: threadsPerGroup)
+            }
+        }
+
+        var currentInput = processTarget
+        for (idx, pass) in activePasses.enumerated() {
+            let isLast = (idx == activePasses.count - 1)
+            let target: MTLTexture = isLast ? dstTexture : try workTexProvider((idx + 1) % 2)
+
+            switch pass {
+            case .desharpen:
+                let t = max(0.0, min(1.0, -params.sharpness))
+                let resScale = Float(max(dims.width, dims.height)) / 2048.0
+                let targetSigma = max(0.35, resScale * t * 1.65)
+                let passUnitSigma: Float = 1.45
+                var remainingVar = targetSigma * targetSigma
+                var radii: [Float] = []
+                var maxStep: Float = 1.05
+                while remainingVar > 0.04 && radii.count < 4 {
+                    let idealR = sqrt(remainingVar) / passUnitSigma
+                    let r = min(idealR, maxStep)
+                    radii.append(r)
+                    let passSigma = r * passUnitSigma
+                    remainingVar -= passSigma * passSigma
+                    maxStep *= 2.0
+                }
+                let midTex: MTLTexture = (target === dstTexture) ? try workTexProvider(1) : dstTexture
+                encoder.setComputePipelineState(halationBlurPipeline)
+                for (pIdx, radius) in radii.enumerated() {
+                    let passSrc = (pIdx == 0) ? currentInput : target
+                    var blurH = SIMD4<Float>(radius, 0, Float(dims.width), Float(dims.height))
+                    encoder.setTexture(passSrc, index: 0)
+                    encoder.setTexture(midTex, index: 1)
+                    encoder.setBytes(&blurH, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
+                    encoder.dispatchThreadgroups(threadgroups, threadsPerThreadgroup: threadsPerGroup)
+
+                    var blurV = SIMD4<Float>(0, radius, Float(dims.width), Float(dims.height))
+                    encoder.setTexture(midTex, index: 0)
+                    encoder.setTexture(target, index: 1)
+                    encoder.setBytes(&blurV, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
+                    encoder.dispatchThreadgroups(threadgroups, threadsPerThreadgroup: threadsPerGroup)
+                }
+
+            case .clarity:
+                let clarW = glowDims.w
+                let clarH = glowDims.h
+                let clarA = try glowTexProvider(0, clarW, clarH)
+                let clarB = try glowTexProvider(1, clarW, clarH)
+                let clarGroups = MTLSize(
+                    width: (clarW + w - 1) / w,
+                    height: (clarH + h - 1) / h,
+                    depth: 1
+                )
+
+                var prepParams = SIMD4<Float>(Float(clarW), Float(clarH), 0, 0)
+                encoder.setComputePipelineState(clarityPreparePipeline)
+                encoder.setTexture(currentInput, index: 0)
+                encoder.setTexture(clarA, index: 1)
+                encoder.setBytes(&prepParams, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
+                encoder.dispatchThreadgroups(clarGroups, threadsPerThreadgroup: threadsPerGroup)
+
+                runBlurPasses(texA: clarA, texB: clarB, width: clarW, height: clarH, groups: clarGroups, radii: [1.4, 2.8])
+
+                let clarityEps: Float = params.clarity >= 0 ? 0.0055 : 0.0095
+                var abParams = SIMD4<Float>(clarityEps, Float(clarW), Float(clarH), 0)
+                encoder.setComputePipelineState(clarityABPipeline)
+                encoder.setTexture(clarA, index: 0)
+                encoder.setTexture(clarB, index: 1)
+                encoder.setBytes(&abParams, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
+                encoder.dispatchThreadgroups(clarGroups, threadsPerThreadgroup: threadsPerGroup)
+
+                runBlurPasses(texA: clarB, texB: clarA, width: clarW, height: clarH, groups: clarGroups, radii: [1.4, 2.8])
+
+                var compParams = SIMD4<Float>(params.clarity, Float(dims.width), Float(dims.height), 0)
+                encoder.setComputePipelineState(clarityCompositePipeline)
+                encoder.setTexture(currentInput, index: 0)
+                encoder.setTexture(clarB, index: 1)
+                encoder.setTexture(target, index: 2)
+                encoder.setBytes(&compParams, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
+                encoder.dispatchThreadgroups(threadgroups, threadsPerThreadgroup: threadsPerGroup)
+
+            case .mist:
+                let mistW = glowDims.w
+                let mistH = glowDims.h
+                let mistA = try glowTexProvider(0, mistW, mistH)
+                let mistB = try glowTexProvider(1, mistW, mistH)
+                let mistGroups = MTLSize(
+                    width: (mistW + w - 1) / w,
+                    height: (mistH + h - 1) / h,
+                    depth: 1
+                )
+
+                var mistExtract = SIMD4<Float>(0.28, Float(mistW), Float(mistH), isBWStock ? 4.0 : 3.0)
+                encoder.setComputePipelineState(halationExtractPipeline)
+                encoder.setTexture(currentInput, index: 0)
                 encoder.setTexture(mistA, index: 1)
-                encoder.setBytes(&blurV, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
+                encoder.setBytes(&mistExtract, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
                 encoder.dispatchThreadgroups(mistGroups, threadsPerThreadgroup: threadsPerGroup)
-            }
 
-            var mistComp = SIMD4<Float>(params.mist * 0.55, Float(dims.width), Float(dims.height), 0)
-            encoder.setComputePipelineState(halationCompositePipeline)
-            encoder.setTexture(processTarget, index: 0)
-            encoder.setTexture(mistA, index: 1)
-            encoder.setTexture(postMistTarget, index: 2)
-            encoder.setBytes(&mistComp, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
-            encoder.dispatchThreadgroups(threadgroups, threadsPerThreadgroup: threadsPerGroup)
-        }
+                runBlurPasses(texA: mistA, texB: mistB, width: mistW, height: mistH, groups: mistGroups, radii: [1.6, 3.2])
 
-        if useHalation {
-            let haloW = glowDims.w
-            let haloH = glowDims.h
-            let haloA = try glowTexProvider(2, haloW, haloH)
-            let haloB = try glowTexProvider(3, haloW, haloH)
+                var mistComp = SIMD4<Float>(params.mist * 0.55, Float(dims.width), Float(dims.height), 0)
+                encoder.setComputePipelineState(halationCompositePipeline)
+                encoder.setTexture(currentInput, index: 0)
+                encoder.setTexture(mistA, index: 1)
+                encoder.setTexture(target, index: 2)
+                encoder.setBytes(&mistComp, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
+                encoder.dispatchThreadgroups(threadgroups, threadsPerThreadgroup: threadsPerGroup)
 
-            let haloGroups = MTLSize(
-                width: (haloW + w - 1) / w,
-                height: (haloH + h - 1) / h,
-                depth: 1
-            )
+            case .halation:
+                let haloW = glowDims.w
+                let haloH = glowDims.h
+                let haloA = try glowTexProvider(2, haloW, haloH)
+                let haloB = try glowTexProvider(3, haloW, haloH)
+                let haloGroups = MTLSize(
+                    width: (haloW + w - 1) / w,
+                    height: (haloH + h - 1) / h,
+                    depth: 1
+                )
 
-            let modeCode: Float = isBWStock ? 2.0 : (params.halation.mode == .bloom ? 1.0 : 0.0)
-            var extractParams = SIMD4<Float>(params.halation.threshold, Float(haloW), Float(haloH), modeCode)
-            encoder.setComputePipelineState(halationExtractPipeline)
-            encoder.setTexture(postMistTarget, index: 0)
-            encoder.setTexture(haloA, index: 1)
-            encoder.setBytes(&extractParams, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
-            encoder.dispatchThreadgroups(haloGroups, threadsPerThreadgroup: threadsPerGroup)
-
-            let r = max(0.5, params.halation.radius)
-            encoder.setComputePipelineState(halationBlurPipeline)
-            for passScale: Float in [0.65, 1.25] {
-                let passRadius = r * passScale
-                var blurH = SIMD4<Float>(passRadius, 0, Float(haloW), Float(haloH))
-                encoder.setTexture(haloA, index: 0)
-                encoder.setTexture(haloB, index: 1)
-                encoder.setBytes(&blurH, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
-                encoder.dispatchThreadgroups(haloGroups, threadsPerThreadgroup: threadsPerGroup)
-
-                var blurV = SIMD4<Float>(0, passRadius, Float(haloW), Float(haloH))
-                encoder.setTexture(haloB, index: 0)
+                let modeCode: Float = isBWStock ? 2.0 : (params.halation.mode == .bloom ? 1.0 : 0.0)
+                var extractParams = SIMD4<Float>(params.halation.threshold, Float(haloW), Float(haloH), modeCode)
+                encoder.setComputePipelineState(halationExtractPipeline)
+                encoder.setTexture(currentInput, index: 0)
                 encoder.setTexture(haloA, index: 1)
-                encoder.setBytes(&blurV, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
+                encoder.setBytes(&extractParams, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
                 encoder.dispatchThreadgroups(haloGroups, threadsPerThreadgroup: threadsPerGroup)
+
+                let r = max(0.5, params.halation.radius)
+                runBlurPasses(texA: haloA, texB: haloB, width: haloW, height: haloH, groups: haloGroups, radii: [r * 0.65, r * 1.25])
+
+                var compParams = SIMD4<Float>(params.halation.intensity, Float(dims.width), Float(dims.height), 0)
+                encoder.setComputePipelineState(halationCompositePipeline)
+                encoder.setTexture(currentInput, index: 0)
+                encoder.setTexture(haloA, index: 1)
+                encoder.setTexture(target, index: 2)
+                encoder.setBytes(&compParams, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
+                encoder.dispatchThreadgroups(threadgroups, threadsPerThreadgroup: threadsPerGroup)
+
+            case .blind:
+                if let recipe = blindRecipe {
+                    let seedFloat = Float(recipe.seed % 65521) + 1.0
+                    var blindUniforms = BlindUniforms(
+                        meta: SIMD4<Float>(seedFloat, Float(dims.width), Float(dims.height), isBWStock ? 1.0 : 0.0),
+                        leak0: SIMD4<Float>(recipe.leakIntensity, Float(recipe.leakEdge), recipe.leakPos, recipe.leakSpread),
+                        leak1: SIMD4<Float>(Float(recipe.leakStyle), recipe.leakAngle, recipe.dustScale, recipe.dustOpacity),
+                        leakColor: SIMD4<Float>(recipe.leakColor.x, recipe.leakColor.y, recipe.leakColor.z, recipe.unevenStrength),
+                        leakColor2: SIMD4<Float>(recipe.leakColor2.x, recipe.leakColor2.y, recipe.leakColor2.z, recipe.dustBrightRatio),
+                        uneven0: SIMD4<Float>(Float(recipe.unevenStyle), recipe.unevenFreq, recipe.unevenAngle, recipe.fiberLengthScale),
+                        misc: SIMD4<Float>(Float(recipe.dustCount), Float(recipe.fiberCount), recipe.fiberOpacity, Float(recipe.scratchCount)),
+                        scratch0: SIMD4<Float>(recipe.scratchIntensity, recipe.scratchHorizontal ? 1.0 : 0.0, 0, 0)
+                    )
+                    encoder.setComputePipelineState(blindDevelopPipeline)
+                    encoder.setTexture(currentInput, index: 0)
+                    encoder.setTexture(target, index: 1)
+                    encoder.setBytes(&blindUniforms, length: MemoryLayout<BlindUniforms>.stride, index: 0)
+                    encoder.dispatchThreadgroups(threadgroups, threadsPerThreadgroup: threadsPerGroup)
+                }
             }
 
-            var compParams = SIMD4<Float>(params.halation.intensity, Float(dims.width), Float(dims.height), 0)
-            encoder.setComputePipelineState(halationCompositePipeline)
-            encoder.setTexture(postMistTarget, index: 0)
-            encoder.setTexture(haloA, index: 1)
-            encoder.setTexture(postHalationTarget, index: 2)
-            encoder.setBytes(&compParams, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
-            encoder.dispatchThreadgroups(threadgroups, threadsPerThreadgroup: threadsPerGroup)
-        }
-
-        if let recipe = blindRecipe, let inputTex = blindInputTex {
-            let seedFloat = Float(recipe.seed % 65521) + 1.0
-            var blindUniforms = BlindUniforms(
-                meta: SIMD4<Float>(seedFloat, Float(dims.width), Float(dims.height), isBWStock ? 1.0 : 0.0),
-                leak0: SIMD4<Float>(recipe.leakIntensity, Float(recipe.leakEdge), recipe.leakPos, recipe.leakSpread),
-                leak1: SIMD4<Float>(Float(recipe.leakStyle), recipe.leakAngle, recipe.dustScale, recipe.dustOpacity),
-                leakColor: SIMD4<Float>(recipe.leakColor.x, recipe.leakColor.y, recipe.leakColor.z, recipe.unevenStrength),
-                leakColor2: SIMD4<Float>(recipe.leakColor2.x, recipe.leakColor2.y, recipe.leakColor2.z, recipe.dustBrightRatio),
-                uneven0: SIMD4<Float>(Float(recipe.unevenStyle), recipe.unevenFreq, recipe.unevenAngle, recipe.fiberLengthScale),
-                misc: SIMD4<Float>(Float(recipe.dustCount), Float(recipe.fiberCount), recipe.fiberOpacity, Float(recipe.scratchCount)),
-                scratch0: SIMD4<Float>(recipe.scratchIntensity, recipe.scratchHorizontal ? 1.0 : 0.0, 0, 0)
-            )
-            encoder.setComputePipelineState(blindDevelopPipeline)
-            encoder.setTexture(inputTex, index: 0)
-            encoder.setTexture(dstTexture, index: 1)
-            encoder.setBytes(&blindUniforms, length: MemoryLayout<BlindUniforms>.stride, index: 0)
-            encoder.dispatchThreadgroups(threadgroups, threadsPerThreadgroup: threadsPerGroup)
+            currentInput = target
         }
     }
 

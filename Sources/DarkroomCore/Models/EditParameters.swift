@@ -96,7 +96,7 @@ public struct FilmLUTSettings: Codable, Equatable, Sendable {
     public init(
         selectedPresetID: String? = nil,
         customLUTPath: String? = nil,
-        intensity: Float = 1.0,
+        intensity: Float = 0.75,
         inputSpace: LUTInputSpace = .sRGB
     ) {
         self.selectedPresetID = selectedPresetID

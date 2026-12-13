@@ -11,6 +11,10 @@ enum WorkspaceMode: String, CaseIterable {
     case darkroom
 }
 
+enum FilmShelfFilter: String, CaseIterable {
+    case all, favorites, color, bw
+}
+
 enum LoupeMagnification: Int, CaseIterable, Identifiable {
     case x2 = 2
     case x4 = 4
@@ -109,6 +113,7 @@ final class EditorViewModel: ObservableObject {
     @Published var isUpgradingFullRes = false
     @Published var isFullResReady = false
     @Published private(set) var renderVersion: Int = 0
+    @Published var filmShelfFilter: FilmShelfFilter = .all
 
     // Library / Contact Sheet state
     @Published var libraryItems: [FilmFrame] = []
@@ -1158,16 +1163,63 @@ final class EditorViewModel: ObservableObject {
     // MARK: - Film Stock & Grain
 
     func selectStock(_ stock: CuratedFilmStock?) {
+        let previousStock = CuratedFilmCatalog.stock(for: params.filmLUT.selectedPresetID)
         if let stock = stock {
             params.filmLUT.selectedPresetID = stock.id
             params.filmLUT.customLUTPath = nil
             params.filmLUT.inputSpace = .sRGB
-            if params.filmLUT.intensity == 0 {
+            if stock.category == .blackAndWhite {
                 params.filmLUT.intensity = 1.0
+            } else if previousStock == nil || previousStock?.category == .blackAndWhite || params.filmLUT.intensity == 0 {
+                params.filmLUT.intensity = 0.75
             }
         } else {
             params.filmLUT.selectedPresetID = nil
             params.filmLUT.customLUTPath = nil
+            params.filmLUT.intensity = 0.75
+        }
+    }
+
+    var visibleFilmStocks: [CuratedFilmStock] {
+        let brandOrder = ["Darkroom", "Kodak", "Fuji", "Ilford", "Agfa", "Polaroid", "Rollei", "Lomography"]
+        let filtered = CuratedFilmCatalog.allStocks.filter { stock in
+            switch filmShelfFilter {
+            case .all: return true
+            case .favorites: return settings.favoriteStockIDs.contains(stock.id)
+            case .color: return stock.category == .color
+            case .bw: return stock.category == .blackAndWhite
+            }
+        }
+        return brandOrder.flatMap { brand in
+            filtered.filter { $0.brand == brand }
+        }
+    }
+
+    func selectNextStock() {
+        let list = visibleFilmStocks
+        guard !list.isEmpty else { return }
+        guard let currentID = params.filmLUT.selectedPresetID,
+              let idx = list.firstIndex(where: { $0.id == currentID }) else {
+            selectStock(list[0])
+            return
+        }
+        let nextIdx = min(list.count - 1, idx + 1)
+        if nextIdx != idx {
+            selectStock(list[nextIdx])
+        }
+    }
+
+    func selectPreviousStock() {
+        let list = visibleFilmStocks
+        guard let currentID = params.filmLUT.selectedPresetID else { return }
+        guard let idx = list.firstIndex(where: { $0.id == currentID }) else {
+            selectStock(nil)
+            return
+        }
+        if idx == 0 {
+            selectStock(nil)
+        } else {
+            selectStock(list[idx - 1])
         }
     }
 

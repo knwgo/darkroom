@@ -222,6 +222,13 @@ struct MainView: View {
                                         viewModel.selectPreviousPhoto()
                                     }
                                 },
+                                onNavigateStock: { next in
+                                    if next {
+                                        viewModel.selectNextStock()
+                                    } else {
+                                        viewModel.selectPreviousStock()
+                                    }
+                                },
                                 renderVersion: viewModel.renderVersion
                             )
 
@@ -345,6 +352,16 @@ struct MainView: View {
         .onKeyPress(.rightArrow) {
             guard !viewModel.isCropping else { return .ignored }
             viewModel.selectNextPhoto()
+            return .handled
+        }
+        .onKeyPress(.upArrow) {
+            guard !viewModel.isCropping else { return .ignored }
+            viewModel.selectPreviousStock()
+            return .handled
+        }
+        .onKeyPress(.downArrow) {
+            guard !viewModel.isCropping else { return .ignored }
+            viewModel.selectNextStock()
             return .handled
         }
     }

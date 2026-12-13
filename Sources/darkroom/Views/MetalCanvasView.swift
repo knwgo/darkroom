@@ -12,6 +12,7 @@ final class InteractiveMTKView: MTKView {
     var onLoupeMove: ((CGPoint?) -> Void)?
     var onLoupeMagnificationStep: ((Bool) -> Void)?
     var onNavigatePhoto: ((Bool) -> Void)?
+    var onNavigateStock: ((Bool) -> Void)?
     var isInteractive: Bool = true
     var currentZoomScale: CGFloat = 1.0
     var isLoupeActive: Bool = false
@@ -32,6 +33,10 @@ final class InteractiveMTKView: MTKView {
             onNavigatePhoto?(false)
         case 124: // Right arrow
             onNavigatePhoto?(true)
+        case 125: // Down arrow
+            onNavigateStock?(true)
+        case 126: // Up arrow
+            onNavigateStock?(false)
         default:
             super.keyDown(with: event)
         }
@@ -152,6 +157,7 @@ struct MetalCanvasView: NSViewRepresentable {
     let loupeMagnification: LoupeMagnification
     let onLoupeMagnificationStep: (Bool) -> Void
     var onNavigatePhoto: ((Bool) -> Void)? = nil
+    var onNavigateStock: ((Bool) -> Void)? = nil
     let renderVersion: Int
 
     func makeCoordinator() -> Coordinator {
@@ -185,6 +191,10 @@ struct MetalCanvasView: NSViewRepresentable {
 
         mtkView.onNavigatePhoto = { next in
             onNavigatePhoto?(next)
+        }
+
+        mtkView.onNavigateStock = { next in
+            onNavigateStock?(next)
         }
 
         mtkView.onMagnify = { [weak mtkView] factor in
