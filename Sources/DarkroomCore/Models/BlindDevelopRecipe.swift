@@ -4,16 +4,11 @@ import simd
 public struct BlindDevelopRecipe: Sendable {
     public let editionNumber: Int
     public let seed: UInt32
+    public let developedAt: Date
 
-    // 1. Light Leak (independent)
-    public let leakStyle: Int         // 0=edgeBleed, 1=cornerFlare, 2=filmGateBand, 3=dualToneWash
-    public let leakIntensity: Float   // 0 = none, else 0.16...0.88
-    public let leakEdge: Int          // 0...3
-    public let leakPos: Float         // 0.08...0.92
-    public let leakSpread: Float      // 0.07...0.30
-    public let leakAngle: Float       // radians
-    public let leakColor: SIMD3<Float>
-    public let leakColor2: SIMD3<Float>
+    // 1. Multi-Emitter Physical Light Leak Engine (independent)
+    public let lightLeak: LightLeakRecipe
+    public let leakIntensity: Float   // 0 = none, else primary emitter intensity
 
     // 2. Dust Specks (independent)
     public let dustCount: Int         // 0 = none, else 1...24
@@ -38,7 +33,7 @@ public struct BlindDevelopRecipe: Sendable {
     public let scratchHorizontal: Bool
 
     public var isCleanBath: Bool {
-        leakIntensity <= 0.001 &&
+        !lightLeak.isActive &&
         dustCount == 0 &&
         fiberCount == 0 &&
         unevenStrength <= 0.001 &&
@@ -62,15 +57,8 @@ public struct BlindDevelopRecipe: Sendable {
 
         var parts: [String] = []
 
-        if leakIntensity > 0.001 {
-            let styleStr: String
-            switch leakStyle {
-            case 1: styleStr = isChinese ? "角部漏光" : "corner light flare"
-            case 2: styleStr = isChinese ? "片门光带漏光" : "film-gate light band"
-            case 3: styleStr = isChinese ? "双色漏光" : "dual-tone light wash"
-            default: styleStr = isChinese ? "边缘漏光" : "edge light bleed"
-            }
-            parts.append(styleStr)
+        if let leakStr = lightLeak.summaryLabel(isChinese: isChinese) {
+            parts.append(leakStr)
         }
 
         if dustCount > 0 {
@@ -98,15 +86,89 @@ public struct BlindDevelopRecipe: Sendable {
         return parts.joined(separator: " · ")
     }
 
+    public var formattedDevelopedAt: String {
+        let fmt = DateFormatter()
+        fmt.locale = Locale(identifier: "en_US_POSIX")
+        fmt.dateFormat = "yyyy-MM-dd HH:mm"
+        return fmt.string(from: developedAt)
+    }
+
+    public var exifNotes: String {
+        if isCleanBath {
+            return "Clean Bath"
+        }
+
+        var items: [String] = []
+
+        if let leakLabel = lightLeak.exifLabel {
+            items.append(leakLabel)
+        }
+
+        if dustCount > 0 {
+            items.append("Dust (\(dustCount))")
+        }
+
+        if fiberCount > 0 {
+            items.append("Micro Fiber (\(fiberCount))")
+        }
+
+        if unevenStrength > 0.001 {
+            switch unevenStyle {
+            case 1: items.append("Uneven Bath (Directional)")
+            case 2: items.append("Uneven Bath (Off-Center)")
+            default: items.append("Uneven Bath (Mottled)")
+            }
+        }
+
+        if scratchCount > 0 {
+            items.append("Transport Scratch (\(scratchCount))")
+        }
+
+        return items.joined(separator: ", ")
+    }
+
+    public func exifStamp(filmStockName: String? = nil) -> String {
+        var fields: [String] = [
+            "DARKROOM LAB",
+            "Edition \(formattedEdition)",
+            formattedDevelopedAt
+        ]
+        if let stock = filmStockName, !stock.isEmpty {
+            fields.append("Stock: \(stock)")
+        }
+        fields.append("Print: \(exifNotes)")
+        fields.append("Seed \(formattedSeed)")
+        return fields.joined(separator: " | ")
+    }
+
     public var exifStamp: String {
-        "darkroom One-of-One Print \(formattedEdition) | Seed \(formattedSeed) | \(summary(isChinese: false))"
+        exifStamp(filmStockName: nil)
+    }
+
+    public static func leakOnly(
+        editionNumber: Int,
+        seed: UInt32,
+        lightLeak: LightLeakRecipe
+    ) -> BlindDevelopRecipe {
+        BlindDevelopRecipe(
+            editionNumber: editionNumber,
+            seed: seed,
+            developedAt: Date(),
+            lightLeak: lightLeak,
+            leakIntensity: lightLeak.isActive ? (lightLeak.emitters.first?.geom1.y ?? 0) : 0,
+            dustCount: 0, dustScale: 1, dustOpacity: 0, dustBrightRatio: 0.5,
+            fiberCount: 0, fiberLengthScale: 1, fiberOpacity: 0,
+            unevenStyle: 0, unevenStrength: 0, unevenFreq: 2, unevenAngle: 0,
+            scratchCount: 0, scratchIntensity: 0, scratchHorizontal: false
+        )
     }
 
     // MARK: - Orthogonal Deterministic Generator (SplitMix64)
 
     public static func generate(
         editionNumber: Int,
-        seed: UInt32 = UInt32.random(in: 1...UInt32.max)
+        seed: UInt32 = UInt32.random(in: 1...UInt32.max),
+        developedAt: Date = Date()
     ) -> BlindDevelopRecipe {
         var state = UInt64(seed) &* 0x9E3779B97F4A7C15 &+ 0xBF58476D1CE4E5B9
 
@@ -129,27 +191,9 @@ public struct BlindDevelopRecipe: Sendable {
             return minVal + Int(nextUInt64() % span)
         }
 
-        let palettes: [SIMD3<Float>] = [
-            SIMD3<Float>(0.96, 0.16, 0.08), // Ruby Red
-            SIMD3<Float>(1.00, 0.42, 0.10), // Tangerine Orange
-            SIMD3<Float>(1.00, 0.68, 0.22), // Amber Gold
-            SIMD3<Float>(0.98, 0.48, 0.44), // Warm Peach-Magenta
-            SIMD3<Float>(1.00, 0.84, 0.56)  // Pale Straw
-        ]
-
-        // 1. Light Leak (orthogonal, p = 0.38)
-        let hasLeak = nextFloat() < 0.38
-        let leakStyle = nextInt(0, 3)
-        let leakIntensity: Float = hasLeak ? (0.16 + pow(nextFloat(), 1.35) * 0.72) : 0
-        let leakEdge = nextInt(0, 3)
-        let leakPos = nextFloat(0.08, 0.92)
-        let leakSpread = nextFloat(0.07, 0.30)
-        let leakAngle = nextFloat(-0.65, 0.65)
-        let idx1 = nextInt(0, palettes.count - 1)
-        var idx2 = nextInt(0, palettes.count - 1)
-        if idx2 == idx1 { idx2 = (idx1 + 1) % palettes.count }
-        let leakColor = palettes[idx1]
-        let leakColor2 = palettes[idx2]
+        // 1. Multi-Emitter Physical Light Leak Engine (orthogonal, p = 0.38)
+        let lightLeak = LightLeakEngine.generate(seed: seed, probability: 0.38)
+        let leakIntensity: Float = lightLeak.isActive ? (lightLeak.emitters.first?.geom1.y ?? 0) : 0
 
         // 2. Dust Specks (orthogonal, p = 0.35, 1...7 skewed low)
         let hasDust = nextFloat() < 0.35
@@ -180,14 +224,9 @@ public struct BlindDevelopRecipe: Sendable {
         return BlindDevelopRecipe(
             editionNumber: editionNumber,
             seed: seed,
-            leakStyle: leakStyle,
+            developedAt: developedAt,
+            lightLeak: lightLeak,
             leakIntensity: leakIntensity,
-            leakEdge: leakEdge,
-            leakPos: leakPos,
-            leakSpread: leakSpread,
-            leakAngle: leakAngle,
-            leakColor: leakColor,
-            leakColor2: leakColor2,
             dustCount: dustCount,
             dustScale: dustScale,
             dustOpacity: dustOpacity,

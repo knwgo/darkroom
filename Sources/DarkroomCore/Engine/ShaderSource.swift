@@ -34,13 +34,28 @@ public enum ShaderSource {
 
     struct BlindUniforms {
         float4 meta;       // seedFloat, outW, outH, isBW
-        float4 leak0;      // leakIntensity, leakEdge, leakPos, leakSpread
-        float4 leak1;      // leakStyle, leakAngle, dustScale, dustOpacity
-        float4 leakColor;  // r, g, b, unevenStrength
-        float4 leakColor2; // r2, g2, b2, dustBrightRatio
+        float4 leak0;      // leakIntensity, 0, 0, 0
+        float4 leak1;      // 0, 0, dustScale, dustOpacity
+        float4 leakColor;  // 0, 0, 0, unevenStrength
+        float4 leakColor2; // 0, 0, 0, dustBrightRatio
         float4 uneven0;    // unevenStyle, unevenFreq, unevenAngle, fiberLengthScale
         float4 misc;       // dustCount, fiberCount, fiberOpacity, scratchCount
         float4 scratch0;   // scratchIntensity, scratchHorizontal, 0, 0
+    };
+
+    struct LightLeakEmitterGPU {
+        float4 geom0;    // type (0..5), edge (0..3), pos, spread
+        float4 geom1;    // angle, intensity, reach/stretch, subSeed
+        float4 spectrum; // R, G, B linear transmission weights, turbulence
+        float4 shape;    // secondary param, hardness, hotspot bias, reserved
+    };
+
+    struct LightLeakUniformsGPU {
+        float4 header;   // emitterCount (0..4), globalIntensity, isBW, masterSeed
+        LightLeakEmitterGPU e0;
+        LightLeakEmitterGPU e1;
+        LightLeakEmitterGPU e2;
+        LightLeakEmitterGPU e3;
     };
 
     // MARK: - Color Space Helpers
@@ -777,10 +792,165 @@ public enum ShaderSource {
         return float2(length(pa - ba * h), h);
     }
 
+    // MARK: - Dedicated Physical 35mm Light-Leak Engine Helpers
+
+    inline float invSmoothstep(float lo, float hi, float x) {
+        float a = min(lo, hi);
+        float b = max(lo, hi) + 1e-5f;
+        return 1.0f - smoothstep(a, b, x);
+    }
+
+    inline float leakFBM(float2 p) {
+        const float2x2 rot1 = float2x2(0.80f, -0.60f, 0.60f, 0.80f);
+        const float2x2 rot2 = float2x2(0.36f, -0.933f, 0.933f, 0.36f);
+        float n = valueNoise(p) * 0.55f;
+        n += valueNoise((rot1 * p) * 2.05f + float2(13.7f, 29.1f)) * 0.30f;
+        n += valueNoise((rot2 * p) * 4.15f + float2(41.3f, 11.9f)) * 0.15f;
+        return clamp(0.5f + 0.42f * n, 0.0f, 1.0f);
+    }
+
+    inline float3 evalLightLeakEmitter(
+        LightLeakEmitterGPU em,
+        float2 uv,
+        float aspect,
+        bool isBW
+    ) {
+        float intensity = em.geom1.y;
+        if (intensity <= 1e-4f) return float3(0.0f);
+
+        int type = int(round(em.geom0.x));
+        int edge = int(round(em.geom0.y));
+        float pos = em.geom0.z;
+        float spread = max(em.geom0.w, 0.02f);
+        float angle = em.geom1.x;
+        float reach = max(em.geom1.z, 0.15f);
+        float subSeed = em.geom1.w;
+        float turb = em.spectrum.w;
+        float shape0 = em.shape.x;
+        float hardness = clamp(em.shape.y, 0.0f, 1.0f);
+
+        float3 spec = max(em.spectrum.rgb, float3(0.0f));
+        if (isBW) {
+            float lum = dot(spec, float3(0.2126f, 0.7152f, 0.0722f));
+            spec = float3(lum);
+        }
+
+        // Subtle mechanical-scale domain warp (0.008..0.022) so baffle shadows & light shafts
+        // retain real crisp angular camera-body geometry instead of turning into mushy blobs
+        float2 seedOff = float2(subSeed * 0.17f, subSeed * 0.31f);
+        float2 warp = float2(
+            leakFBM(uv * 3.0f + seedOff) - 0.5f,
+            leakFBM(uv * 3.0f + seedOff + float2(7.3f, 19.1f)) - 0.5f
+        ) * (0.008f + 0.016f * turb);
+        float2 uvW = uv + warp;
+
+        // Organic 2D optical scatter & emulsion texture modulation
+        float cloud = mix(1.0f, 0.62f + 0.72f * leakFBM(uvW * 4.2f + seedOff + float2(3.1f, 5.7f)), turb);
+
+        float energy = 0.0f;
+
+        if (type == 0) {
+            // FoamSealBleed: crisp metal film-gate baffle cutoff (like Photo 1 top / Photo 3 bottom)
+            // with bright edge plateau, tight optical penumbra, and subtle outer scatter
+            float d = (edge == 0) ? uvW.x : ((edge == 1) ? (1.0f - uvW.x) : ((edge == 2) ? uvW.y : (1.0f - uvW.y)));
+            float along = (edge < 2) ? uvW.y : uvW.x;
+            float microEdge = (leakFBM(float2(along * 4.5f, subSeed * 0.13f)) - 0.5f) * spread * 0.16f;
+            float depth = max(0.03f, spread + microEdge);
+            float penumbra = depth * mix(0.32f, 0.12f, hardness);
+            float crispBand = invSmoothstep(depth - penumbra, depth + penumbra, d);
+            float outerSpill = exp(-pow(max(0.0f, d - depth * 0.75f) / max(depth * 0.55f, 0.02f), 1.6f)) * 0.28f;
+            float alongEnv = mix(0.45f, 1.0f, invSmoothstep(shape0 * 0.65f, shape0 * 1.15f, abs(along - pos)));
+            energy = (crispBand * 1.15f + outerSpill) * alongEnv * cloud;
+        } else if (type == 1) {
+            // SlitBeam: crisp-edged expanding optical wedge / shaft from a hinge or shutter crack
+            // (reproduces the angular light shafts in Photos 2, 3, 4, 5)
+            float2 origin;
+            float2 dir;
+            if (edge == 0) { origin = float2(-0.01f, pos); dir = float2(cos(angle), sin(angle)); }
+            else if (edge == 1) { origin = float2(1.01f, pos); dir = float2(-cos(angle), sin(angle)); }
+            else if (edge == 2) { origin = float2(pos, -0.01f); dir = float2(sin(angle), cos(angle)); }
+            else { origin = float2(pos, 1.01f); dir = float2(sin(angle), -cos(angle)); }
+
+            float2 rel = (uvW - origin) * float2(aspect, 1.0f);
+            float2 dirA = normalize(dir * float2(aspect, 1.0f));
+            float2 perpA = float2(-dirA.y, dirA.x);
+
+            float along = dot(rel, dirA);
+            float across = dot(rel, perpA);
+
+            float forward = smoothstep(-0.02f, 0.015f, along);
+            float tipTaper = invSmoothstep(0.0f, reach, max(0.0f, along));
+            // Real optical shaft: crisp geometric penumbra sides, either slightly diverging wedge or tapering needle
+            float isWedge = (shape0 > 0.5f) ? 1.0f : 0.0f;
+            float beamW = max(0.014f, mix(spread * (0.25f + 0.85f * tipTaper), spread * (0.45f + 1.15f * (1.0f - tipTaper)), isWedge));
+            float penumbra = max(0.008f, beamW * mix(0.45f, 0.18f, hardness));
+            float crispShaft = invSmoothstep(beamW - penumbra, beamW + penumbra, abs(across));
+            float outerGlow = exp(-pow(abs(across) / max(beamW * 2.1f, 0.03f), 1.6f)) * 0.26f;
+            float beamCloud = mix(1.0f, 0.65f + 0.65f * leakFBM(float2(along * 2.5f, across * 5.0f) + seedOff), turb);
+            energy = (crispShaft * 1.18f + outerGlow) * forward * pow(max(0.0f, tipTaper), 0.55f) * beamCloud;
+        } else if (type == 2) {
+            // CornerBloom: angular corner-latch wedge flare with semi-crisp shadow edge & hot corner core
+            float2 corner = float2((edge % 2 == 0) ? -0.02f : 1.02f, (edge < 2) ? -0.02f : 1.02f);
+            float2 dc = (uvW - corner) * float2(aspect, 1.0f);
+            float ca = cos(angle);
+            float sa = sin(angle);
+            float2 rotDC = float2(dc.x * ca - dc.y * sa, dc.x * sa + dc.y * ca);
+            // Superellipse (p = 2.6) gives subtle mechanical corner angularity instead of a round airbrush dot
+            float2 stretch = float2(reach, 1.0f / max(reach, 0.40f));
+            float2 sc = abs(rotDC / stretch);
+            float dist = pow(pow(sc.x, 2.6f) + pow(sc.y, 2.6f), 1.0f / 2.6f);
+            float penumbra = spread * mix(0.45f, 0.18f, hardness);
+            float core = invSmoothstep(spread * 0.72f - penumbra, spread * 0.72f + penumbra, dist);
+            float skirt = exp(-pow(dist / max(spread * 1.45f, 0.05f), 1.6f)) * 0.42f;
+            energy = (core * 1.15f + skirt) * cloud;
+        } else if (type == 3) {
+            // HingeCreep: vertical/horizontal door-hinge light band with a crisp hinge-shadow edge
+            // on one side and feathered spill on the other
+            bool isLandscape = (aspect >= 1.0f);
+            float across = isLandscape ? uvW.x : uvW.y;
+            float along = isLandscape ? uvW.y : uvW.x;
+            float ca = cos(angle);
+            float sa = sin(angle);
+            float band = (across - pos) * ca + (along - 0.5f) * sa;
+            float signedBand = (pos < 0.5f) ? band : -band;
+            // Crisp mechanical baffle edge on shadow side (signedBand < 0), softer optical spill on open side
+            float crispShadowSide = invSmoothstep(spread * 0.25f, spread * 0.48f, max(0.0f, -signedBand));
+            float openSpillSide = invSmoothstep(spread * 0.45f, spread * 1.25f, max(0.0f, signedBand))
+                + exp(-pow(max(0.0f, signedBand) / max(spread * 1.55f, 0.03f), 1.6f)) * 0.28f;
+            float crossEnv = (signedBand < 0.0f) ? crispShadowSide : min(1.15f, openSpillSide);
+            float anchor = (edge % 2 == 0) ? 0.0f : 1.0f;
+            float endTaper = mix(0.22f, 1.0f, invSmoothstep(0.10f, max(reach, 0.45f), abs(along - anchor)));
+            energy = crossEnv * endTaper * cloud * 1.05f;
+        } else if (type == 4) {
+            // WindowOrb: crisp circular/elliptical rear film-reminder window disc (like Photo 1 bottom orb)
+            float2 center = float2(pos, reach);
+            float2 dc = (uvW - center) * float2(aspect, 1.0f);
+            float ca = cos(angle);
+            float sa = sin(angle);
+            float2 rotDC = float2(dc.x * ca - dc.y * sa, dc.x * sa + dc.y * ca);
+            rotDC.x /= max(shape0, 0.5f);
+            float dist = length(rotDC);
+            float disc = invSmoothstep(spread * 0.86f, spread * 1.06f, dist);
+            float innerRim = exp(-pow((dist - spread * 0.82f) / max(spread * 0.14f, 0.006f), 2.0f)) * 0.45f;
+            float outerHalo = exp(-pow(max(0.0f, dist - spread * 0.90f) / max(spread * 0.45f, 0.015f), 1.8f)) * 0.25f;
+            energy = (disc * 0.95f + innerRim + outerHalo) * mix(0.88f, 1.10f, cloud);
+        } else {
+            // EdgeFlameVeil: directional translucent light-fog veil with subtle stepped edge
+            float d = (edge == 0) ? uvW.x : ((edge == 1) ? (1.0f - uvW.x) : ((edge == 2) ? uvW.y : (1.0f - uvW.y)));
+            float along = (edge < 2) ? uvW.y : uvW.x;
+            float env = invSmoothstep(spread * 0.20f, spread * 1.15f, d)
+                * mix(0.35f, 1.0f, exp(-pow((along - pos) / max(reach, 0.35f), 2.0f)));
+            energy = env * cloud * 0.78f;
+        }
+
+        return spec * (max(0.0f, energy) * intensity);
+    }
+
     kernel void blind_develop_apply(
         texture2d<float, access::read> baseTex [[texture(0)]],
         texture2d<float, access::write> dstTex [[texture(1)]],
         constant BlindUniforms& b [[buffer(0)]],
+        constant LightLeakUniformsGPU& leaks [[buffer(1)]],
         uint2 gid [[thread_position_in_grid]]
     ) {
         uint w = uint(b.meta.y);
@@ -826,85 +996,24 @@ public enum ShaderSource {
             rgb = clamp(rgb * (1.0f + wave * unevenStrength), 0.0f, 1.0f);
         }
 
-        // 2. Physical Two-Layer Linear-Light Film Leak (zero polar-ray artifacts)
-        float leakIntensity = b.leak0.x;
-        if (leakIntensity > 1e-4f) {
-            int leakStyle = int(round(b.leak1.x));
-            int edge = int(round(b.leak0.y));
-            float pos = b.leak0.z;
-            float spread = max(b.leak0.w, 0.05f);
-            float leakAngle = b.leak1.y;
+        // 2. Dedicated Multi-Emitter Physical 35mm Light-Leak Engine
+        int emitterCount = int(round(leaks.header.x));
+        if (emitterCount > 0 && leaks.header.y > 1e-4f) {
+            float3 totalExposure = float3(0.0f);
+            if (emitterCount >= 1) totalExposure += evalLightLeakEmitter(leaks.e0, uv, aspect, isBW);
+            if (emitterCount >= 2) totalExposure += evalLightLeakEmitter(leaks.e1, uv, aspect, isBW);
+            if (emitterCount >= 3) totalExposure += evalLightLeakEmitter(leaks.e2, uv, aspect, isBW);
+            if (emitterCount >= 4) totalExposure += evalLightLeakEmitter(leaks.e3, uv, aspect, isBW);
 
-            // Smooth Cartesian 2D domain warp for organic, velvety light-seal silhouettes
-            float2 warp = float2(
-                valueNoise(uv * 2.1f + float2(seed * 0.13f, 3.7f)),
-                valueNoise(uv * 2.1f + float2(9.1f, seed * 0.19f))
-            ) * 0.065f;
-            float2 uvW = uv + warp;
+            // Subtle 1px optical micro-dither to prevent 8-bit JPEG gradient banding
+            float dither = 1.0f + (hash21(float2(gid) + float2(seed * 0.11f, seed * 0.27f)) - 0.5f) * 0.014f;
+            totalExposure = max(totalExposure * dither, float3(0.0f));
 
-            float3 cOuter = b.leakColor.rgb;
-            float3 cInner = mix(cOuter, float3(1.0f, 0.86f, 0.62f), 0.55f);
-            float3 cOuter2 = b.leakColor2.rgb;
-            float3 cInner2 = mix(cOuter2, float3(1.0f, 0.86f, 0.62f), 0.55f);
-
-            if (isBW) {
-                float lum1 = dot(cOuter, float3(0.2126f, 0.7152f, 0.0722f));
-                float lum2 = dot(cOuter2, float3(0.2126f, 0.7152f, 0.0722f));
-                cOuter = float3(lum1);
-                cInner = float3(min(1.0f, lum1 * 1.25f));
-                cOuter2 = float3(lum2);
-                cInner2 = float3(min(1.0f, lum2 * 1.25f));
-            }
-
-            float mask1 = 0.0f;
-            float mask2 = 0.0f;
-
-            if (leakStyle == 1) {
-                // Asymmetric Elliptical Corner Flare (smooth Gaussian, zero atan2 spokes)
-                float2 corner = float2((edge % 2 == 0) ? -0.04f : 1.04f, (edge < 2) ? -0.04f : 1.04f);
-                float2 dc = (uvW - corner) * float2(aspect, 1.0f);
-                // Stretch naturally along one edge depending on seed
-                float2 stretch = (hash21(float2(seed, 5.1f)) > 0.5f) ? float2(1.45f, 0.88f) : float2(0.88f, 1.45f);
-                float dist = length(dc / stretch);
-                mask1 = exp(-pow(dist / (spread * 1.55f), 2.0f));
-            } else if (leakStyle == 2) {
-                // Film-Gate Band (velvety light-seal streak across frame)
-                float ca = cos(leakAngle);
-                float sa = sin(leakAngle);
-                float bandCoord = (uvW.x - pos) * ca + (uvW.y - 0.5f) * sa;
-                mask1 = exp(-pow(bandCoord / (spread * 0.65f), 2.0f)) * 0.85f;
-            } else if (leakStyle == 3) {
-                // Localized asymmetric dual-tone hinge/seal leak along one edge
-                float d1 = (edge == 0) ? uvW.x : ((edge == 1) ? (1.0f - uvW.x) : ((edge == 2) ? uvW.y : (1.0f - uvW.y)));
-                float a1 = (edge < 2) ? uvW.y : uvW.x;
-                mask1 = exp(-pow(max(0.0f, d1) / (spread * 0.78f), 2.0f)) * exp(-pow((a1 - pos) / 0.26f, 2.0f)) * 0.85f;
-
-                float shiftDir = (pos < 0.5f) ? 1.0f : -1.0f;
-                float pos2 = clamp(pos + shiftDir * mix(0.14f, 0.26f, hash21(float2(seed, 8.3f))), 0.08f, 0.92f);
-                mask2 = exp(-pow(max(0.0f, d1) / (spread * 0.62f), 2.0f)) * exp(-pow((a1 - pos2) / 0.22f, 2.0f)) * 0.60f;
-            } else {
-                // Edge Bleed
-                float d1 = (edge == 0) ? uvW.x : ((edge == 1) ? (1.0f - uvW.x) : ((edge == 2) ? uvW.y : (1.0f - uvW.y)));
-                float along = (edge < 2) ? uvW.y : uvW.x;
-                mask1 = exp(-pow(max(0.0f, d1) / (spread * 1.15f), 2.0f)) * exp(-pow((along - pos) / 0.48f, 2.0f));
-            }
-
-            // Outer velvet halo + luminous warm inner core in linear light
-            float m1Outer = clamp(pow(clamp(mask1, 0.0f, 1.0f), 0.72f) * leakIntensity, 0.0f, 1.0f);
-            float m1Inner = clamp(pow(clamp(mask1, 0.0f, 1.0f), 2.20f) * leakIntensity, 0.0f, 1.0f);
-            float m2Outer = clamp(pow(clamp(mask2, 0.0f, 1.0f), 0.72f) * leakIntensity, 0.0f, 1.0f);
-            float m2Inner = clamp(pow(clamp(mask2, 0.0f, 1.0f), 2.20f) * leakIntensity, 0.0f, 1.0f);
-
-            float3 leakEnergy =
-                srgbToLinear(cOuter) * (m1Outer * 0.75f) +
-                srgbToLinear(cInner) * (m1Inner * 1.35f) +
-                srgbToLinear(cOuter2) * (m2Outer * 0.65f) +
-                srgbToLinear(cInner2) * (m2Inner * 1.15f);
-
-            float3 linRGB = srgbToLinear(rgb) + leakEnergy;
-            // Soft filmic highlight roll-off so bright leaks bloom warmly without clipping
-            linRGB = linRGB / (1.0f + max(linRGB - 0.82f, 0.0f) * 0.45f);
-            rgb = clamp(linearToSRGB(linRGB), 0.0f, 1.0f);
+            // Additive linear-light emulsion exposure + per-channel filmic shoulder:
+            // naturally shifts deep crimson -> fiery vermilion -> amber-gold -> incandescent white
+            float3 linRGB = max(srgbToLinear(rgb), float3(0.0f)) + totalExposure;
+            linRGB = linRGB / (1.0f + max(linRGB - 0.68f, 0.0f) * 0.68f);
+            rgb = clamp(linearToSRGB(clamp(linRGB, 0.0f, 1.0f)), 0.0f, 1.0f);
         }
 
         // 3. Microscopic Film Dust Specks (pinpoints & 2-3 sub-grain micro-clusters)

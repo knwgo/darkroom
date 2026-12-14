@@ -213,12 +213,15 @@ public final class JPEGExporter: @unchecked Sendable {
             }
 
             if let recipe = blindRecipe {
+                let stockName = lut?.title ?? CuratedFilmCatalog.stock(for: params.filmLUT.selectedPresetID)?.name
+                let stamp = recipe.exifStamp(filmStockName: stockName)
+
                 var exifDict = (baseProperties[kCGImagePropertyExifDictionary] as? [CFString: Any]) ?? [:]
-                exifDict[kCGImagePropertyExifUserComment] = recipe.exifStamp
+                exifDict[kCGImagePropertyExifUserComment] = stamp
                 baseProperties[kCGImagePropertyExifDictionary] = exifDict
 
                 var tiffDict = (baseProperties[kCGImagePropertyTIFFDictionary] as? [CFString: Any]) ?? [:]
-                tiffDict[kCGImagePropertyTIFFImageDescription] = recipe.exifStamp
+                tiffDict[kCGImagePropertyTIFFImageDescription] = stamp
                 baseProperties[kCGImagePropertyTIFFDictionary] = tiffDict
             }
 

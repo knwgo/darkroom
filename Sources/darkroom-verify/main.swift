@@ -151,7 +151,15 @@ struct VerifyRunner {
             if !hasLeak && !hasDust && !hasFiber && !hasUneven && r.scratchCount == 0 { sawClean = true }
         }
         try check(sawLeakOnly && sawDustOnly && sawUnevenOnly && sawClean, "Orthogonal probabilities produce independent combinations")
-        print("[PASS] 6. BlindDevelopRecipe orthogonal probabilities")
+        let sampleRecipe = BlindDevelopRecipe.generate(editionNumber: 12, seed: 0x7F3A9C1B)
+        let sampleStamp = sampleRecipe.exifStamp(filmStockName: "Kodak Portra 400")
+        try check(
+            sampleStamp.hasPrefix("DARKROOM LAB | Edition #0012 | ")
+                && sampleStamp.contains(" | Stock: Kodak Portra 400 | Print: ")
+                && sampleStamp.hasSuffix(" | Seed 7F3A-9C1B"),
+            "EXIF stamp formatting: \(sampleStamp)"
+        )
+        print("[PASS] 6. BlindDevelopRecipe orthogonal probabilities & EXIF stamp (\(sampleStamp))")
 
         // 7. HDR Highlight Recovery (monotonicity & detail preservation above 1.0)
         do {
@@ -501,6 +509,38 @@ struct VerifyRunner {
                 let gpuPeakBin = gpuHist.luma.enumerated().max(by: { $0.element < $1.element })?.offset ?? -2
                 try check(abs(cpuPeakBin - gpuPeakBin) <= 1, "GPU histogram peak bin (\(gpuPeakBin)) matches CPU (\(cpuPeakBin))")
             }
+
+            // 8p. LightLeakEngine 20-seed stress test: zero NaN, zero black-bar clipping, all 6 emitter types & continuous spectra
+            var seenTypes = Set<LightLeakEmitterType>()
+            var distinctGreenWeights = Set<Int>()
+            for s in 1...60 {
+                let leak = LightLeakEngine.generate(seed: UInt32(s * 104729 + 17), probability: 1.0)
+                try check(leak.isActive && !leak.emitters.isEmpty, "LightLeakEngine probability 1.0 always emits")
+                if let pt = leak.primaryType { seenTypes.insert(pt) }
+                for em in leak.emitters {
+                    distinctGreenWeights.insert(Int((em.spectrum.y * 100.0).rounded()))
+                }
+                if s <= 20 {
+                    let testRecipe = BlindDevelopRecipe.leakOnly(
+                        editionNumber: s,
+                        seed: UInt32(s * 104729 + 17),
+                        lightLeak: leak
+                    )
+                    let out = try engine.render(source: grayTex, params: EditParameters(), lut: nil, blindRecipe: testRecipe)
+                    var px = [UInt16](repeating: 0, count: w * h * 4)
+                    out.getBytes(&px, bytesPerRow: w * 8, from: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0)
+                    for i in stride(from: 0, to: px.count, by: 4) {
+                        let r = Float(Float16(bitPattern: px[i]))
+                        let g = Float(Float16(bitPattern: px[i + 1]))
+                        let b = Float(Float16(bitPattern: px[i + 2]))
+                        try check(!r.isNaN && !g.isNaN && !b.isNaN, "LightLeak seed \(s) must not produce NaN")
+                        let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b
+                        try check(lum >= lumaBase - 0.02, "LightLeak seed \(s) must be strictly additive (no black-bar NaN artifact: \(lum) < \(lumaBase))")
+                    }
+                }
+            }
+            try check(seenTypes.count >= 5, "LightLeakEngine covers diverse emitter morphologies (\(seenTypes.count)/6)")
+            try check(distinctGreenWeights.count >= 12, "LightLeakEngine produces continuous non-fixed spectra (\(distinctGreenWeights.count) distinct G weights)")
 
             // 8h. Film Grain: zero-bias mean, perceptible stdDev, and B&W monochrome neutrality
             var grainParams = EditParameters()

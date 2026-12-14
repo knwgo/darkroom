@@ -827,18 +827,20 @@ public final class RenderEngine: @unchecked Sendable {
                     let seedFloat = Float(recipe.seed % 65521) + 1.0
                     var blindUniforms = BlindUniforms(
                         meta: SIMD4<Float>(seedFloat, Float(dims.width), Float(dims.height), isBWStock ? 1.0 : 0.0),
-                        leak0: SIMD4<Float>(recipe.leakIntensity, Float(recipe.leakEdge), recipe.leakPos, recipe.leakSpread),
-                        leak1: SIMD4<Float>(Float(recipe.leakStyle), recipe.leakAngle, recipe.dustScale, recipe.dustOpacity),
-                        leakColor: SIMD4<Float>(recipe.leakColor.x, recipe.leakColor.y, recipe.leakColor.z, recipe.unevenStrength),
-                        leakColor2: SIMD4<Float>(recipe.leakColor2.x, recipe.leakColor2.y, recipe.leakColor2.z, recipe.dustBrightRatio),
+                        leak0: SIMD4<Float>(recipe.leakIntensity, 0, 0, 0),
+                        leak1: SIMD4<Float>(0, 0, recipe.dustScale, recipe.dustOpacity),
+                        leakColor: SIMD4<Float>(0, 0, 0, recipe.unevenStrength),
+                        leakColor2: SIMD4<Float>(0, 0, 0, recipe.dustBrightRatio),
                         uneven0: SIMD4<Float>(Float(recipe.unevenStyle), recipe.unevenFreq, recipe.unevenAngle, recipe.fiberLengthScale),
                         misc: SIMD4<Float>(Float(recipe.dustCount), Float(recipe.fiberCount), recipe.fiberOpacity, Float(recipe.scratchCount)),
                         scratch0: SIMD4<Float>(recipe.scratchIntensity, recipe.scratchHorizontal ? 1.0 : 0.0, 0, 0)
                     )
+                    var leakUniforms = recipe.lightLeak.toGPU(isBW: isBWStock, seed: recipe.seed)
                     encoder.setComputePipelineState(blindDevelopPipeline)
                     encoder.setTexture(currentInput, index: 0)
                     encoder.setTexture(target, index: 1)
                     encoder.setBytes(&blindUniforms, length: MemoryLayout<BlindUniforms>.stride, index: 0)
+                    encoder.setBytes(&leakUniforms, length: MemoryLayout<LightLeakUniformsGPU>.stride, index: 1)
                     encoder.dispatchThreadgroups(threadgroups, threadsPerThreadgroup: threadsPerGroup)
                 }
             }
