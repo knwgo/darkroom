@@ -240,8 +240,8 @@ public enum ShaderSource {
         float polarity = gaussianHash(bestCell + float2(5.3f, 17.9f));
         float rad = mix(0.36f, 0.62f, hash21(bestCell + float2(83.7f, 11.3f)));
         // Crisp, slightly sharp crystal edge controlled by roughness
-        float edgeSoftness = mix(0.55f, 0.15f, roughness);
-        float profile = smoothstep(rad, rad * edgeSoftness, dist);
+        float edgeSoftness = mix(0.55f, 0.15f, clamp(roughness, 0.0f, 1.0f));
+        float profile = 1.0f - smoothstep(rad * edgeSoftness, rad, dist);
         return polarity * profile;
     }
 
@@ -548,7 +548,7 @@ public enum ShaderSource {
             float hiWeight = clamp((pLuma - pivot) / (1.0f - pivot), 0.0f, 1.0f);
 
             float blackGuard = smoothstep(0.0f, 0.10f, pLuma);
-            float whiteGuard = smoothstep(1.0f, 0.90f, pLuma);
+            float whiteGuard = 1.0f - smoothstep(0.90f, 1.0f, pLuma);
             float3 shColor = hslToRGB(u.split0.x, 1.0f, 0.5f) - 0.5f;
             float3 hiColor = hslToRGB(u.split0.z, 1.0f, 0.5f) - 0.5f;
             shColor -= dot(shColor, float3(0.2126f, 0.7152f, 0.0722f));
@@ -650,7 +650,7 @@ public enum ShaderSource {
             haloTex.write(float4(veil * mistTint, 1.0f), gid);
             return;
         }
-        float thresh = params.x;
+        float thresh = clamp(params.x, 0.0f, 0.99f);
         float excess = smoothstep(thresh, min(1.0f, thresh + 0.18f), luma);
 
         float3 tint;
@@ -1390,9 +1390,9 @@ public enum ShaderSource {
             }
 
             // Tapered ends & organic thickness/focus variation along the strand
-            float tipTaper = smoothstep(0.0f, 0.14f, bestT) * smoothstep(1.0f, 0.86f, bestT);
-            float widthVar = mix(0.68f, 1.32f, valueNoise(float2(bestT * 9.0f + fi, seed * 0.27f)));
-            float focusMod = mix(0.70f, 1.45f, valueNoise(float2(bestT * 4.5f + fi * 2.1f, seed * 0.63f)));
+            float tipTaper = smoothstep(0.0f, 0.14f, bestT) * (1.0f - smoothstep(0.86f, 1.0f, bestT));
+            float widthVar = mix(0.68f, 1.32f, clamp(0.5f + 0.5f * valueNoise(float2(bestT * 9.0f + fi, seed * 0.27f)), 0.0f, 1.0f));
+            float focusMod = mix(0.70f, 1.45f, clamp(0.5f + 0.5f * valueNoise(float2(bestT * 4.5f + fi * 2.1f, seed * 0.63f)), 0.0f, 1.0f));
 
             float coreW = baseWidth * mix(0.45f, 1.0f, tipTaper) * widthVar;
             float haloW = coreW * (2.6f * focusMod);
@@ -1402,7 +1402,7 @@ public enum ShaderSource {
             float strandProfile = clamp(coreMask * 0.88f + haloMask, 0.0f, 1.0f);
 
             // Subtle micro-grain texture so the fiber doesn't look vector-smooth when zoomed in
-            float microBreakup = mix(0.84f, 1.08f, valueNoise(pAspect * 420.0f + fi));
+            float microBreakup = mix(0.84f, 1.08f, clamp(0.5f + 0.5f * valueNoise(pAspect * 420.0f + fi), 0.0f, 1.0f));
             float op = clamp(strandProfile * fiberOpacity * microBreakup * (0.45f + 0.55f * tipTaper), 0.0f, 0.95f);
 
             if (op > 0.002f) {
