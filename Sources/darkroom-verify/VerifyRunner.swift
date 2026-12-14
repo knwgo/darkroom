@@ -495,15 +495,18 @@ struct VerifyRunner {
             // 8o. Async preview pool + GPU histogram parity with CPU computeHistogram
             let cpuOut = try engine.render(source: edgeTex, params: EditParameters(), lut: nil)
             let cpuHist = engine.computeHistogram(from: cpuOut)
+            final class AsyncBox: @unchecked Sendable {
+                var value: Result<(MTLTexture, HistogramData), Error>?
+            }
             for iter in 0..<5 {
                 let sem = DispatchSemaphore(value: 0)
-                var asyncRes: Result<(MTLTexture, HistogramData), Error>?
+                let box = AsyncBox()
                 engine.renderPreviewAsync(source: edgeTex, params: EditParameters(), lut: nil) { res in
-                    asyncRes = res
+                    box.value = res
                     sem.signal()
                 }
                 try check(sem.wait(timeout: .now() + 5.0) == .success, "renderPreviewAsync completed within timeout (iter \(iter))")
-                let (tex, gpuHist) = try XCTUnwrapCompat(asyncRes).get()
+                let (tex, gpuHist) = try XCTUnwrapCompat(box.value).get()
                 try check(tex.width == edgeSize && tex.height == edgeSize, "renderPreviewAsync output dimensions match")
                 try check(gpuHist.luma.count == 64 && (gpuHist.luma.max() ?? 0) > 0.99, "GPU histogram normalized cleanly")
                 try check(gpuHist.shadowClipped == cpuHist.shadowClipped && gpuHist.highlightClipped == cpuHist.highlightClipped,
@@ -614,11 +617,15 @@ struct VerifyRunner {
             leakGrainOut.getBytes(&lgPx, bytesPerRow: w * 8, from: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0)
             var leakDiffSq: Double = 0
             var leakDiffN = 0
+            var minPhysLum: Float = 999
+            var maxPhysLum: Float = -999
             for i in stride(from: 0, to: lgPx.count, by: 4) {
                 let r0 = Float(Float16(bitPattern: physPx[i]))
                 let g0 = Float(Float16(bitPattern: physPx[i + 1]))
                 let b0 = Float(Float16(bitPattern: physPx[i + 2]))
                 let lum0 = 0.2126 * r0 + 0.7152 * g0 + 0.0722 * b0
+                if lum0 < minPhysLum { minPhysLum = lum0 }
+                if lum0 > maxPhysLum { maxPhysLum = lum0 }
                 if lum0 > lumaBase + 0.10 && lum0 < 0.80 {
                     let r1 = Float(Float16(bitPattern: lgPx[i]))
                     let g1 = Float(Float16(bitPattern: lgPx[i + 1]))
@@ -628,7 +635,10 @@ struct VerifyRunner {
                     leakDiffN += 1
                 }
             }
-            try check(leakDiffN > 20, "Mid-density leak region has enough samples (\(leakDiffN))")
+            try check(
+                leakDiffN > 20,
+                "Mid-density leak region has enough samples (\(leakDiffN), lumaBase=\(lumaBase), physLum=[\(minPhysLum)..\(maxPhysLum)], device=\(engine.device.name), leakMaxTG=\(engine.lightLeakRenderPipeline.maxTotalThreadsPerThreadgroup))"
+            )
             let leakGrainStd = sqrt(leakDiffSq / Double(max(1, leakDiffN)))
             try check(leakGrainStd > 0.005, "Film grain must be preserved inside leaked regions (std=\(leakGrainStd))")
 

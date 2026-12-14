@@ -446,12 +446,8 @@ public final class RenderEngine: @unchecked Sendable {
             encoder.setBuffer(previewHistogramBuffer, offset: 0, index: 0)
             encoder.setBytes(&gridInfo, length: MemoryLayout<SIMD4<UInt32>>.stride, index: 1)
 
-            let hw = histogramPipeline.threadExecutionWidth
-            let hh = max(1, histogramPipeline.maxTotalThreadsPerThreadgroup / hw)
-            encoder.dispatchThreadgroups(
-                MTLSize(width: (Int(gridW) + hw - 1) / hw, height: (Int(gridH) + hh - 1) / hh, depth: 1),
-                threadsPerThreadgroup: MTLSize(width: hw, height: hh, depth: 1)
-            )
+            let histDispatch = Self.dispatchSizes(for: histogramPipeline, width: Int(gridW), height: Int(gridH))
+            encoder.dispatchThreadgroups(histDispatch.groups, threadsPerThreadgroup: histDispatch.threadsPerGroup)
 
             encoder.endEncoding()
 
@@ -471,6 +467,23 @@ public final class RenderEngine: @unchecked Sendable {
         } catch {
             completion(.failure(error))
         }
+    }
+
+    private static func dispatchSizes(
+        for pipeline: MTLComputePipelineState,
+        width: Int,
+        height: Int
+    ) -> (groups: MTLSize, threadsPerGroup: MTLSize) {
+        let maxThreads = max(1, pipeline.maxTotalThreadsPerThreadgroup)
+        let w = max(1, min(pipeline.threadExecutionWidth, maxThreads))
+        let h = max(1, maxThreads / w)
+        let threadsPerGroup = MTLSize(width: w, height: h, depth: 1)
+        let groups = MTLSize(
+            width: (width + w - 1) / w,
+            height: (height + h - 1) / h,
+            depth: 1
+        )
+        return (groups, threadsPerGroup)
     }
 
     private static func computeGlowDimensions(dims: (width: Int, height: Int)) -> (w: Int, h: Int) {
@@ -662,24 +675,21 @@ public final class RenderEngine: @unchecked Sendable {
             )
         )
 
-        let w = computePipeline.threadExecutionWidth
-        let h = max(1, computePipeline.maxTotalThreadsPerThreadgroup / w)
-        let threadsPerGroup = MTLSize(width: w, height: h, depth: 1)
-
-        func runBlurPasses(texA: MTLTexture, texB: MTLTexture, width: Int, height: Int, groups: MTLSize, radii: [Float]) {
+        func runBlurPasses(texA: MTLTexture, texB: MTLTexture, width: Int, height: Int, radii: [Float]) {
+            let blurDispatch = Self.dispatchSizes(for: halationBlurPipeline, width: width, height: height)
             encoder.setComputePipelineState(halationBlurPipeline)
             for radius in radii {
                 var blurH = SIMD4<Float>(radius, 0, Float(width), Float(height))
                 encoder.setTexture(texA, index: 0)
                 encoder.setTexture(texB, index: 1)
                 encoder.setBytes(&blurH, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
-                encoder.dispatchThreadgroups(groups, threadsPerThreadgroup: threadsPerGroup)
+                encoder.dispatchThreadgroups(blurDispatch.groups, threadsPerThreadgroup: blurDispatch.threadsPerGroup)
 
                 var blurV = SIMD4<Float>(0, radius, Float(width), Float(height))
                 encoder.setTexture(texB, index: 0)
                 encoder.setTexture(texA, index: 1)
                 encoder.setBytes(&blurV, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
-                encoder.dispatchThreadgroups(groups, threadsPerThreadgroup: threadsPerGroup)
+                encoder.dispatchThreadgroups(blurDispatch.groups, threadsPerThreadgroup: blurDispatch.threadsPerGroup)
             }
         }
 
@@ -691,11 +701,6 @@ public final class RenderEngine: @unchecked Sendable {
             let canAspect = max(1.0, Float(srcLong) / Float(srcShort))
             let leakW = 512
             let leakH = max(64, Int((Double(leakW) / Double(canAspect)).rounded()))
-            let leakGroups = MTLSize(
-                width: (leakW + w - 1) / w,
-                height: (leakH + h - 1) / h,
-                depth: 1
-            )
 
             func makeLeakScratch() throws -> MTLTexture {
                 let desc = MTLTextureDescriptor.texture2DDescriptor(
@@ -721,26 +726,29 @@ public final class RenderEngine: @unchecked Sendable {
             var leakDims = SIMD4<Float>(Float(leakW), Float(leakH), 0, 0)
 
             // 1. Render raw aperture / camera-chamber exposure field
+            let leakRenderDispatch = Self.dispatchSizes(for: lightLeakRenderPipeline, width: leakW, height: leakH)
             encoder.setComputePipelineState(lightLeakRenderPipeline)
             encoder.setTexture(leakRun, index: 0)
             encoder.setBytes(&leakUniforms, length: MemoryLayout<LightLeakFieldGPU>.stride, index: 0)
             encoder.setBytes(&leakDims, length: MemoryLayout<SIMD4<Float>>.stride, index: 1)
-            encoder.dispatchThreadgroups(leakGroups, threadsPerThreadgroup: threadsPerGroup)
+            encoder.dispatchThreadgroups(leakRenderDispatch.groups, threadsPerThreadgroup: leakRenderDispatch.threadsPerGroup)
 
             // 2. Optional 1D film-advance smear along transport axis
             if recipe.lightLeak.hasSmear {
+                let leakSmearDispatch = Self.dispatchSizes(for: lightLeakSmearPipeline, width: leakW, height: leakH)
                 encoder.setComputePipelineState(lightLeakSmearPipeline)
                 encoder.setTexture(leakRun, index: 0)
                 encoder.setTexture(leakTmp, index: 1)
                 encoder.setBytes(&leakUniforms, length: MemoryLayout<LightLeakFieldGPU>.stride, index: 0)
                 encoder.setBytes(&leakDims, length: MemoryLayout<SIMD4<Float>>.stride, index: 1)
-                encoder.dispatchThreadgroups(leakGroups, threadsPerThreadgroup: threadsPerGroup)
+                encoder.dispatchThreadgroups(leakSmearDispatch.groups, threadsPerThreadgroup: leakSmearDispatch.threadsPerGroup)
                 swap(&leakRun, &leakTmp)
             }
 
             // 3. Multi-scale optical scattering PSF (4 cascaded Nyquist-safe blur scales)
             let bScale = max(0.35, recipe.lightLeak.blurScale)
             let psfW = recipe.lightLeak.psfWeights
+            let leakAccDispatch = Self.dispatchSizes(for: lightLeakAccumulatePipeline, width: leakW, height: leakH)
 
             func accumulateLeak(accIn: MTLTexture, src: MTLTexture, accOut: MTLTexture, weight: Float, clear: Bool) {
                 var accParams = SIMD4<Float>(weight, clear ? 1.0 : 0.0, Float(leakW), Float(leakH))
@@ -749,19 +757,19 @@ public final class RenderEngine: @unchecked Sendable {
                 encoder.setTexture(src, index: 1)
                 encoder.setTexture(accOut, index: 2)
                 encoder.setBytes(&accParams, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
-                encoder.dispatchThreadgroups(leakGroups, threadsPerThreadgroup: threadsPerGroup)
+                encoder.dispatchThreadgroups(leakAccDispatch.groups, threadsPerThreadgroup: leakAccDispatch.threadsPerGroup)
             }
 
-            runBlurPasses(texA: leakRun, texB: leakTmp, width: leakW, height: leakH, groups: leakGroups, radii: [0.65 * bScale])
-            accumulateLeak(accIn: leakAccB, src: leakRun, accOut: leakAccA, weight: psfW.x, clear: true)
+            runBlurPasses(texA: leakRun, texB: leakTmp, width: leakW, height: leakH, radii: [0.65 * bScale])
+            accumulateLeak(accIn: leakRun, src: leakRun, accOut: leakAccA, weight: psfW.x, clear: true)
 
-            runBlurPasses(texA: leakRun, texB: leakTmp, width: leakW, height: leakH, groups: leakGroups, radii: [1.55 * bScale])
+            runBlurPasses(texA: leakRun, texB: leakTmp, width: leakW, height: leakH, radii: [1.55 * bScale])
             accumulateLeak(accIn: leakAccA, src: leakRun, accOut: leakAccB, weight: psfW.y, clear: false)
 
-            runBlurPasses(texA: leakRun, texB: leakTmp, width: leakW, height: leakH, groups: leakGroups, radii: [2.35 * bScale, 2.35 * bScale])
+            runBlurPasses(texA: leakRun, texB: leakTmp, width: leakW, height: leakH, radii: [2.35 * bScale, 2.35 * bScale])
             accumulateLeak(accIn: leakAccB, src: leakRun, accOut: leakAccA, weight: psfW.z, clear: false)
 
-            runBlurPasses(texA: leakRun, texB: leakTmp, width: leakW, height: leakH, groups: leakGroups, radii: [4.10 * bScale, 4.10 * bScale])
+            runBlurPasses(texA: leakRun, texB: leakTmp, width: leakW, height: leakH, radii: [4.10 * bScale, 4.10 * bScale])
             accumulateLeak(accIn: leakAccA, src: leakRun, accOut: leakAccB, weight: psfW.w, clear: false)
 
             leakFieldTexture = leakAccB
@@ -788,6 +796,7 @@ public final class RenderEngine: @unchecked Sendable {
             processTarget = try workTexProvider(0)
         }
 
+        let processDispatch = Self.dispatchSizes(for: computePipeline, width: dims.width, height: dims.height)
         encoder.setComputePipelineState(computePipeline)
         encoder.setTexture(source, index: 0)
         encoder.setTexture(processTarget, index: 1)
@@ -796,13 +805,7 @@ public final class RenderEngine: @unchecked Sendable {
         encoder.setTexture(leakFieldTexture, index: 4)
         encoder.setBytes(&uniforms, length: MemoryLayout<ProcessUniforms>.stride, index: 0)
 
-        let threadgroups = MTLSize(
-            width: (dims.width + w - 1) / w,
-            height: (dims.height + h - 1) / h,
-            depth: 1
-        )
-
-        encoder.dispatchThreadgroups(threadgroups, threadsPerThreadgroup: threadsPerGroup)
+        encoder.dispatchThreadgroups(processDispatch.groups, threadsPerThreadgroup: processDispatch.threadsPerGroup)
 
         let glowDims = Self.computeGlowDimensions(dims: dims)
 
@@ -829,6 +832,7 @@ public final class RenderEngine: @unchecked Sendable {
                     maxStep *= 2.0
                 }
                 let midTex: MTLTexture = (target === dstTexture) ? try workTexProvider(1) : dstTexture
+                let blurDispatch = Self.dispatchSizes(for: halationBlurPipeline, width: dims.width, height: dims.height)
                 encoder.setComputePipelineState(halationBlurPipeline)
                 for (pIdx, radius) in radii.enumerated() {
                     let passSrc = (pIdx == 0) ? currentInput : target
@@ -836,13 +840,13 @@ public final class RenderEngine: @unchecked Sendable {
                     encoder.setTexture(passSrc, index: 0)
                     encoder.setTexture(midTex, index: 1)
                     encoder.setBytes(&blurH, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
-                    encoder.dispatchThreadgroups(threadgroups, threadsPerThreadgroup: threadsPerGroup)
+                    encoder.dispatchThreadgroups(blurDispatch.groups, threadsPerThreadgroup: blurDispatch.threadsPerGroup)
 
                     var blurV = SIMD4<Float>(0, radius, Float(dims.width), Float(dims.height))
                     encoder.setTexture(midTex, index: 0)
                     encoder.setTexture(target, index: 1)
                     encoder.setBytes(&blurV, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
-                    encoder.dispatchThreadgroups(threadgroups, threadsPerThreadgroup: threadsPerGroup)
+                    encoder.dispatchThreadgroups(blurDispatch.groups, threadsPerThreadgroup: blurDispatch.threadsPerGroup)
                 }
 
             case .clarity:
@@ -850,96 +854,88 @@ public final class RenderEngine: @unchecked Sendable {
                 let clarH = glowDims.h
                 let clarA = try glowTexProvider(0, clarW, clarH)
                 let clarB = try glowTexProvider(1, clarW, clarH)
-                let clarGroups = MTLSize(
-                    width: (clarW + w - 1) / w,
-                    height: (clarH + h - 1) / h,
-                    depth: 1
-                )
 
+                let prepDispatch = Self.dispatchSizes(for: clarityPreparePipeline, width: clarW, height: clarH)
                 var prepParams = SIMD4<Float>(Float(clarW), Float(clarH), 0, 0)
                 encoder.setComputePipelineState(clarityPreparePipeline)
                 encoder.setTexture(currentInput, index: 0)
                 encoder.setTexture(clarA, index: 1)
                 encoder.setBytes(&prepParams, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
-                encoder.dispatchThreadgroups(clarGroups, threadsPerThreadgroup: threadsPerGroup)
+                encoder.dispatchThreadgroups(prepDispatch.groups, threadsPerThreadgroup: prepDispatch.threadsPerGroup)
 
-                runBlurPasses(texA: clarA, texB: clarB, width: clarW, height: clarH, groups: clarGroups, radii: [1.4, 2.8])
+                runBlurPasses(texA: clarA, texB: clarB, width: clarW, height: clarH, radii: [1.4, 2.8])
 
+                let abDispatch = Self.dispatchSizes(for: clarityABPipeline, width: clarW, height: clarH)
                 let clarityEps: Float = params.clarity >= 0 ? 0.0055 : 0.0095
                 var abParams = SIMD4<Float>(clarityEps, Float(clarW), Float(clarH), 0)
                 encoder.setComputePipelineState(clarityABPipeline)
                 encoder.setTexture(clarA, index: 0)
                 encoder.setTexture(clarB, index: 1)
                 encoder.setBytes(&abParams, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
-                encoder.dispatchThreadgroups(clarGroups, threadsPerThreadgroup: threadsPerGroup)
+                encoder.dispatchThreadgroups(abDispatch.groups, threadsPerThreadgroup: abDispatch.threadsPerGroup)
 
-                runBlurPasses(texA: clarB, texB: clarA, width: clarW, height: clarH, groups: clarGroups, radii: [1.4, 2.8])
+                runBlurPasses(texA: clarB, texB: clarA, width: clarW, height: clarH, radii: [1.4, 2.8])
 
+                let compDispatch = Self.dispatchSizes(for: clarityCompositePipeline, width: dims.width, height: dims.height)
                 var compParams = SIMD4<Float>(params.clarity, Float(dims.width), Float(dims.height), 0)
                 encoder.setComputePipelineState(clarityCompositePipeline)
                 encoder.setTexture(currentInput, index: 0)
                 encoder.setTexture(clarB, index: 1)
                 encoder.setTexture(target, index: 2)
                 encoder.setBytes(&compParams, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
-                encoder.dispatchThreadgroups(threadgroups, threadsPerThreadgroup: threadsPerGroup)
+                encoder.dispatchThreadgroups(compDispatch.groups, threadsPerThreadgroup: compDispatch.threadsPerGroup)
 
             case .mist:
                 let mistW = glowDims.w
                 let mistH = glowDims.h
                 let mistA = try glowTexProvider(0, mistW, mistH)
                 let mistB = try glowTexProvider(1, mistW, mistH)
-                let mistGroups = MTLSize(
-                    width: (mistW + w - 1) / w,
-                    height: (mistH + h - 1) / h,
-                    depth: 1
-                )
 
+                let mistExtractDispatch = Self.dispatchSizes(for: halationExtractPipeline, width: mistW, height: mistH)
                 var mistExtract = SIMD4<Float>(0.28, Float(mistW), Float(mistH), isBWStock ? 4.0 : 3.0)
                 encoder.setComputePipelineState(halationExtractPipeline)
                 encoder.setTexture(currentInput, index: 0)
                 encoder.setTexture(mistA, index: 1)
                 encoder.setBytes(&mistExtract, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
-                encoder.dispatchThreadgroups(mistGroups, threadsPerThreadgroup: threadsPerGroup)
+                encoder.dispatchThreadgroups(mistExtractDispatch.groups, threadsPerThreadgroup: mistExtractDispatch.threadsPerGroup)
 
-                runBlurPasses(texA: mistA, texB: mistB, width: mistW, height: mistH, groups: mistGroups, radii: [1.6, 3.2])
+                runBlurPasses(texA: mistA, texB: mistB, width: mistW, height: mistH, radii: [1.6, 3.2])
 
+                let mistCompDispatch = Self.dispatchSizes(for: halationCompositePipeline, width: dims.width, height: dims.height)
                 var mistComp = SIMD4<Float>(params.mist * 0.55, Float(dims.width), Float(dims.height), 0)
                 encoder.setComputePipelineState(halationCompositePipeline)
                 encoder.setTexture(currentInput, index: 0)
                 encoder.setTexture(mistA, index: 1)
                 encoder.setTexture(target, index: 2)
                 encoder.setBytes(&mistComp, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
-                encoder.dispatchThreadgroups(threadgroups, threadsPerThreadgroup: threadsPerGroup)
+                encoder.dispatchThreadgroups(mistCompDispatch.groups, threadsPerThreadgroup: mistCompDispatch.threadsPerGroup)
 
             case .halation:
                 let haloW = glowDims.w
                 let haloH = glowDims.h
                 let haloA = try glowTexProvider(2, haloW, haloH)
                 let haloB = try glowTexProvider(3, haloW, haloH)
-                let haloGroups = MTLSize(
-                    width: (haloW + w - 1) / w,
-                    height: (haloH + h - 1) / h,
-                    depth: 1
-                )
 
+                let haloExtractDispatch = Self.dispatchSizes(for: halationExtractPipeline, width: haloW, height: haloH)
                 let modeCode: Float = isBWStock ? 2.0 : (params.halation.mode == .bloom ? 1.0 : 0.0)
                 var extractParams = SIMD4<Float>(params.halation.threshold, Float(haloW), Float(haloH), modeCode)
                 encoder.setComputePipelineState(halationExtractPipeline)
                 encoder.setTexture(currentInput, index: 0)
                 encoder.setTexture(haloA, index: 1)
                 encoder.setBytes(&extractParams, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
-                encoder.dispatchThreadgroups(haloGroups, threadsPerThreadgroup: threadsPerGroup)
+                encoder.dispatchThreadgroups(haloExtractDispatch.groups, threadsPerThreadgroup: haloExtractDispatch.threadsPerGroup)
 
                 let r = max(0.5, params.halation.radius)
-                runBlurPasses(texA: haloA, texB: haloB, width: haloW, height: haloH, groups: haloGroups, radii: [r * 0.65, r * 1.25])
+                runBlurPasses(texA: haloA, texB: haloB, width: haloW, height: haloH, radii: [r * 0.65, r * 1.25])
 
+                let haloCompDispatch = Self.dispatchSizes(for: halationCompositePipeline, width: dims.width, height: dims.height)
                 var compParams = SIMD4<Float>(params.halation.intensity, Float(dims.width), Float(dims.height), 0)
                 encoder.setComputePipelineState(halationCompositePipeline)
                 encoder.setTexture(currentInput, index: 0)
                 encoder.setTexture(haloA, index: 1)
                 encoder.setTexture(target, index: 2)
                 encoder.setBytes(&compParams, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
-                encoder.dispatchThreadgroups(threadgroups, threadsPerThreadgroup: threadsPerGroup)
+                encoder.dispatchThreadgroups(haloCompDispatch.groups, threadsPerThreadgroup: haloCompDispatch.threadsPerGroup)
 
             case .blind:
                 if let recipe = blindRecipe {
@@ -954,11 +950,12 @@ public final class RenderEngine: @unchecked Sendable {
                         misc: SIMD4<Float>(Float(recipe.dustCount), Float(recipe.fiberCount), recipe.fiberOpacity, Float(recipe.scratchCount)),
                         scratch0: SIMD4<Float>(recipe.scratchIntensity, recipe.scratchHorizontal ? 1.0 : 0.0, 0, 0)
                     )
+                    let blindDispatch = Self.dispatchSizes(for: blindDevelopPipeline, width: dims.width, height: dims.height)
                     encoder.setComputePipelineState(blindDevelopPipeline)
                     encoder.setTexture(currentInput, index: 0)
                     encoder.setTexture(target, index: 1)
                     encoder.setBytes(&blindUniforms, length: MemoryLayout<BlindUniforms>.stride, index: 0)
-                    encoder.dispatchThreadgroups(threadgroups, threadsPerThreadgroup: threadsPerGroup)
+                    encoder.dispatchThreadgroups(blindDispatch.groups, threadsPerThreadgroup: blindDispatch.threadsPerGroup)
                 }
             }
 

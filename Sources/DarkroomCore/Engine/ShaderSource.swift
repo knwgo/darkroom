@@ -893,8 +893,19 @@ public enum ShaderSource {
         return clamp(0.5f + 0.72f * sum, 0.0f, 1.0f);
     }
 
+    inline constant LightLeakSourceGPU& getLightLeakSource(constant LightLeakFieldGPU& lf, int idx) {
+        switch (idx) {
+            case 0: return lf.s0;
+            case 1: return lf.s1;
+            case 2: return lf.s2;
+            case 3: return lf.s3;
+            case 4: return lf.s4;
+            default: return lf.s5;
+        }
+    }
+
     inline float3 evalLightLeakSource(
-        LightLeakSourceGPU src,
+        constant LightLeakSourceGPU& src,
         float2 uv,       // canonical (u, v) possibly shifted by film-strip dwell
         float stripU,    // continuous strip position for film-fixed features (sprockets, loading fog)
         float aspect,
@@ -1087,21 +1098,21 @@ public enum ShaderSource {
         float dwellW[3] = { lf.h1.x, lf.h1.y, lf.h1.z };
         float dwellShift[3] = { -1.0f, 0.0f, 1.0f };
 
-        LightLeakSourceGPU srcs[6] = { lf.s0, lf.s1, lf.s2, lf.s3, lf.s4, lf.s5 };
         float3 total = float3(0.0f);
 
         for (int i = 0; i < count && i < 6; i++) {
-            int kind = int(round(srcs[i].p1.x));
+            constant LightLeakSourceGPU& src = getLightLeakSource(lf, i);
+            int kind = int(round(src.p1.x));
             if (kind == 4) {
                 // Loading fog is fixed to the film strip itself (not repeated across dwell positions)
-                total += evalLightLeakSource(srcs[i], uv, stripU, aspect, transportSign, isBW);
+                total += evalLightLeakSource(src, uv, stripU, aspect, transportSign, isBW);
             } else {
                 // Camera-fixed leak: integrate exposure across frame k+1, k, k-1 dwell positions
                 for (int d = 0; d < 3; d++) {
                     float dw = dwellW[d];
                     if (dw <= 1e-4f) continue;
                     float2 shiftedUV = float2(uv.x + dwellShift[d] * pitch * transportSign, uv.y);
-                    total += evalLightLeakSource(srcs[i], shiftedUV, stripU, aspect, transportSign, isBW) * dw;
+                    total += evalLightLeakSource(src, shiftedUV, stripU, aspect, transportSign, isBW) * dw;
                 }
             }
         }
@@ -1184,7 +1195,10 @@ public enum ShaderSource {
         uint h = uint(params.w);
         if (gid.x >= w || gid.y >= h) return;
 
-        float3 prev = (params.y > 0.5f) ? float3(0.0f) : accTex.read(gid).rgb;
+        float3 prev = float3(0.0f);
+        if (params.y <= 0.5f) {
+            prev = accTex.read(gid).rgb;
+        }
         float3 cur = srcTex.read(gid).rgb;
         dstTex.write(float4(prev + cur * params.x, 1.0f), gid);
     }
