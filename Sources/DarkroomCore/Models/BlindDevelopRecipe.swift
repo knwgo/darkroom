@@ -32,6 +32,48 @@ public struct BlindDevelopRecipe: Sendable {
     public let scratchIntensity: Float // 0.10...0.38
     public let scratchHorizontal: Bool
 
+    public init(
+        editionNumber: Int,
+        seed: UInt32,
+        developedAt: Date = Date(),
+        lightLeak: LightLeakRecipe = .none,
+        leakIntensity: Float = 0,
+        dustCount: Int = 0,
+        dustScale: Float = 1,
+        dustOpacity: Float = 0,
+        dustBrightRatio: Float = 0.5,
+        fiberCount: Int = 0,
+        fiberLengthScale: Float = 1,
+        fiberOpacity: Float = 0,
+        unevenStyle: Int = 0,
+        unevenStrength: Float = 0,
+        unevenFreq: Float = 2,
+        unevenAngle: Float = 0,
+        scratchCount: Int = 0,
+        scratchIntensity: Float = 0,
+        scratchHorizontal: Bool = false
+    ) {
+        self.editionNumber = editionNumber
+        self.seed = seed
+        self.developedAt = developedAt
+        self.lightLeak = lightLeak
+        self.leakIntensity = leakIntensity
+        self.dustCount = dustCount
+        self.dustScale = dustScale
+        self.dustOpacity = dustOpacity
+        self.dustBrightRatio = dustBrightRatio
+        self.fiberCount = fiberCount
+        self.fiberLengthScale = fiberLengthScale
+        self.fiberOpacity = fiberOpacity
+        self.unevenStyle = unevenStyle
+        self.unevenStrength = unevenStrength
+        self.unevenFreq = unevenFreq
+        self.unevenAngle = unevenAngle
+        self.scratchCount = scratchCount
+        self.scratchIntensity = scratchIntensity
+        self.scratchHorizontal = scratchHorizontal
+    }
+
     public var isCleanBath: Bool {
         !lightLeak.isActive &&
         dustCount == 0 &&
@@ -155,7 +197,7 @@ public struct BlindDevelopRecipe: Sendable {
             seed: seed,
             developedAt: Date(),
             lightLeak: lightLeak,
-            leakIntensity: lightLeak.isActive ? (lightLeak.emitters.first?.geom1.y ?? 0) : 0,
+            leakIntensity: lightLeak.peakIntensity,
             dustCount: 0, dustScale: 1, dustOpacity: 0, dustBrightRatio: 0.5,
             fiberCount: 0, fiberLengthScale: 1, fiberOpacity: 0,
             unevenStyle: 0, unevenStrength: 0, unevenFreq: 2, unevenAngle: 0,
@@ -168,7 +210,8 @@ public struct BlindDevelopRecipe: Sendable {
     public static func generate(
         editionNumber: Int,
         seed: UInt32 = UInt32.random(in: 1...UInt32.max),
-        developedAt: Date = Date()
+        developedAt: Date = Date(),
+        roll: LightLeakRollContext? = nil
     ) -> BlindDevelopRecipe {
         var state = UInt64(seed) &* 0x9E3779B97F4A7C15 &+ 0xBF58476D1CE4E5B9
 
@@ -191,9 +234,9 @@ public struct BlindDevelopRecipe: Sendable {
             return minVal + Int(nextUInt64() % span)
         }
 
-        // 1. Multi-Emitter Physical Light Leak Engine (orthogonal, p = 0.38)
-        let lightLeak = LightLeakEngine.generate(seed: seed, probability: 0.38)
-        let leakIntensity: Float = lightLeak.isActive ? (lightLeak.emitters.first?.geom1.y ?? 0) : 0
+        // 1. Physical Camera Light Leak Engine (orthogonal, p = 0.38; roll-correlated when roll context provided)
+        let lightLeak = LightLeakEngine.generate(seed: seed, probability: 0.38, roll: roll)
+        let leakIntensity: Float = lightLeak.peakIntensity
 
         // 2. Dust Specks (orthogonal, p = 0.35, 1...7 skewed low)
         let hasDust = nextFloat() < 0.35

@@ -110,10 +110,14 @@ public final class RenderEngine: @unchecked Sendable {
     public let clarityABPipeline: MTLComputePipelineState
     public let clarityCompositePipeline: MTLComputePipelineState
     public let blindDevelopPipeline: MTLComputePipelineState
+    public let lightLeakRenderPipeline: MTLComputePipelineState
+    public let lightLeakSmearPipeline: MTLComputePipelineState
+    public let lightLeakAccumulatePipeline: MTLComputePipelineState
     public let histogramPipeline: MTLComputePipelineState
     public let displayPipeline: MTLRenderPipelineState
 
     private let dummyLUTTexture: MTLTexture
+    private let dummyLeakTexture: MTLTexture
     private let cacheLock = NSLock()
     private var cachedCurveTexture: MTLTexture?
     private var cachedCurves: ToneCurves?
@@ -164,6 +168,9 @@ public final class RenderEngine: @unchecked Sendable {
               let clarABFn = library.makeFunction(name: "clarity_ab"),
               let clarCompFn = library.makeFunction(name: "clarity_composite"),
               let blindFn = library.makeFunction(name: "blind_develop_apply"),
+              let leakRenderFn = library.makeFunction(name: "light_leak_render"),
+              let leakSmearFn = library.makeFunction(name: "light_leak_smear"),
+              let leakAccFn = library.makeFunction(name: "light_leak_accumulate"),
               let histFn = library.makeFunction(name: "darkroom_histogram") else {
             throw RenderEngineError.pipelineCreationFailed("Missing compute kernels")
         }
@@ -176,6 +183,9 @@ public final class RenderEngine: @unchecked Sendable {
             self.clarityABPipeline = try device.makeComputePipelineState(function: clarABFn)
             self.clarityCompositePipeline = try device.makeComputePipelineState(function: clarCompFn)
             self.blindDevelopPipeline = try device.makeComputePipelineState(function: blindFn)
+            self.lightLeakRenderPipeline = try device.makeComputePipelineState(function: leakRenderFn)
+            self.lightLeakSmearPipeline = try device.makeComputePipelineState(function: leakSmearFn)
+            self.lightLeakAccumulatePipeline = try device.makeComputePipelineState(function: leakAccFn)
             self.histogramPipeline = try device.makeComputePipelineState(function: histFn)
         } catch {
             throw RenderEngineError.pipelineCreationFailed(error.localizedDescription)
@@ -218,6 +228,26 @@ public final class RenderEngine: @unchecked Sendable {
             )
         }
         self.dummyLUTTexture = dummy
+
+        // Create 1x1 dummy zero texture for light-leak slot when no leak is active
+        let dummyLeakDesc = MTLTextureDescriptor.texture2DDescriptor(
+            pixelFormat: .rgba16Float,
+            width: 1,
+            height: 1,
+            mipmapped: false
+        )
+        dummyLeakDesc.usage = [.shaderRead]
+        guard let dummyLeak = device.makeTexture(descriptor: dummyLeakDesc) else {
+            throw RenderEngineError.textureAllocationFailed
+        }
+        var zeroPixel = [UInt16](repeating: 0, count: 4)
+        dummyLeak.replace(
+            region: MTLRegionMake2D(0, 0, 1, 1),
+            mipmapLevel: 0,
+            withBytes: &zeroPixel,
+            bytesPerRow: 8
+        )
+        self.dummyLeakTexture = dummyLeak
 
         let histByteCount = (64 * 4 + 2) * MemoryLayout<UInt32>.stride
         guard let histBuf = device.makeBuffer(length: histByteCount, options: .storageModeShared) else {
@@ -626,49 +656,15 @@ public final class RenderEngine: @unchecked Sendable {
             ),
             optics1: SIMD4<Float>(
                 params.sharpness,
-                0.0,
-                0.0,
-                0.0
+                (blindRecipe?.lightLeak.isActive == true) ? 1.0 : 0.0,
+                LightLeakEngine.fieldMargin,
+                Float((blindRecipe?.seed ?? 0) % 65521) + 1.0
             )
         )
-
-        enum PostPass {
-            case desharpen, clarity, mist, halation, blind
-        }
-
-        var activePasses: [PostPass] = []
-        if params.sharpness < -0.001 { activePasses.append(.desharpen) }
-        if abs(params.clarity) > 0.001 { activePasses.append(.clarity) }
-        if params.mist > 0.001 { activePasses.append(.mist) }
-        if params.halation.intensity > 0.001 { activePasses.append(.halation) }
-        if blindRecipe != nil { activePasses.append(.blind) }
-
-        let processTarget: MTLTexture
-        if activePasses.isEmpty {
-            processTarget = dstTexture
-        } else {
-            processTarget = try workTexProvider(0)
-        }
-
-        encoder.setComputePipelineState(computePipeline)
-        encoder.setTexture(source, index: 0)
-        encoder.setTexture(processTarget, index: 1)
-        encoder.setTexture(curveTex, index: 2)
-        encoder.setTexture(lutTex, index: 3)
-        encoder.setBytes(&uniforms, length: MemoryLayout<ProcessUniforms>.stride, index: 0)
 
         let w = computePipeline.threadExecutionWidth
         let h = max(1, computePipeline.maxTotalThreadsPerThreadgroup / w)
         let threadsPerGroup = MTLSize(width: w, height: h, depth: 1)
-        let threadgroups = MTLSize(
-            width: (dims.width + w - 1) / w,
-            height: (dims.height + h - 1) / h,
-            depth: 1
-        )
-
-        encoder.dispatchThreadgroups(threadgroups, threadsPerThreadgroup: threadsPerGroup)
-
-        let glowDims = Self.computeGlowDimensions(dims: dims)
 
         func runBlurPasses(texA: MTLTexture, texB: MTLTexture, width: Int, height: Int, groups: MTLSize, radii: [Float]) {
             encoder.setComputePipelineState(halationBlurPipeline)
@@ -686,6 +682,129 @@ public final class RenderEngine: @unchecked Sendable {
                 encoder.dispatchThreadgroups(groups, threadsPerThreadgroup: threadsPerGroup)
             }
         }
+
+        // Pre-pass: Physical 35mm Light-Leak Exposure Field (low-res canonical space -> smear -> 4-scale scattering PSF)
+        var leakFieldTexture: MTLTexture = dummyLeakTexture
+        if let recipe = blindRecipe, recipe.lightLeak.isActive {
+            let srcLong = max(source.width, source.height)
+            let srcShort = max(1, min(source.width, source.height))
+            let canAspect = max(1.0, Float(srcLong) / Float(srcShort))
+            let leakW = 512
+            let leakH = max(64, Int((Double(leakW) / Double(canAspect)).rounded()))
+            let leakGroups = MTLSize(
+                width: (leakW + w - 1) / w,
+                height: (leakH + h - 1) / h,
+                depth: 1
+            )
+
+            func makeLeakScratch() throws -> MTLTexture {
+                let desc = MTLTextureDescriptor.texture2DDescriptor(
+                    pixelFormat: .rgba16Float,
+                    width: leakW,
+                    height: leakH,
+                    mipmapped: false
+                )
+                desc.usage = [.shaderRead, .shaderWrite]
+                desc.storageMode = .private
+                guard let t = device.makeTexture(descriptor: desc) else {
+                    throw RenderEngineError.textureAllocationFailed
+                }
+                return t
+            }
+
+            var leakRun = try makeLeakScratch()
+            var leakTmp = try makeLeakScratch()
+            let leakAccA = try makeLeakScratch()
+            let leakAccB = try makeLeakScratch()
+
+            var leakUniforms = recipe.lightLeak.toGPU(isBW: isBWStock, aspect: canAspect)
+            var leakDims = SIMD4<Float>(Float(leakW), Float(leakH), 0, 0)
+
+            // 1. Render raw aperture / camera-chamber exposure field
+            encoder.setComputePipelineState(lightLeakRenderPipeline)
+            encoder.setTexture(leakRun, index: 0)
+            encoder.setBytes(&leakUniforms, length: MemoryLayout<LightLeakFieldGPU>.stride, index: 0)
+            encoder.setBytes(&leakDims, length: MemoryLayout<SIMD4<Float>>.stride, index: 1)
+            encoder.dispatchThreadgroups(leakGroups, threadsPerThreadgroup: threadsPerGroup)
+
+            // 2. Optional 1D film-advance smear along transport axis
+            if recipe.lightLeak.hasSmear {
+                encoder.setComputePipelineState(lightLeakSmearPipeline)
+                encoder.setTexture(leakRun, index: 0)
+                encoder.setTexture(leakTmp, index: 1)
+                encoder.setBytes(&leakUniforms, length: MemoryLayout<LightLeakFieldGPU>.stride, index: 0)
+                encoder.setBytes(&leakDims, length: MemoryLayout<SIMD4<Float>>.stride, index: 1)
+                encoder.dispatchThreadgroups(leakGroups, threadsPerThreadgroup: threadsPerGroup)
+                swap(&leakRun, &leakTmp)
+            }
+
+            // 3. Multi-scale optical scattering PSF (4 cascaded Nyquist-safe blur scales)
+            let bScale = max(0.35, recipe.lightLeak.blurScale)
+            let psfW = recipe.lightLeak.psfWeights
+
+            func accumulateLeak(accIn: MTLTexture, src: MTLTexture, accOut: MTLTexture, weight: Float, clear: Bool) {
+                var accParams = SIMD4<Float>(weight, clear ? 1.0 : 0.0, Float(leakW), Float(leakH))
+                encoder.setComputePipelineState(lightLeakAccumulatePipeline)
+                encoder.setTexture(accIn, index: 0)
+                encoder.setTexture(src, index: 1)
+                encoder.setTexture(accOut, index: 2)
+                encoder.setBytes(&accParams, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
+                encoder.dispatchThreadgroups(leakGroups, threadsPerThreadgroup: threadsPerGroup)
+            }
+
+            runBlurPasses(texA: leakRun, texB: leakTmp, width: leakW, height: leakH, groups: leakGroups, radii: [0.65 * bScale])
+            accumulateLeak(accIn: leakAccB, src: leakRun, accOut: leakAccA, weight: psfW.x, clear: true)
+
+            runBlurPasses(texA: leakRun, texB: leakTmp, width: leakW, height: leakH, groups: leakGroups, radii: [1.55 * bScale])
+            accumulateLeak(accIn: leakAccA, src: leakRun, accOut: leakAccB, weight: psfW.y, clear: false)
+
+            runBlurPasses(texA: leakRun, texB: leakTmp, width: leakW, height: leakH, groups: leakGroups, radii: [2.35 * bScale, 2.35 * bScale])
+            accumulateLeak(accIn: leakAccB, src: leakRun, accOut: leakAccA, weight: psfW.z, clear: false)
+
+            runBlurPasses(texA: leakRun, texB: leakTmp, width: leakW, height: leakH, groups: leakGroups, radii: [4.10 * bScale, 4.10 * bScale])
+            accumulateLeak(accIn: leakAccA, src: leakRun, accOut: leakAccB, weight: psfW.w, clear: false)
+
+            leakFieldTexture = leakAccB
+        }
+
+        enum PostPass {
+            case desharpen, clarity, mist, halation, blind
+        }
+
+        var activePasses: [PostPass] = []
+        if params.sharpness < -0.001 { activePasses.append(.desharpen) }
+        if abs(params.clarity) > 0.001 { activePasses.append(.clarity) }
+        if params.mist > 0.001 { activePasses.append(.mist) }
+        if params.halation.intensity > 0.001 { activePasses.append(.halation) }
+        if let r = blindRecipe,
+           (r.unevenStrength > 0.001 || r.dustCount > 0 || r.fiberCount > 0 || r.scratchCount > 0) {
+            activePasses.append(.blind)
+        }
+
+        let processTarget: MTLTexture
+        if activePasses.isEmpty {
+            processTarget = dstTexture
+        } else {
+            processTarget = try workTexProvider(0)
+        }
+
+        encoder.setComputePipelineState(computePipeline)
+        encoder.setTexture(source, index: 0)
+        encoder.setTexture(processTarget, index: 1)
+        encoder.setTexture(curveTex, index: 2)
+        encoder.setTexture(lutTex, index: 3)
+        encoder.setTexture(leakFieldTexture, index: 4)
+        encoder.setBytes(&uniforms, length: MemoryLayout<ProcessUniforms>.stride, index: 0)
+
+        let threadgroups = MTLSize(
+            width: (dims.width + w - 1) / w,
+            height: (dims.height + h - 1) / h,
+            depth: 1
+        )
+
+        encoder.dispatchThreadgroups(threadgroups, threadsPerThreadgroup: threadsPerGroup)
+
+        let glowDims = Self.computeGlowDimensions(dims: dims)
 
         var currentInput = processTarget
         for (idx, pass) in activePasses.enumerated() {
@@ -835,12 +954,10 @@ public final class RenderEngine: @unchecked Sendable {
                         misc: SIMD4<Float>(Float(recipe.dustCount), Float(recipe.fiberCount), recipe.fiberOpacity, Float(recipe.scratchCount)),
                         scratch0: SIMD4<Float>(recipe.scratchIntensity, recipe.scratchHorizontal ? 1.0 : 0.0, 0, 0)
                     )
-                    var leakUniforms = recipe.lightLeak.toGPU(isBW: isBWStock, seed: recipe.seed)
                     encoder.setComputePipelineState(blindDevelopPipeline)
                     encoder.setTexture(currentInput, index: 0)
                     encoder.setTexture(target, index: 1)
                     encoder.setBytes(&blindUniforms, length: MemoryLayout<BlindUniforms>.stride, index: 0)
-                    encoder.setBytes(&leakUniforms, length: MemoryLayout<LightLeakUniformsGPU>.stride, index: 1)
                     encoder.dispatchThreadgroups(threadgroups, threadsPerThreadgroup: threadsPerGroup)
                 }
             }

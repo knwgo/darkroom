@@ -26,6 +26,9 @@ func XCTUnwrapCompat<T>(_ val: T?, _ message: String = "Unexpected nil") throws 
 @main
 struct VerifyRunner {
     static func main() throws {
+        if try ContactSheetRunner.runIfRequested(args: Array(CommandLine.arguments.dropFirst())) {
+            return
+        }
         print("=== Running darkroom verification suite ===")
 
         // 1. RAW-only validation
@@ -510,15 +513,18 @@ struct VerifyRunner {
                 try check(abs(cpuPeakBin - gpuPeakBin) <= 1, "GPU histogram peak bin (\(gpuPeakBin)) matches CPU (\(cpuPeakBin))")
             }
 
-            // 8p. LightLeakEngine 20-seed stress test: zero NaN, zero black-bar clipping, all 6 emitter types & continuous spectra
-            var seenTypes = Set<LightLeakEmitterType>()
+            // 8p. Physical LightLeakEngine stress test:
+            //     zero NaN, strictly additive, source diversity, continuous spectra,
+            //     core-vs-edge color progression, grain preservation in leaked region, roll-level consistency
+            var seenKinds = Set<LightLeakSourceKind>()
             var distinctGreenWeights = Set<Int>()
-            for s in 1...60 {
+            for s in 1...80 {
                 let leak = LightLeakEngine.generate(seed: UInt32(s * 104729 + 17), probability: 1.0)
-                try check(leak.isActive && !leak.emitters.isEmpty, "LightLeakEngine probability 1.0 always emits")
-                if let pt = leak.primaryType { seenTypes.insert(pt) }
-                for em in leak.emitters {
-                    distinctGreenWeights.insert(Int((em.spectrum.y * 100.0).rounded()))
+                try check(leak.isActive && !leak.sources.isEmpty, "LightLeakEngine probability 1.0 always emits")
+                if let pk = leak.primaryKind { seenKinds.insert(pk) }
+                for src in leak.sources {
+                    seenKinds.insert(src.kind)
+                    distinctGreenWeights.insert(Int((src.transmission.y * 100.0).rounded()))
                 }
                 if s <= 20 {
                     let testRecipe = BlindDevelopRecipe.leakOnly(
@@ -539,8 +545,92 @@ struct VerifyRunner {
                     }
                 }
             }
-            try check(seenTypes.count >= 5, "LightLeakEngine covers diverse emitter morphologies (\(seenTypes.count)/6)")
+            try check(seenKinds.count >= 4, "LightLeakEngine covers diverse physical source kinds (\(seenKinds.count)/4 camera kinds)")
             try check(distinctGreenWeights.count >= 12, "LightLeakEngine produces continuous non-fixed spectra (\(distinctGreenWeights.count) distinct G weights)")
+
+            // Roll-end loading fog check on frame 0
+            var sawLoadingFog = false
+            let testRollID = UUID()
+            for s in 1...40 {
+                let rollCtx = LightLeakRollContext(rollID: testRollID, frameIndex: 0)
+                let rLeak = LightLeakEngine.generate(seed: UInt32(s * 7919 + 3), probability: 0.0, roll: rollCtx)
+                if rLeak.sources.contains(where: { $0.kind == .loadingFog }) {
+                    sawLoadingFog = true
+                    break
+                }
+            }
+            try check(sawLoadingFog, "Roll frame 0 can produce roll-end loading fog")
+
+            // Physics check: three-layer emulsion color progression (hot core more neutral than mid-density red/orange edge)
+            // + film grain preservation inside leaked region
+            let strongSource = LightLeakSourceGPU(
+                p0: SIMD4<Float>(0.0, 0.0, 0.0, 1.0),
+                p1: SIMD4<Float>(Float(LightLeakSourceKind.sealGap.rawValue), 12.0, 0.35, 1.0),
+                p2: SIMD4<Float>(1.0, 0.20, 0.03, 1234.0),
+                p3: SIMD4<Float>(2.5, 0.0, 0.6, 0.2),
+                p4: .zero
+            )
+            let physicsLeak = LightLeakRecipe(
+                sources: [strongSource],
+                dwell: SIMD3<Float>(0, 1, 0),
+                transportSign: 1,
+                stripPosition: 0,
+                smearLength: 0,
+                smearDecay: 0,
+                blurScale: 1.0,
+                psfWeights: SIMD4<Float>(0.35, 0.30, 0.20, 0.15),
+                occluder: SIMD4<Float>(0, 0, 0.01, 1),
+                occluderNoise: .zero,
+                seed: 4242
+            )
+            let physicsRecipe = BlindDevelopRecipe.leakOnly(editionNumber: 99, seed: 4242, lightLeak: physicsLeak)
+            let physOut = try engine.render(source: grayTex, params: EditParameters(), lut: nil, blindRecipe: physicsRecipe)
+            var physPx = [UInt16](repeating: 0, count: w * h * 4)
+            physOut.getBytes(&physPx, bytesPerRow: w * 8, from: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0)
+            var coreGOverR: [Float] = []
+            var edgeGOverR: [Float] = []
+            for i in stride(from: 0, to: physPx.count, by: 4) {
+                let r = Float(Float16(bitPattern: physPx[i]))
+                let g = Float(Float16(bitPattern: physPx[i + 1]))
+                let b = Float(Float16(bitPattern: physPx[i + 2]))
+                let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b
+                if lum > 0.85 && r > 0.90 {
+                    coreGOverR.append(g / max(r, 1e-4))
+                } else if lum > lumaBase + 0.08 && lum < 0.70 && r > b + 0.10 {
+                    edgeGOverR.append(g / max(r, 1e-4))
+                }
+            }
+            if !coreGOverR.isEmpty && !edgeGOverR.isEmpty {
+                let coreMean = coreGOverR.reduce(0, +) / Float(coreGOverR.count)
+                let edgeMean = edgeGOverR.reduce(0, +) / Float(edgeGOverR.count)
+                try check(coreMean > edgeMean, "Leak hot core G/R (\(coreMean)) must shift more neutral/yellow-white than red edge (\(edgeMean))")
+            }
+
+            // Grain preservation inside leaked region (pre-grain injection)
+            var leakGrainParams = EditParameters()
+            leakGrainParams.grain = GrainProfile.medium400.defaultSettings
+            let leakGrainOut = try engine.render(source: grayTex, params: leakGrainParams, lut: nil, blindRecipe: physicsRecipe)
+            var lgPx = [UInt16](repeating: 0, count: w * h * 4)
+            leakGrainOut.getBytes(&lgPx, bytesPerRow: w * 8, from: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0)
+            var leakDiffSq: Double = 0
+            var leakDiffN = 0
+            for i in stride(from: 0, to: lgPx.count, by: 4) {
+                let r0 = Float(Float16(bitPattern: physPx[i]))
+                let g0 = Float(Float16(bitPattern: physPx[i + 1]))
+                let b0 = Float(Float16(bitPattern: physPx[i + 2]))
+                let lum0 = 0.2126 * r0 + 0.7152 * g0 + 0.0722 * b0
+                if lum0 > lumaBase + 0.10 && lum0 < 0.80 {
+                    let r1 = Float(Float16(bitPattern: lgPx[i]))
+                    let g1 = Float(Float16(bitPattern: lgPx[i + 1]))
+                    let b1 = Float(Float16(bitPattern: lgPx[i + 2]))
+                    let d = Double(0.2126 * (r1 - r0) + 0.7152 * (g1 - g0) + 0.0722 * (b1 - b0))
+                    leakDiffSq += d * d
+                    leakDiffN += 1
+                }
+            }
+            try check(leakDiffN > 20, "Mid-density leak region has enough samples (\(leakDiffN))")
+            let leakGrainStd = sqrt(leakDiffSq / Double(max(1, leakDiffN)))
+            try check(leakGrainStd > 0.005, "Film grain must be preserved inside leaked regions (std=\(leakGrainStd))")
 
             // 8h. Film Grain: zero-bias mean, perceptible stdDev, and B&W monochrome neutrality
             var grainParams = EditParameters()

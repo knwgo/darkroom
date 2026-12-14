@@ -1243,8 +1243,12 @@ final class EditorViewModel: ObservableObject {
         let currentParams = params
         let currentLUT = activeLUT
         let currentPhysics = settings.grainPhysics
+        let rollCtx: LightLeakRollContext? = activeRoll.map { roll in
+            let frameIdx = libraryItems.firstIndex(where: { $0.url == meta.fileURL }) ?? 0
+            return LightLeakRollContext(rollID: roll.id, frameIndex: frameIdx)
+        }
         let recipe: BlindDevelopRecipe? = spec.oneOfOnePrint
-            ? BlindDevelopRecipe.generate(editionNumber: settings.nextPrintEditionNumber())
+            ? BlindDevelopRecipe.generate(editionNumber: settings.nextPrintEditionNumber(), roll: rollCtx)
             : nil
 
         isExporting = true

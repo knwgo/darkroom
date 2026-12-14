@@ -18,7 +18,7 @@ public enum ShaderSource {
         float4 wbGain;      // linear RGB white balance / CMY filter gain
         float4 grainPhysics; // multiLayerNPS, crowdedEmulsions, emulsionMTF, exposureCoupling
         float4 optics0;     // fade, vignette, mist, clarity
-        float4 optics1;     // sharpness, 0, 0, 0
+        float4 optics1;     // sharpness, hasLeak (0/1), leakMargin, leakSeed
     };
 
     struct DisplayUniforms {
@@ -43,19 +43,28 @@ public enum ShaderSource {
         float4 scratch0;   // scratchIntensity, scratchHorizontal, 0, 0
     };
 
-    struct LightLeakEmitterGPU {
-        float4 geom0;    // type (0..5), edge (0..3), pos, spread
-        float4 geom1;    // angle, intensity, reach/stretch, subSeed
-        float4 spectrum; // R, G, B linear transmission weights, turbulence
-        float4 shape;    // secondary param, hardness, hotspot bias, reserved
+    struct LightLeakSourceGPU {
+        float4 p0; // a.uv, b.uv (or center, aim / radii / fog params)
+        float4 p1; // kind, intensity, lambda, fan
+        float4 p2; // T.r, T.g, T.b, seed
+        float4 p3; // gapFreq, gapThreshold, gapSharpness, flicker
+        float4 p4; // width/radius, rotation, edgeBias, reserved
     };
 
-    struct LightLeakUniformsGPU {
-        float4 header;   // emitterCount (0..4), globalIntensity, isBW, masterSeed
-        LightLeakEmitterGPU e0;
-        LightLeakEmitterGPU e1;
-        LightLeakEmitterGPU e2;
-        LightLeakEmitterGPU e3;
+    struct LightLeakFieldGPU {
+        float4 h0; // sourceCount, aspect, margin, isBW
+        float4 h1; // dwellNext, dwellCur, dwellPrev, framePitch
+        float4 h2; // stripPosition, transportSign, smearLength, smearDecay
+        float4 h3; // psfWeights (w0, w1, w2, w3)
+        float4 h4; // blurScale, globalGain, enabled, seed
+        float4 h5; // occluder: angle, offset, penumbra, residual
+        float4 h6; // occluderNoiseAmp, occluderNoiseFreq, emulsionKnee, reserved
+        LightLeakSourceGPU s0;
+        LightLeakSourceGPU s1;
+        LightLeakSourceGPU s2;
+        LightLeakSourceGPU s3;
+        LightLeakSourceGPU s4;
+        LightLeakSourceGPU s5;
     };
 
     // MARK: - Color Space Helpers
@@ -266,6 +275,7 @@ public enum ShaderSource {
         texture2d<float, access::write> dstTex [[texture(1)]],
         texture1d<float, access::sample> curveTex [[texture(2)]],
         texture3d<float, access::read> lutTex [[texture(3)]],
+        texture2d<float, access::sample> leakTex [[texture(4)]],
         constant ProcessUniforms& u [[buffer(0)]],
         uint2 gid [[thread_position_in_grid]]
     ) {
@@ -457,6 +467,35 @@ public enum ShaderSource {
             float cosTheta = cos(rNorm * 0.96f);
             float vFalloff = pow(max(cosTheta, 0.0f), 4.0f);
             rgb *= mix(1.0f, vFalloff, vignette);
+        }
+
+        // 2b. Physical 35mm Film Light-Leak Exposure (pre-curve, pre-LUT, pre-grain, pre-halation)
+        if (u.optics1.y > 0.5f) {
+            // Canonical 35mm camera coordinates: u along film-transport (long) axis, v across it
+            float2 canUV = (srcW >= srcH) ? uvSrc : float2(uvSrc.y, 1.0f - uvSrc.x);
+            float margin = max(u.optics1.z, 0.0f);
+            float2 leakUV = (canUV + margin) / (1.0f + 2.0f * margin);
+            float3 leakAdded = max(leakTex.sample(linearSampler, leakUV).rgb, float3(0.0f));
+            float peakLeak = max(leakAdded.r, max(leakAdded.g, leakAdded.b));
+            if (peakLeak > 1e-5f) {
+                // 1px optical micro-dither prevents 8-bit JPEG gradient banding
+                float lSeed = u.optics1.w;
+                float dither = 1.0f + (hash21(float2(gid) + float2(lSeed * 0.13f, lSeed * 0.29f)) - 0.5f) * 0.016f;
+                leakAdded = max(leakAdded * dither, float3(0.0f));
+
+                // Three-layer emulsion exposure (E_total = E_scene + E_leak) + per-channel D-logE shoulder:
+                // Because T_r >> T_g >> T_b for base-side leaks, R saturates first (deep crimson/red),
+                // then G catches up (fiery orange -> amber-gold), then B catches up (incandescent white).
+                // Blends smoothly from identity as leakAdded -> 0 so non-leaked regions remain untouched.
+                float3 baseLin = max(rgb, float3(0.0f));
+                float3 E = baseLin + leakAdded;
+                float knee = 0.52f;
+                float span = 1.0f - knee;
+                float3 excess = max(E - knee, float3(0.0f));
+                float3 rolled = min(E, float3(knee)) + span * (excess / (excess + span));
+                float blend = clamp(peakLeak * 3.5f, 0.0f, 1.0f);
+                rgb = clamp(max(baseLin, mix(E, rolled, blend)), 0.0f, 1.0f);
+            }
         }
 
         // 3. Perceptual Space (sRGB) for Curves & Split Toning
@@ -792,7 +831,7 @@ public enum ShaderSource {
         return float2(length(pa - ba * h), h);
     }
 
-    // MARK: - Dedicated Physical 35mm Light-Leak Engine Helpers
+    // MARK: - Physical 35mm Camera Light-Leak Field Kernels
 
     inline float invSmoothstep(float lo, float hi, float x) {
         float a = min(lo, hi);
@@ -800,157 +839,360 @@ public enum ShaderSource {
         return 1.0f - smoothstep(a, b, x);
     }
 
-    inline float leakFBM(float2 p) {
-        const float2x2 rot1 = float2x2(0.80f, -0.60f, 0.60f, 0.80f);
-        const float2x2 rot2 = float2x2(0.36f, -0.933f, 0.933f, 0.36f);
-        float n = valueNoise(p) * 0.55f;
-        n += valueNoise((rot1 * p) * 2.05f + float2(13.7f, 29.1f)) * 0.30f;
-        n += valueNoise((rot2 * p) * 4.15f + float2(41.3f, 11.9f)) * 0.15f;
-        return clamp(0.5f + 0.42f * n, 0.0f, 1.0f);
+    // PCG32 integer hash -> zero floating-point offset artifacts
+    inline uint pcg32(uint v) {
+        uint state = v * 747796405u + 2891336453u;
+        uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+        return (word >> 22u) ^ word;
     }
 
-    inline float3 evalLightLeakEmitter(
-        LightLeakEmitterGPU em,
-        float2 uv,
+    inline float2 gradVec2(int2 ip, uint seed) {
+        uint h = pcg32(uint(ip.x) * 374761393u ^ uint(ip.y) * 668265263u ^ pcg32(seed));
+        float ang = float(h & 0x00FFFFFFu) * (6.2831853f / 16777216.0f);
+        return float2(cos(ang), sin(ang));
+    }
+
+    // 2D Gradient (Perlin) Noise with quintic C2 fade
+    inline float gradNoise2D(float2 p, uint seed) {
+        float2 fl = floor(p);
+        int2 ip = int2(fl);
+        float2 f = p - fl;
+        float2 u = f * f * f * (f * (f * 6.0f - 15.0f) + 10.0f);
+
+        float a = dot(gradVec2(ip + int2(0, 0), seed), f - float2(0.0f, 0.0f));
+        float b = dot(gradVec2(ip + int2(1, 0), seed), f - float2(1.0f, 0.0f));
+        float c = dot(gradVec2(ip + int2(0, 1), seed), f - float2(0.0f, 1.0f));
+        float d = dot(gradVec2(ip + int2(1, 1), seed), f - float2(1.0f, 1.0f));
+        return mix(mix(a, b, u.x), mix(c, d, u.x), u.y);
+    }
+
+    // 4-octave rotated gradient FBM returning approximately [-1, 1]
+    inline float gradFBM2D(float2 p, uint seed) {
+        const float2x2 rot = float2x2(0.80f, -0.60f, 0.60f, 0.80f);
+        float sum = 0.0f;
+        float amp = 0.52f;
+        float2 q = p;
+        for (int i = 0; i < 4; i++) {
+            sum += gradNoise2D(q, seed + uint(i) * 1013u) * amp;
+            q = (rot * q) * 2.04f + float2(7.3f, 11.7f);
+            amp *= 0.50f;
+        }
+        return clamp(sum * 1.45f, -1.0f, 1.0f);
+    }
+
+    // 1D gradient FBM for seal-gap opening widths along a door seam
+    inline float gradFBM1D(float x, uint seed) {
+        float sum = 0.0f;
+        float amp = 0.55f;
+        float q = x;
+        for (int i = 0; i < 4; i++) {
+            sum += gradNoise2D(float2(q, 0.37f * float(i + 1)), seed + uint(i) * 733u) * amp;
+            q = q * 2.09f + 13.1f;
+            amp *= 0.48f;
+        }
+        return clamp(0.5f + 0.72f * sum, 0.0f, 1.0f);
+    }
+
+    inline float3 evalLightLeakSource(
+        LightLeakSourceGPU src,
+        float2 uv,       // canonical (u, v) possibly shifted by film-strip dwell
+        float stripU,    // continuous strip position for film-fixed features (sprockets, loading fog)
         float aspect,
+        float transportSign,
         bool isBW
     ) {
-        float intensity = em.geom1.y;
-        if (intensity <= 1e-4f) return float3(0.0f);
+        float intensity = src.p1.y;
+        if (intensity <= 1e-5f) return float3(0.0f);
 
-        int type = int(round(em.geom0.x));
-        int edge = int(round(em.geom0.y));
-        float pos = em.geom0.z;
-        float spread = max(em.geom0.w, 0.02f);
-        float angle = em.geom1.x;
-        float reach = max(em.geom1.z, 0.15f);
-        float subSeed = em.geom1.w;
-        float turb = em.spectrum.w;
-        float shape0 = em.shape.x;
-        float hardness = clamp(em.shape.y, 0.0f, 1.0f);
-
-        float3 spec = max(em.spectrum.rgb, float3(0.0f));
+        int kind = int(round(src.p1.x));
+        float lambda = max(src.p1.z, 0.015f);
+        float fan = max(src.p1.w, 0.0f);
+        float3 trans = max(src.p2.xyz, float3(0.0f));
         if (isBW) {
-            float lum = dot(spec, float3(0.2126f, 0.7152f, 0.0722f));
-            spec = float3(lum);
+            float lum = dot(trans, float3(0.2126f, 0.7152f, 0.0722f));
+            trans = float3(lum);
         }
+        uint seed = uint(max(src.p2.w, 1.0f));
+        float gapFreq = max(src.p3.x, 0.1f);
+        float gapThresh = clamp(src.p3.y, 0.0f, 0.85f);
+        float gapSharp = max(src.p3.z, 0.25f);
+        float flicker = clamp(src.p3.w, 0.0f, 1.0f);
 
-        // Subtle mechanical-scale domain warp (0.008..0.022) so baffle shadows & light shafts
-        // retain real crisp angular camera-body geometry instead of turning into mushy blobs
-        float2 seedOff = float2(subSeed * 0.17f, subSeed * 0.31f);
-        float2 warp = float2(
-            leakFBM(uv * 3.0f + seedOff) - 0.5f,
-            leakFBM(uv * 3.0f + seedOff + float2(7.3f, 19.1f)) - 0.5f
-        ) * (0.008f + 0.016f * turb);
-        float2 uvW = uv + warp;
-
-        // Organic 2D optical scatter & emulsion texture modulation
-        float cloud = mix(1.0f, 0.62f + 0.72f * leakFBM(uvW * 4.2f + seedOff + float2(3.1f, 5.7f)), turb);
-
+        float2 P = float2(uv.x * aspect, uv.y);
         float energy = 0.0f;
 
-        if (type == 0) {
-            // FoamSealBleed: crisp metal film-gate baffle cutoff (like Photo 1 top / Photo 3 bottom)
-            // with bright edge plateau, tight optical penumbra, and subtle outer scatter
-            float d = (edge == 0) ? uvW.x : ((edge == 1) ? (1.0f - uvW.x) : ((edge == 2) ? uvW.y : (1.0f - uvW.y)));
-            float along = (edge < 2) ? uvW.y : uvW.x;
-            float microEdge = (leakFBM(float2(along * 4.5f, subSeed * 0.13f)) - 0.5f) * spread * 0.16f;
-            float depth = max(0.03f, spread + microEdge);
-            float penumbra = depth * mix(0.32f, 0.12f, hardness);
-            float crispBand = invSmoothstep(depth - penumbra, depth + penumbra, d);
-            float outerSpill = exp(-pow(max(0.0f, d - depth * 0.75f) / max(depth * 0.55f, 0.02f), 1.6f)) * 0.28f;
-            float alongEnv = mix(0.45f, 1.0f, invSmoothstep(shape0 * 0.65f, shape0 * 1.15f, abs(along - pos)));
-            energy = (crispBand * 1.15f + outerSpill) * alongEnv * cloud;
-        } else if (type == 1) {
-            // SlitBeam: crisp-edged expanding optical wedge / shaft from a hinge or shutter crack
-            // (reproduces the angular light shafts in Photos 2, 3, 4, 5)
-            float2 origin;
-            float2 dir;
-            if (edge == 0) { origin = float2(-0.01f, pos); dir = float2(cos(angle), sin(angle)); }
-            else if (edge == 1) { origin = float2(1.01f, pos); dir = float2(-cos(angle), sin(angle)); }
-            else if (edge == 2) { origin = float2(pos, -0.01f); dir = float2(sin(angle), cos(angle)); }
-            else { origin = float2(pos, 1.01f); dir = float2(sin(angle), -cos(angle)); }
+        if (kind == 0) {
+            // SealGap: worn foam light-seal along a door hinge, latch, or rail channel.
+            // 1D heavy-tail opening width + directional flame-warped penetration + lateral fan-out.
+            float2 aP = float2(src.p0.x * aspect, src.p0.y);
+            float2 bP = float2(src.p0.z * aspect, src.p0.w);
+            float2 seg = bP - aP;
+            float segLen = max(length(seg), 1e-4f);
+            float2 segDir = seg / segLen;
+            float2 segNorm = float2(-segDir.y, segDir.x);
+            // Orient normal toward frame centre so light penetrates inward
+            float2 toCenter = float2(0.5f * aspect, 0.5f) - 0.5f * (aP + bP);
+            if (dot(segNorm, toCenter) < 0.0f) segNorm = -segNorm;
 
-            float2 rel = (uvW - origin) * float2(aspect, 1.0f);
-            float2 dirA = normalize(dir * float2(aspect, 1.0f));
-            float2 perpA = float2(-dirA.y, dirA.x);
+            float2 rel = P - aP;
+            float along = dot(rel, segDir);
+            float perp = dot(rel, segNorm);
 
-            float along = dot(rel, dirA);
-            float across = dot(rel, perpA);
+            // Directional domain warp stretched along propagation to create organic flame tongues
+            float2 warpCoord = float2(along * (1.8f + gapFreq * 0.25f), max(0.0f, perp) / max(lambda * 1.4f, 0.08f));
+            float wAlong = gradFBM2D(warpCoord, seed + 17u) * (0.045f + 0.06f * flicker);
+            float wPerp = gradFBM2D(warpCoord * 1.3f + float2(4.1f, 9.7f), seed + 53u) * (lambda * 0.28f * flicker);
 
-            float forward = smoothstep(-0.02f, 0.015f, along);
-            float tipTaper = invSmoothstep(0.0f, reach, max(0.0f, along));
-            // Real optical shaft: crisp geometric penumbra sides, either slightly diverging wedge or tapering needle
-            float isWedge = (shape0 > 0.5f) ? 1.0f : 0.0f;
-            float beamW = max(0.014f, mix(spread * (0.25f + 0.85f * tipTaper), spread * (0.45f + 1.15f * (1.0f - tipTaper)), isWedge));
-            float penumbra = max(0.008f, beamW * mix(0.45f, 0.18f, hardness));
-            float crispShaft = invSmoothstep(beamW - penumbra, beamW + penumbra, abs(across));
-            float outerGlow = exp(-pow(abs(across) / max(beamW * 2.1f, 0.03f), 1.6f)) * 0.26f;
-            float beamCloud = mix(1.0f, 0.65f + 0.65f * leakFBM(float2(along * 2.5f, across * 5.0f) + seedOff), turb);
-            energy = (crispShaft * 1.18f + outerGlow) * forward * pow(max(0.0f, tipTaper), 0.55f) * beamCloud;
-        } else if (type == 2) {
-            // CornerBloom: angular corner-latch wedge flare with semi-crisp shadow edge & hot corner core
-            float2 corner = float2((edge % 2 == 0) ? -0.02f : 1.02f, (edge < 2) ? -0.02f : 1.02f);
-            float2 dc = (uvW - corner) * float2(aspect, 1.0f);
-            float ca = cos(angle);
-            float sa = sin(angle);
-            float2 rotDC = float2(dc.x * ca - dc.y * sa, dc.x * sa + dc.y * ca);
-            // Superellipse (p = 2.6) gives subtle mechanical corner angularity instead of a round airbrush dot
-            float2 stretch = float2(reach, 1.0f / max(reach, 0.40f));
-            float2 sc = abs(rotDC / stretch);
-            float dist = pow(pow(sc.x, 2.6f) + pow(sc.y, 2.6f), 1.0f / 2.6f);
-            float penumbra = spread * mix(0.45f, 0.18f, hardness);
-            float core = invSmoothstep(spread * 0.72f - penumbra, spread * 0.72f + penumbra, dist);
-            float skirt = exp(-pow(dist / max(spread * 1.45f, 0.05f), 1.6f)) * 0.42f;
-            energy = (core * 1.15f + skirt) * cloud;
-        } else if (type == 3) {
-            // HingeCreep: vertical/horizontal door-hinge light band with a crisp hinge-shadow edge
-            // on one side and feathered spill on the other
-            bool isLandscape = (aspect >= 1.0f);
-            float across = isLandscape ? uvW.x : uvW.y;
-            float along = isLandscape ? uvW.y : uvW.x;
-            float ca = cos(angle);
-            float sa = sin(angle);
-            float band = (across - pos) * ca + (along - 0.5f) * sa;
-            float signedBand = (pos < 0.5f) ? band : -band;
-            // Crisp mechanical baffle edge on shadow side (signedBand < 0), softer optical spill on open side
-            float crispShadowSide = invSmoothstep(spread * 0.25f, spread * 0.48f, max(0.0f, -signedBand));
-            float openSpillSide = invSmoothstep(spread * 0.45f, spread * 1.25f, max(0.0f, signedBand))
-                + exp(-pow(max(0.0f, signedBand) / max(spread * 1.55f, 0.03f), 1.6f)) * 0.28f;
-            float crossEnv = (signedBand < 0.0f) ? crispShadowSide : min(1.15f, openSpillSide);
-            float anchor = (edge % 2 == 0) ? 0.0f : 1.0f;
-            float endTaper = mix(0.22f, 1.0f, invSmoothstep(0.10f, max(reach, 0.45f), abs(along - anchor)));
-            energy = crossEnv * endTaper * cloud * 1.05f;
-        } else if (type == 4) {
-            // WindowOrb: crisp circular/elliptical rear film-reminder window disc (like Photo 1 bottom orb)
-            float2 center = float2(pos, reach);
-            float2 dc = (uvW - center) * float2(aspect, 1.0f);
-            float ca = cos(angle);
-            float sa = sin(angle);
-            float2 rotDC = float2(dc.x * ca - dc.y * sa, dc.x * sa + dc.y * ca);
-            rotDC.x /= max(shape0, 0.5f);
-            float dist = length(rotDC);
-            float disc = invSmoothstep(spread * 0.86f, spread * 1.06f, dist);
-            float innerRim = exp(-pow((dist - spread * 0.82f) / max(spread * 0.14f, 0.006f), 2.0f)) * 0.45f;
-            float outerHalo = exp(-pow(max(0.0f, dist - spread * 0.90f) / max(spread * 0.45f, 0.015f), 1.8f)) * 0.25f;
-            energy = (disc * 0.95f + innerRim + outerHalo) * mix(0.88f, 1.10f, cloud);
+            float alongW = along + wAlong;
+            float clampedAlong = clamp(alongW, 0.0f, segLen);
+            float endDist = abs(alongW - clampedAlong);
+            float perpEff = max(0.0f, perp + wPerp);
+            float backDist = max(0.0f, -perp);
+
+            // Heavy-tail 1D opening width along the seam
+            float rawGap = gradFBM1D(clampedAlong * gapFreq, seed + 97u);
+            float normGap = max(0.0f, rawGap - gapThresh) / max(1.0f - gapThresh, 0.15f);
+            float opening = pow(normGap, gapSharp);
+
+            // Lateral fan-out: openings widen smoothly as light travels deeper into the chamber
+            float fanSpread = 0.03f + perpEff * (0.14f + 0.12f * min(fan, 4.0f));
+            float endFalloff = exp(-pow(endDist / max(fanSpread, 0.02f), 1.8f));
+
+            // Neighbor-averaged opening at depth (approximates optical spreading from narrow cracks)
+            float gL = gradFBM1D((clampedAlong - fanSpread * 0.65f) * gapFreq, seed + 97u);
+            float gR = gradFBM1D((clampedAlong + fanSpread * 0.65f) * gapFreq, seed + 97u);
+            float oL = pow(max(0.0f, gL - gapThresh) / max(1.0f - gapThresh, 0.15f), gapSharp);
+            float oR = pow(max(0.0f, gR - gapThresh) / max(1.0f - gapThresh, 0.15f), gapSharp);
+            float spreadOpening = mix(opening, 0.44f * opening + 0.28f * (oL + oR), clamp(perpEff / max(lambda * 1.2f, 0.08f), 0.0f, 1.0f));
+
+            // Effective penetration depth scales with local opening size
+            float effLambda = lambda * (0.45f + 0.95f * spreadOpening);
+            float pen = exp(-perpEff / max(effLambda, 0.015f)) * exp(-backDist / 0.025f);
+            float flameTex = mix(1.0f, 0.68f + 0.52f * (0.5f + 0.5f * gradFBM2D(float2(along * 2.4f, perpEff * 3.8f), seed + 131u)), flicker);
+            energy = (0.08f + 0.92f * spreadOpening) * pen * endFalloff * flameTex;
+        } else if (kind == 1) {
+            // Pinhole: film-counter window, loose rivet, or screw hole -> bright core + grazing optical cone
+            float2 cP = float2(src.p0.x * aspect, src.p0.y);
+            float2 aimP = float2(src.p0.z * aspect, src.p0.w);
+            float2 dir = aimP - cP;
+            float dLen = length(dir);
+            dir = (dLen > 1e-5f) ? (dir / dLen) : float2(1.0f, 0.0f);
+            float2 perp = float2(-dir.y, dir.x);
+
+            float2 rel = P - cP;
+            float r = length(rel);
+            float radius = max(src.p4.x, 0.012f);
+
+            // Direct spot with subtle edge ring
+            float spot = exp(-pow(r / radius, 2.2f));
+            // Grazing fan cone
+            float along = dot(rel, dir);
+            float across = abs(dot(rel, perp));
+            float wCone = radius * 0.85f + max(0.0f, along) * (0.22f + 0.55f * fan);
+            float fwd = smoothstep(-radius, radius * 0.4f + 1e-4f, along);
+            float cone = fwd * exp(-max(0.0f, along) / lambda) * exp(-pow(across / max(wCone, 0.015f), 2.0f));
+
+            float tex = mix(1.0f, 0.72f + 0.48f * (0.5f + 0.5f * gradFBM2D(rel * 3.5f, seed + 211u)), flicker);
+            energy = (spot * 1.15f + cone * 0.75f) * tex;
+        } else if (kind == 2) {
+            // MountFlare: emulsion-side lens-mount / mirror-box leak -> broad soft domain-warped glow
+            float2 cP = float2(src.p0.x * aspect, src.p0.y);
+            float2 axes = max(src.p0.zw, float2(0.04f, 0.04f));
+            float rot = src.p4.y;
+            float ca = cos(rot), sa = sin(rot);
+            float2 rel = P - cP;
+            float2 rRot = float2(rel.x * ca + rel.y * sa, -rel.x * sa + rel.y * ca);
+            // Gentle domain warp
+            float2 warp = float2(
+                gradFBM2D(rRot * gapFreq, seed + 307u),
+                gradFBM2D(rRot * gapFreq + float2(5.3f, 8.9f), seed + 353u)
+            ) * (0.06f * flicker);
+            float2 normP = (rRot + warp) / axes;
+            float dist = length(normP);
+            float cloud = mix(1.0f, 0.65f + 0.60f * (0.5f + 0.5f * gradFBM2D(rRot * (gapFreq * 1.2f), seed + 401u)), flicker);
+            energy = exp(-pow(dist, 1.55f)) * cloud;
+        } else if (kind == 3) {
+            // Perforation: light trap along the top/bottom film rail modulated by 35mm sprocket holes
+            // (8 perforations per 38mm frame pitch, anchored to the film strip!)
+            float railV = 0.5f * (src.p0.y + src.p0.w);
+            float distV = (railV < 0.5f) ? max(0.0f, uv.y - railV) : max(0.0f, railV - uv.y);
+
+            float minU = min(src.p0.x, src.p0.z);
+            float maxU = max(src.p0.x, src.p0.z);
+            float clampedU = clamp(uv.x, minU, maxU);
+            float endU = abs(uv.x - clampedU) * aspect;
+            float segEnv = exp(-pow(endU / max(0.08f + distV * 0.4f, 0.03f), 1.8f));
+
+            // 8 sprocket holes per 38mm pitch (pitch = 38/36 in u-units)
+            float holePitch = (38.0f / 36.0f) / 8.0f;
+            float holeIdx = floor(stripU / holePitch + 0.5f);
+            float nearestHoleU = (holeIdx * holePitch - stripU); // signed delta in u-units
+            float dx = nearestHoleU * aspect;
+
+            // Each sprocket hole is ~1.98mm wide (~0.082 frame heights); light spreads into scalloped arcs
+            float halfHole = 0.042f + distV * (0.18f + 0.35f * fan);
+            float holeMask = exp(-pow(max(0.0f, abs(dx) - 0.022f) / max(halfHole, 0.015f), 2.1f));
+            // Smooth continuous rail leakage underneath the scalloped sprocket peaks
+            float macroGap = gradFBM1D(clampedU * aspect * gapFreq, seed + 503u);
+            float macroOpen = pow(max(0.0f, macroGap - gapThresh) / max(1.0f - gapThresh, 0.15f), gapSharp);
+            float depthDecay = exp(-distV / max(lambda * (0.75f + 0.65f * holeMask), 0.015f));
+            float tex = mix(1.0f, 0.78f + 0.40f * (0.5f + 0.5f * gradFBM2D(P * 4.5f, seed + 547u)), flicker);
+            energy = (0.20f + 0.80f * holeMask) * (0.25f + 0.75f * macroOpen) * depthDecay * segEnv * tex;
         } else {
-            // EdgeFlameVeil: directional translucent light-fog veil with subtle stepped edge
-            float d = (edge == 0) ? uvW.x : ((edge == 1) ? (1.0f - uvW.x) : ((edge == 2) ? uvW.y : (1.0f - uvW.y)));
-            float along = (edge < 2) ? uvW.y : uvW.x;
-            float env = invSmoothstep(spread * 0.20f, spread * 1.15f, d)
-                * mix(0.35f, 1.0f, exp(-pow((along - pos) / max(reach, 0.35f), 2.0f)));
-            energy = env * cloud * 0.78f;
+            // LoadingFog (4): roll-end fog fixed to the film strip (leader exposed during loading)
+            float s0 = src.p0.x;
+            float edgeLambda = max(src.p0.y, 0.04f);
+            float edgeBias = clamp(src.p4.z, 0.0f, 1.0f);
+            // Organic wavy boundary along v
+            float wave = gradFBM2D(float2(stripU * gapFreq, uv.y * 2.2f), seed + 601u) * (lambda * 0.35f * (0.5f + flicker));
+            float edgeDist = min(uv.y, 1.0f - uv.y);
+            float edgeCreep = exp(-max(0.0f, edgeDist) / edgeLambda) * edgeBias * 0.45f;
+            float sEff = stripU - s0 + wave - edgeCreep * lambda;
+            float decay = (sEff <= 0.0f) ? 1.0f : exp(-sEff / lambda);
+            float tex = mix(1.0f, 0.75f + 0.42f * (0.5f + 0.5f * gradFBM2D(float2(stripU * 2.0f, uv.y * 3.0f), seed + 653u)), flicker);
+            energy = decay * tex;
         }
 
-        return spec * (max(0.0f, energy) * intensity);
+        return trans * (max(0.0f, energy) * intensity);
+    }
+
+    kernel void light_leak_render(
+        texture2d<float, access::write> dstTex [[texture(0)]],
+        constant LightLeakFieldGPU& lf [[buffer(0)]],
+        constant float4& dims [[buffer(1)]], // x: w, y: h, z: 0, w: 0
+        uint2 gid [[thread_position_in_grid]]
+    ) {
+        uint w = uint(dims.x);
+        uint h = uint(dims.y);
+        if (gid.x >= w || gid.y >= h) return;
+
+        int count = int(round(lf.h0.x));
+        if (count <= 0 || lf.h4.z < 0.5f) {
+            dstTex.write(float4(0.0f, 0.0f, 0.0f, 1.0f), gid);
+            return;
+        }
+
+        float aspect = max(lf.h0.y, 1.0f);
+        float margin = max(lf.h0.z, 0.0f);
+        bool isBW = lf.h0.w > 0.5f;
+
+        float2 tUV = (float2(gid) + 0.5f) / float2(w, h);
+        float2 uv = tUV * (1.0f + 2.0f * margin) - margin;
+
+        float pitch = lf.h1.w;
+        float stripBase = lf.h2.x;
+        float transportSign = (lf.h2.y >= 0.0f) ? 1.0f : -1.0f;
+        float stripU = stripBase + ((transportSign > 0.0f) ? uv.x : (1.0f - uv.x));
+
+        float dwellW[3] = { lf.h1.x, lf.h1.y, lf.h1.z };
+        float dwellShift[3] = { -1.0f, 0.0f, 1.0f };
+
+        LightLeakSourceGPU srcs[6] = { lf.s0, lf.s1, lf.s2, lf.s3, lf.s4, lf.s5 };
+        float3 total = float3(0.0f);
+
+        for (int i = 0; i < count && i < 6; i++) {
+            int kind = int(round(srcs[i].p1.x));
+            if (kind == 4) {
+                // Loading fog is fixed to the film strip itself (not repeated across dwell positions)
+                total += evalLightLeakSource(srcs[i], uv, stripU, aspect, transportSign, isBW);
+            } else {
+                // Camera-fixed leak: integrate exposure across frame k+1, k, k-1 dwell positions
+                for (int d = 0; d < 3; d++) {
+                    float dw = dwellW[d];
+                    if (dw <= 1e-4f) continue;
+                    float2 shiftedUV = float2(uv.x + dwellShift[d] * pitch * transportSign, uv.y);
+                    total += evalLightLeakSource(srcs[i], shiftedUV, stripU, aspect, transportSign, isBW) * dw;
+                }
+            }
+        }
+
+        // Optional baffle / pressure-plate / shutter-curtain occluder shadow (applied pre-scatter)
+        float occResidual = lf.h5.w;
+        if (occResidual < 0.999f) {
+            float occAng = lf.h5.x;
+            float occOff = lf.h5.y;
+            float occPen = max(lf.h5.z, 0.002f);
+            float2 P = float2((uv.x - 0.5f) * aspect, uv.y - 0.5f);
+            float2 nVec = float2(cos(occAng), sin(occAng));
+            float2 tVec = float2(-nVec.y, nVec.x);
+            float jitter = 0.0f;
+            if (lf.h6.x > 1e-5f) {
+                jitter = (gradFBM1D(dot(P, tVec) * max(lf.h6.y, 1.0f), uint(lf.h4.w) + 919u) - 0.5f) * 2.0f * lf.h6.x;
+            }
+            float sd = dot(P, nVec) - occOff + jitter;
+            float shadow = mix(occResidual, 1.0f, smoothstep(-occPen, occPen, sd));
+            total *= shadow;
+        }
+
+        total = max(total * lf.h4.y, float3(0.0f));
+        dstTex.write(float4(total, 1.0f), gid);
+    }
+
+    // Directional 1D film-advance smear along the transport axis u
+    kernel void light_leak_smear(
+        texture2d<float, access::sample> srcTex [[texture(0)]],
+        texture2d<float, access::write> dstTex [[texture(1)]],
+        constant LightLeakFieldGPU& lf [[buffer(0)]],
+        constant float4& dims [[buffer(1)]], // x: w, y: h
+        uint2 gid [[thread_position_in_grid]]
+    ) {
+        uint w = uint(dims.x);
+        uint h = uint(dims.y);
+        if (gid.x >= w || gid.y >= h) return;
+
+        constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
+        float2 uv = (float2(gid) + 0.5f) / float2(w, h);
+        float3 base = srcTex.sample(s, uv).rgb;
+
+        float smearLen = lf.h2.z;
+        if (smearLen <= 1e-4f) {
+            dstTex.write(float4(base, 1.0f), gid);
+            return;
+        }
+
+        float margin = max(lf.h0.z, 0.0f);
+        float uvSpan = 1.0f + 2.0f * margin;
+        float dirSign = (lf.h2.y >= 0.0f) ? -1.0f : 1.0f;
+        float decay = max(lf.h2.w, 0.0f);
+        float stepSpan = (smearLen / uvSpan) * dirSign;
+
+        const int taps = 20;
+        float3 acc = float3(0.0f);
+        float wSum = 0.0f;
+        for (int i = 0; i < taps; i++) {
+            float t = float(i) / float(taps - 1);
+            float wt = exp(-t * (0.65f + decay));
+            float2 sampleUV = float2(clamp(uv.x + t * stepSpan, 0.0f, 1.0f), uv.y);
+            acc += srcTex.sample(s, sampleUV).rgb * wt;
+            wSum += wt;
+        }
+        float3 smeared = acc / max(wSum, 1e-5f);
+        // Preserve static dwell core + directional advance streak
+        float3 out = max(base * 0.65f + smeared * 0.55f, float3(0.0f));
+        dstTex.write(float4(out, 1.0f), gid);
+    }
+
+    // Weighted accumulation for multi-scale optical scattering PSF
+    kernel void light_leak_accumulate(
+        texture2d<float, access::read> accTex [[texture(0)]],
+        texture2d<float, access::read> srcTex [[texture(1)]],
+        texture2d<float, access::write> dstTex [[texture(2)]],
+        constant float4& params [[buffer(0)]], // x: weight, y: clearAcc (0/1), z: w, w: h
+        uint2 gid [[thread_position_in_grid]]
+    ) {
+        uint w = uint(params.z);
+        uint h = uint(params.w);
+        if (gid.x >= w || gid.y >= h) return;
+
+        float3 prev = (params.y > 0.5f) ? float3(0.0f) : accTex.read(gid).rgb;
+        float3 cur = srcTex.read(gid).rgb;
+        dstTex.write(float4(prev + cur * params.x, 1.0f), gid);
     }
 
     kernel void blind_develop_apply(
         texture2d<float, access::read> baseTex [[texture(0)]],
         texture2d<float, access::write> dstTex [[texture(1)]],
         constant BlindUniforms& b [[buffer(0)]],
-        constant LightLeakUniformsGPU& leaks [[buffer(1)]],
         uint2 gid [[thread_position_in_grid]]
     ) {
         uint w = uint(b.meta.y);
@@ -996,27 +1238,7 @@ public enum ShaderSource {
             rgb = clamp(rgb * (1.0f + wave * unevenStrength), 0.0f, 1.0f);
         }
 
-        // 2. Dedicated Multi-Emitter Physical 35mm Light-Leak Engine
-        int emitterCount = int(round(leaks.header.x));
-        if (emitterCount > 0 && leaks.header.y > 1e-4f) {
-            float3 totalExposure = float3(0.0f);
-            if (emitterCount >= 1) totalExposure += evalLightLeakEmitter(leaks.e0, uv, aspect, isBW);
-            if (emitterCount >= 2) totalExposure += evalLightLeakEmitter(leaks.e1, uv, aspect, isBW);
-            if (emitterCount >= 3) totalExposure += evalLightLeakEmitter(leaks.e2, uv, aspect, isBW);
-            if (emitterCount >= 4) totalExposure += evalLightLeakEmitter(leaks.e3, uv, aspect, isBW);
-
-            // Subtle 1px optical micro-dither to prevent 8-bit JPEG gradient banding
-            float dither = 1.0f + (hash21(float2(gid) + float2(seed * 0.11f, seed * 0.27f)) - 0.5f) * 0.014f;
-            totalExposure = max(totalExposure * dither, float3(0.0f));
-
-            // Additive linear-light emulsion exposure + per-channel filmic shoulder:
-            // naturally shifts deep crimson -> fiery vermilion -> amber-gold -> incandescent white
-            float3 linRGB = max(srgbToLinear(rgb), float3(0.0f)) + totalExposure;
-            linRGB = linRGB / (1.0f + max(linRGB - 0.68f, 0.0f) * 0.68f);
-            rgb = clamp(linearToSRGB(clamp(linRGB, 0.0f, 1.0f)), 0.0f, 1.0f);
-        }
-
-        // 3. Microscopic Film Dust Specks (pinpoints & 2-3 sub-grain micro-clusters)
+        // 2. Microscopic Film Dust Specks (pinpoints & 2-3 sub-grain micro-clusters)
         int dustCount = int(round(b.misc.x));
         float dustScale = b.leak1.z;
         float dustOpacity = b.leak1.w;
