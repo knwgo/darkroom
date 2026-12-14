@@ -244,6 +244,29 @@ public struct GeometrySettings: Codable, Equatable, Sendable {
         cropHeight = 1
         aspectRatio = .original
     }
+
+    /// Rotates the frame 90° CW or CCW while transforming any active crop box so the framed region stays locked.
+    public mutating func rotate90(clockwise: Bool) {
+        let delta = clockwise ? 1 : 3
+        rotationSteps90 = (rotationSteps90 + delta) % 4
+
+        let hasActiveCrop = cropX > 0.0005 || cropY > 0.0005 || cropWidth < 0.9995 || cropHeight < 0.9995
+        if hasActiveCrop {
+            let oldX = cropX, oldY = cropY, oldW = cropWidth, oldH = cropHeight
+            if clockwise {
+                cropX = max(0, min(1, 1.0 - oldY - oldH))
+                cropY = max(0, min(1, oldX))
+            } else {
+                cropX = max(0, min(1, oldY))
+                cropY = max(0, min(1, 1.0 - oldX - oldW))
+            }
+            cropWidth = oldH
+            cropHeight = oldW
+            if aspectRatio != .original && aspectRatio != .free && aspectRatio != .ratio1x1 {
+                aspectRatio = .free
+            }
+        }
+    }
 }
 
 // MARK: - Film Halation

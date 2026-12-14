@@ -206,7 +206,7 @@ struct MainView: View {
                             MetalCanvasView(
                                 texture: viewModel.displayTexture,
                                 renderEngine: viewModel.renderEngine,
-                                isLinearSource: viewModel.showBefore,
+                                isLinearSource: viewModel.isDisplayingLinearFallback,
                                 zoomScale: $viewModel.zoomScale,
                                 panOffset: $viewModel.panOffset,
                                 isInteractive: !viewModel.isCropping,

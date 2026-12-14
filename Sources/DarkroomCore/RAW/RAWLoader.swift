@@ -41,6 +41,15 @@ public final class RAWLoader: Sendable {
 
     public init() {}
 
+    /// Applies EXIF/TIFF orientation (`5...8` swap width & height) to raw sensor pixel dimensions
+    /// so metadata dimensions match `CIRAWFilter.outputImage` upright coordinates.
+    public static func orientedDimensions(rawWidth: Int, rawHeight: Int, orientation: Int?) -> (width: Int, height: Int) {
+        if let o = orientation, (5...8).contains(o) {
+            return (rawHeight, rawWidth)
+        }
+        return (rawWidth, rawHeight)
+    }
+
     public func loadMetadata(from url: URL) throws -> RAWMetadata {
         guard FileManager.default.fileExists(atPath: url.path) else {
             throw RAWLoaderError.fileNotFound(url)
@@ -55,16 +64,32 @@ public final class RAWLoader: Sendable {
         let rawProps = (CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]) ?? [:]
         let tiff = rawProps[kCGImagePropertyTIFFDictionary] as? [CFString: Any]
         let exif = rawProps[kCGImagePropertyExifDictionary] as? [CFString: Any]
+        let orientation = (rawProps[kCGImagePropertyOrientation] as? Int)
+            ?? (tiff?[kCGImagePropertyTIFFOrientation] as? Int)
 
         var width = rawProps[kCGImagePropertyPixelWidth] as? Int ?? 0
         var height = rawProps[kCGImagePropertyPixelHeight] as? Int ?? 0
+        if width > 0 && height > 0 {
+            let oriented = Self.orientedDimensions(rawWidth: width, rawHeight: height, orientation: orientation)
+            width = oriented.width
+            height = oriented.height
+        }
 
-        // Fallback to CIRAWFilter nativeSize if ImageIO dimensions are missing
+        // Fallback to CIRAWFilter oriented output extent (or nativeSize) if ImageIO dimensions are missing
         if width == 0 || height == 0 {
             if let filter = CIRAWFilter(imageURL: url) {
-                let nat = filter.nativeSize
-                width = Int(nat.width)
-                height = Int(nat.height)
+                if let ext = filter.outputImage?.extent, ext.width > 0, ext.height > 0 {
+                    width = Int(ext.width.rounded())
+                    height = Int(ext.height.rounded())
+                } else {
+                    let oriented = Self.orientedDimensions(
+                        rawWidth: Int(filter.nativeSize.width),
+                        rawHeight: Int(filter.nativeSize.height),
+                        orientation: orientation
+                    )
+                    width = oriented.width
+                    height = oriented.height
+                }
             }
         }
 

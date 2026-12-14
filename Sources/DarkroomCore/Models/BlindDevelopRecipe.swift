@@ -27,9 +27,9 @@ public struct BlindDevelopRecipe: Sendable {
     public let unevenFreq: Float      // 1.4...3.8
     public let unevenAngle: Float     // 0...2pi
 
-    // 5. Film Scratches (independent)
-    public let scratchCount: Int      // 0 = none, else 1...2
-    public let scratchIntensity: Float // 0.10...0.38
+    // 5. Film Scratches & Micro-Scratches (independent)
+    public let scratchCount: Int      // 0 = none, else 1...3
+    public let scratchIntensity: Float // 0.34...0.84 (peak snag pressure; intermittent average is much lower)
     public let scratchHorizontal: Bool
 
     public init(
@@ -122,7 +122,7 @@ public struct BlindDevelopRecipe: Sendable {
         }
 
         if scratchCount > 0 {
-            parts.append(isChinese ? "断续划痕" : "intermittent scratch")
+            parts.append(isChinese ? "物理微划痕" : "physical micro-scratch")
         }
 
         return parts.joined(separator: " · ")
@@ -258,11 +258,11 @@ public struct BlindDevelopRecipe: Sendable {
         let unevenFreq = nextFloat(1.4, 3.8)
         let unevenAngle = nextFloat(0, Float.pi * 2.0)
 
-        // 5. Film Scratches (orthogonal, p = 0.16)
-        let hasScratch = nextFloat() < 0.16
-        let scratchCount = hasScratch ? nextInt(1, 2) : 0
-        let scratchIntensity = hasScratch ? nextFloat(0.10, 0.38) : 0
-        let scratchHorizontal = nextFloat() < 0.35
+        // 5. Physical Transport & Handling Micro-Scratches (orthogonal, p = 0.18)
+        let hasScratch = nextFloat() < 0.18
+        let scratchCount = hasScratch ? (1 + Int(pow(nextFloat(), 1.5) * 2.4)) : 0
+        let scratchIntensity = hasScratch ? nextFloat(0.36, 0.82) : 0
+        let scratchHorizontal = nextFloat() < 0.72
 
         return BlindDevelopRecipe(
             editionNumber: editionNumber,

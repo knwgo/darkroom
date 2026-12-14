@@ -10,14 +10,14 @@ public enum ShaderSource {
         float4 basic1;      // saturation, temperature, tint, straightenRadians
         float4 split0;      // shadowHue, shadowSat, highlightHue, highlightSat
         float4 split1;      // balance, lutIntensity, lutSize, lutInputSpace
-        float4 lutMin;      // domainMin.xyz, hasLUT (0 or 1)
+        float4 lutMin;      // domainMin.xyz, lutMode (0=none, 1=color, 2=bw)
         float4 lutMax;      // domainMax.xyz, rotationSteps90 (0..3)
         float4 grain0;      // intensity, size, roughness, chromaAmount
         float4 cropRect;    // x, y, width, height
         float4 dimensions;  // srcW, srcH, outW, outH
         float4 wbGain;      // linear RGB white balance / CMY filter gain
         float4 grainPhysics; // multiLayerNPS, crowdedEmulsions, emulsionMTF, exposureCoupling
-        float4 optics0;     // fade, vignette, mist, clarity
+        float4 optics0;     // fade, vignette, inlineGrain (0/1), leakKnee
         float4 optics1;     // sharpness, hasLeak (0/1), leakMargin, leakSeed
     };
 
@@ -70,11 +70,11 @@ public enum ShaderSource {
     // MARK: - Color Space Helpers
 
     inline float linearToSRGBChannel(float c) {
-        c = max(0.0f, c);
-        if (c <= 0.0031308f) {
-            return 12.92f * c;
-        }
-        return 1.055f * pow(c, 1.0f / 2.4f) - 0.055f;
+        float a = abs(c);
+        float enc = (a <= 0.0031308f)
+            ? (12.92f * a)
+            : (1.055f * pow(a, 1.0f / 2.4f) - 0.055f);
+        return (c < 0.0f) ? -enc : enc;
     }
 
     inline float3 linearToSRGB(float3 c) {
@@ -86,11 +86,11 @@ public enum ShaderSource {
     }
 
     inline float srgbToLinearChannel(float c) {
-        c = max(0.0f, c);
-        if (c <= 0.04045f) {
-            return c / 12.92f;
-        }
-        return pow((c + 0.055f) / 1.055f, 2.4f);
+        float a = abs(c);
+        float lin = (a <= 0.04045f)
+            ? (a / 12.92f)
+            : pow((a + 0.055f) / 1.055f, 2.4f);
+        return (c < 0.0f) ? -lin : lin;
     }
 
     inline float3 srgbToLinear(float3 c) {
@@ -268,6 +268,70 @@ public enum ShaderSource {
         return mix(organic, crystal, crystalMix) * 2.60f;
     }
 
+    inline float3 applySilverHalideGrain(
+        float3 srgb,
+        uint2 gid,
+        uint outW,
+        uint outH,
+        constant ProcessUniforms& u
+    ) {
+        float grainIntensity = u.grain0.x;
+        if (grainIntensity <= 1e-4f) return srgb;
+
+        float grainSize = max(u.grain0.y, 0.25f);
+        float grainRoughness = u.grain0.z;
+        float grainChroma = u.grain0.w;
+
+        float longEdge = max(float(outW), float(outH));
+        // 35mm silver halide crystal scale normalized to output long edge
+        float2 grainCoord = (float2(gid) / longEdge) * (2200.0f / grainSize);
+
+        float gLuma = filmNoise(grainCoord, grainRoughness);
+
+        float3 chromaDelta = float3(0.0f);
+        if (grainChroma > 0.001f) {
+            if (u.grainPhysics.x > 0.5f) {
+                // Multi-Layer Dye Cloud NPS: G finest (1.08x), R medium (0.94x), B coarsest (0.72x)
+                float nG = filmNoise(grainCoord * 1.08f + float2(5.3f, 11.7f), grainRoughness);
+                float nR = filmNoise(grainCoord * 0.94f + float2(19.7f, 7.3f), grainRoughness * 0.80f);
+                float nB = filmNoise(grainCoord * 0.72f + float2(41.1f, 23.9f), grainRoughness * 0.55f);
+                chromaDelta = float3(nR - gLuma, nG - gLuma, nB - gLuma) * grainChroma;
+            } else {
+                float2 chromaCoord = grainCoord * 0.70f;
+                float cWarmCool = filmNoise(chromaCoord + float2(19.7f, 7.3f), grainRoughness * 0.5f);
+                float cGreenMag = filmNoise(chromaCoord + float2(41.1f, 23.9f), grainRoughness * 0.5f);
+                chromaDelta = float3(
+                    0.70f * cWarmCool - 0.35f * cGreenMag,
+                    0.60f * cGreenMag,
+                    -0.70f * cWarmCool - 0.35f * cGreenMag
+                ) * (grainChroma * 0.55f);
+            }
+        }
+
+        float3 srgbClamped = clamp(srgb, 0.0f, 1.0f);
+        float pLuma = dot(srgbClamped, float3(0.2126f, 0.7152f, 0.0722f));
+        float densityResponse;
+        if (u.grainPhysics.y > 0.5f) {
+            // Crowded Emulsions: peaks in upper shadows/midtones, compacts in highlights
+            densityResponse = smoothstep(0.0f, 0.22f, pLuma) * pow(clamp(1.0f - pLuma, 0.0f, 1.0f), 1.45f) * 2.15f;
+        } else {
+            densityResponse = pow(clamp(4.0f * pLuma * (1.0f - pLuma), 0.0f, 1.0f), 0.85f) * (1.15f - 0.35f * pLuma);
+        }
+
+        // Exposure / Push Coupling: pushing exposure or lifting shadows amplifies shadow grain
+        float pushBoost = 1.0f;
+        if (u.grainPhysics.w > 0.5f) {
+            pushBoost += (max(0.0f, u.basic0.x) * 0.22f + max(0.0f, u.basic0.w) * 0.35f) * pow(clamp(1.0f - pLuma, 0.0f, 1.0f), 2.0f);
+        }
+
+        float3 softLightWeight = 0.35f + 1.30f * (1.0f - abs(2.0f * srgbClamped - 1.0f));
+        float3 grainDelta = (float3(gLuma) + chromaDelta) * softLightWeight * (grainIntensity * 0.135f * densityResponse * pushBoost);
+        bool isBWLUT = u.lutMin.w > 1.5f;
+        return isBWLUT
+            ? clamp(srgb + grainDelta, 0.0f, 1.0f)
+            : clamp(srgb + grainDelta, -0.5f, 1.25f);
+    }
+
     // MARK: - Main Compute Kernel
 
     kernel void darkroom_process(
@@ -285,7 +349,7 @@ public enum ShaderSource {
 
         constexpr sampler linearSampler(coord::normalized, address::clamp_to_edge, filter::linear);
 
-        // 1. Geometry Transform (Crop + Straighten + 90-degree rotation)
+        // 1. Geometry Transform (Crop + Auto-Inscribed Straighten + 90-degree rotation)
         float2 uvOut = (float2(gid) + 0.5f) / float2(outW, outH);
         float2 uvRot = u.cropRect.xy + uvOut * u.cropRect.zw;
 
@@ -296,15 +360,19 @@ public enum ShaderSource {
         float rotH = (rotSteps % 2 == 0) ? srcH : srcW;
         float rotAspect = rotW / max(rotH, 1.0f);
 
-        // Straighten around (0.5, 0.5)
+        // Straighten around (0.5, 0.5) with exact inscribed scale (eliminates black corner triangles)
         float theta = -u.basic1.w;
+        float inscribeScale = 1.0f;
         if (abs(theta) > 1e-5f) {
             float c = cos(theta);
             float s = sin(theta);
-            float2 p = (uvRot - 0.5f) * float2(rotAspect, 1.0f);
+            float maxAxisRatio = max(rotAspect, 1.0f / max(rotAspect, 1e-4f));
+            inscribeScale = 1.0f / max(abs(c) + maxAxisRatio * abs(s), 1.0f);
+            float2 p = (uvRot - 0.5f) * inscribeScale * float2(rotAspect, 1.0f);
             float2 pr = float2(p.x * c - p.y * s, p.x * s + p.y * c);
             uvRot = pr / float2(rotAspect, 1.0f) + 0.5f;
         }
+        uvRot = clamp(uvRot, 0.0f, 1.0f);
 
         // Inverse 90-degree CW rotation
         float2 uvSrc;
@@ -318,13 +386,28 @@ public enum ShaderSource {
             uvSrc = float2(1.0f - uvRot.y, uvRot.x);
         }
 
-        // Out-of-bounds after straighten -> black border
-        if (uvSrc.x < 0.0f || uvSrc.x > 1.0f || uvSrc.y < 0.0f || uvSrc.y > 1.0f) {
-            dstTex.write(float4(0.0f, 0.0f, 0.0f, 1.0f), gid);
-            return;
+        // Uniform anti-aliased box-bilinear prefilter when downscaling a large source texture directly
+        float footprintX = (rotW * u.cropRect.z * inscribeScale) / max(float(outW), 1.0f);
+        float footprintY = (rotH * u.cropRect.w * inscribeScale) / max(float(outH), 1.0f);
+        float downsampleRatio = max(footprintX, footprintY);
+        float3 rgb;
+        if (downsampleRatio > 1.8f) {
+            int gridN = (downsampleRatio > 3.8f) ? 4 : 2;
+            float2 spanSrc = (rotSteps % 2 == 0)
+                ? float2(footprintX / srcW, footprintY / srcH)
+                : float2(footprintY / srcW, footprintX / srcH);
+            float3 acc = float3(0.0f);
+            for (int sy = 0; sy < gridN; sy++) {
+                float fy = (float(sy) + 0.5f) / float(gridN) - 0.5f;
+                for (int sx = 0; sx < gridN; sx++) {
+                    float fx = (float(sx) + 0.5f) / float(gridN) - 0.5f;
+                    acc += srcTex.sample(linearSampler, clamp(uvSrc + float2(fx, fy) * spanSrc, 0.0f, 1.0f)).rgb;
+                }
+            }
+            rgb = acc / float(gridN * gridN);
+        } else {
+            rgb = srcTex.sample(linearSampler, uvSrc).rgb;
         }
-
-        float3 rgb = srcTex.sample(linearSampler, uvSrc).rgb;
         float resScale = max(srcW, srcH) / 2048.0f;
         float clampedResScale = clamp(resScale, 1.0f, 1.5f);
         float2 pxUnit = float2(clampedResScale / srcW, clampedResScale / srcH);
@@ -409,10 +492,10 @@ public enum ShaderSource {
             rgb *= exp2(highlights * hiMask * 1.15f);
         }
 
-        // Contrast around 0.18 middle gray (HDR-safe filmic S-curve)
+        // Contrast around 0.18 middle gray (HDR-safe & wide-gamut-preserving filmic S-curve)
         float contrast = u.basic0.y;
         if (abs(contrast) > 1e-4f) {
-            rgb = max(rgb, 0.0f);
+            float3 gamutFloor = min(rgb, float3(0.0f));
             float cLuma = max(dot(rgb, float3(0.2126f, 0.7152f, 0.0722f)), 1e-5f);
             float t = cLuma / (cLuma + 0.18f);
             float k = exp2(contrast * 0.75f);
@@ -420,10 +503,12 @@ public enum ShaderSource {
                 ? (0.5f * pow(2.0f * t, k))
                 : (1.0f - 0.5f * pow(2.0f * (1.0f - t), k));
             float newLuma = 0.18f * tC / max(1.0f - tC, 1e-4f);
-            rgb *= (newLuma / cLuma);
+            float lumaScale = newLuma / cLuma;
+            rgb *= lumaScale;
             // Gentle filmic chroma coupling without neon oversaturation
             float cSat = 1.0f + contrast * 0.10f;
-            rgb = max(float3(newLuma) + (rgb - float3(newLuma)) * cSat, 0.0f);
+            float3 minAllowed = min(gamutFloor * lumaScale * max(cSat, 1.0f), float3(0.0f));
+            rgb = max(float3(newLuma) + (rgb - float3(newLuma)) * cSat, minAllowed);
         }
 
         // Hue-preserving HDR highlight shoulder (leaves 0..0.92 linear whites untouched)
@@ -434,24 +519,25 @@ public enum ShaderSource {
             rgb *= (rolled / maxRGB);
         }
 
-        // Saturation in linear space (soft-shoulder gamut-aware)
+        // Saturation in linear space (soft-shoulder gamut-aware, preserving true wide-gamut RAW colors)
         float sat = 1.0f + u.basic1.x;
         if (abs(u.basic1.x) > 1e-4f) {
+            float3 gamutFloor = min(rgb, float3(0.0f));
+            float minCh = min(rgb.r, min(rgb.g, rgb.b));
             float lumaSat = dot(rgb, float3(0.2126f, 0.7152f, 0.0722f));
             float effSat = sat;
             if (sat > 1.0f) {
                 float maxCh = max(rgb.r, max(rgb.g, rgb.b));
-                float minCh = min(rgb.r, min(rgb.g, rgb.b));
-                float curSat = (maxCh > 1e-4f) ? (maxCh - minCh) / maxCh : 0.0f;
+                float curSat = (maxCh > 1e-4f) ? clamp((maxCh - max(minCh, 0.0f)) / maxCh, 0.0f, 1.0f) : 0.0f;
                 effSat = 1.0f + (sat - 1.0f) * (1.0f - 0.55f * curSat * curSat);
             }
             float3 boosted = float3(lumaSat) + (rgb - float3(lumaSat)) * effSat;
             float minB = min(boosted.r, min(boosted.g, boosted.b));
-            if (minB < 0.0f && lumaSat > 1e-5f) {
+            if (minCh >= 0.0f && minB < 0.0f && lumaSat > 1e-5f) {
                 float safeScale = lumaSat / max(lumaSat - minB, 1e-5f);
                 boosted = float3(lumaSat) + (boosted - float3(lumaSat)) * safeScale;
             }
-            rgb = max(boosted, 0.0f);
+            rgb = max(boosted, max(gamutFloor * 1.15f, float3(-0.5f)));
         }
 
         // Optical Lens Vignette in linear space (diagonal-normalized cos^4 falloff)
@@ -483,66 +569,78 @@ public enum ShaderSource {
                 float dither = 1.0f + (hash21(float2(gid) + float2(lSeed * 0.13f, lSeed * 0.29f)) - 0.5f) * 0.016f;
                 leakAdded = max(leakAdded * dither, float3(0.0f));
 
-                // Three-layer emulsion exposure (E_total = E_scene + E_leak) + per-channel D-logE shoulder:
-                // Because T_r >> T_g >> T_b for base-side leaks, R saturates first (deep crimson/red),
-                // then G catches up (fiery orange -> amber-gold), then B catches up (incandescent white).
-                // Blends smoothly from identity as leakAdded -> 0 so non-leaked regions remain untouched.
-                float3 baseLin = max(rgb, float3(0.0f));
-                float3 E = baseLin + leakAdded;
-                float knee = 0.52f;
+                // Three-layer emulsion exposure (E_total = S^-1(baseLin) + E_leak) + per-channel D-logE shoulder:
+                // Inverting the shoulder on baseLin first guarantees exact C^inf identity at leakAdded = 0
+                // and strictly monotonic warming even on bright clouds/highlights (>0.65) with zero dead zone.
+                float3 gamutNeg = min(rgb, float3(0.0f)) * exp(-peakLeak * 2.5f);
+                float3 baseLin = clamp(rgb, 0.0f, 0.996f);
+                float knee = clamp(u.optics0.w, 0.25f, 0.85f);
                 float span = 1.0f - knee;
+                float3 hiExcess = max(baseLin - knee, float3(0.0f));
+                float3 eScene = min(baseLin, float3(knee)) + (span * hiExcess) / max(float3(1.0f) - baseLin, float3(0.004f));
+                float3 E = eScene + leakAdded;
                 float3 excess = max(E - knee, float3(0.0f));
                 float3 rolled = min(E, float3(knee)) + span * (excess / (excess + span));
-                float blend = clamp(peakLeak * 3.5f, 0.0f, 1.0f);
-                rgb = clamp(max(baseLin, mix(E, rolled, blend)), 0.0f, 1.0f);
+                rgb = gamutNeg + clamp(rolled, 0.0f, 1.0f);
             }
         }
 
-        // 3. Perceptual Space (sRGB) for Curves & Split Toning
-        float3 srgb = clamp(linearToSRGB(rgb), 0.0f, 1.0f);
+        // 3. Perceptual Space (Extended sRGB preserves Display P3 / Adobe RGB wide-gamut excursions)
+        float3 srgbFull = clamp(linearToSRGB(rgb), -0.5f, 1.25f);
+        float3 srgbClamped = clamp(srgbFull, 0.0f, 1.0f);
+        float3 gamutDelta = srgbFull - srgbClamped;
 
-        // Curves (1D LUT: R, G, B, Master with half-texel center alignment)
-        float mR = curveTex.sample(linearSampler, (clamp(srgb.r, 0.0f, 1.0f) * 1023.0f + 0.5f) / 1024.0f).a;
-        float mG = curveTex.sample(linearSampler, (clamp(srgb.g, 0.0f, 1.0f) * 1023.0f + 0.5f) / 1024.0f).a;
-        float mB = curveTex.sample(linearSampler, (clamp(srgb.b, 0.0f, 1.0f) * 1023.0f + 0.5f) / 1024.0f).a;
-        srgb = float3(
+        // Curves (1D LUT: R, G, B, Master with half-texel center alignment + linear gamut continuation)
+        float mR = curveTex.sample(linearSampler, (srgbClamped.r * 1023.0f + 0.5f) / 1024.0f).a;
+        float mG = curveTex.sample(linearSampler, (srgbClamped.g * 1023.0f + 0.5f) / 1024.0f).a;
+        float mB = curveTex.sample(linearSampler, (srgbClamped.b * 1023.0f + 0.5f) / 1024.0f).a;
+        float3 curvedRGB = float3(
             curveTex.sample(linearSampler, (clamp(mR, 0.0f, 1.0f) * 1023.0f + 0.5f) / 1024.0f).r,
             curveTex.sample(linearSampler, (clamp(mG, 0.0f, 1.0f) * 1023.0f + 0.5f) / 1024.0f).g,
             curveTex.sample(linearSampler, (clamp(mB, 0.0f, 1.0f) * 1023.0f + 0.5f) / 1024.0f).b
         );
+        float3 srgb = curvedRGB + gamutDelta;
 
         // 4. Film 3D LUT with Tetrahedral Interpolation
-        float hasLUT = u.lutMin.w;
+        float lutMode = u.lutMin.w;
+        bool isBWLUT = lutMode > 1.5f;
         float lutIntensity = u.split1.y;
-        if (hasLUT > 0.5f && lutIntensity > 1e-4f) {
+        if (lutMode > 0.5f && lutIntensity > 1e-4f) {
             int inputSpace = int(round(u.split1.w));
-            float3 lutIn = srgb;
+            float3 srgbIn = clamp(srgb, 0.0f, 1.0f);
+            float3 preLUTDelta = srgb - srgbIn;
+            float3 lutIn = srgbIn;
             if (inputSpace == 1) {
                 // Rec.709
-                lutIn = linearToRec709(srgbToLinear(srgb));
+                lutIn = linearToRec709(srgbToLinear(srgbIn));
             } else if (inputSpace == 2) {
                 // Cineon Log
-                lutIn = linearToCineonLog(srgbToLinear(srgb));
+                lutIn = linearToCineonLog(srgbToLinear(srgbIn));
             } else if (inputSpace == 3) {
                 // Linear
-                lutIn = srgbToLinear(srgb);
+                lutIn = srgbToLinear(srgbIn);
             }
 
-            float3 lutOut = sampleLUTTetrahedral(
+            float3 lutOut = clamp(sampleLUTTetrahedral(
                 lutTex,
                 lutIn,
                 u.split1.z,
                 u.lutMin.xyz,
                 u.lutMax.xyz
-            );
-            srgb = mix(srgb, clamp(lutOut, 0.0f, 1.0f), lutIntensity);
+            ), 0.0f, 1.0f);
+            if (isBWLUT) {
+                srgb = lutOut;
+            } else {
+                srgb = mix(srgb, lutOut + preLUTDelta * 0.75f, lutIntensity);
+            }
         }
 
         // Split Toning (applied after Film LUT so B&W stocks can be toned & color LUTs don't shift hue)
         float shSat = u.split0.y;
         float hiSat = u.split0.w;
         if (shSat > 1e-4f || hiSat > 1e-4f) {
-            float pLuma = dot(srgb, float3(0.2126f, 0.7152f, 0.0722f));
+            float3 stClamped = clamp(srgb, 0.0f, 1.0f);
+            float pLuma = dot(stClamped, float3(0.2126f, 0.7152f, 0.0722f));
             float pivot = clamp(0.5f + u.split1.x * 0.35f, 0.1f, 0.9f);
             float shWeight = clamp((pivot - pLuma) / pivot, 0.0f, 1.0f);
             float hiWeight = clamp((pLuma - pivot) / (1.0f - pivot), 0.0f, 1.0f);
@@ -554,75 +652,47 @@ public enum ShaderSource {
             shColor -= dot(shColor, float3(0.2126f, 0.7152f, 0.0722f));
             hiColor -= dot(hiColor, float3(0.2126f, 0.7152f, 0.0722f));
 
-            srgb += shColor * (shSat * 0.42f * shWeight * shWeight * blackGuard);
-            srgb += hiColor * (hiSat * 0.42f * hiWeight * hiWeight * whiteGuard);
-            srgb = clamp(srgb, 0.0f, 1.0f);
+            float3 stDelta = shColor * (shSat * 0.42f * shWeight * shWeight * blackGuard)
+                           + hiColor * (hiSat * 0.42f * hiWeight * hiWeight * whiteGuard);
+            float3 minFloor = min(srgb, float3(0.0f));
+            float3 maxCeil = max(srgb, float3(1.0f));
+            srgb = clamp(srgb + stDelta, minFloor, maxCeil);
         }
 
         // Film Fade / Matte Black (luminance-unified toe lift without shadow color cast)
         float fade = u.optics0.x;
         if (fade > 1e-4f) {
-            float fLuma = dot(srgb, float3(0.2126f, 0.7152f, 0.0722f));
+            float fLuma = clamp(dot(srgb, float3(0.2126f, 0.7152f, 0.0722f)), 0.0f, 1.0f);
             float lift = fade * 0.14f;
             float toe = max(1.0f - fLuma / 0.48f, 0.0f);
             float toe2 = toe * toe;
             float3 matteRGB = mix(srgb, float3(fLuma), fade * toe2 * 0.28f);
-            srgb = clamp(matteRGB + float3(lift * toe2), 0.0f, 1.0f);
+            float3 minFloor = min(srgb, float3(0.0f));
+            float3 maxCeil = max(srgb, float3(1.0f));
+            srgb = clamp(matteRGB + float3(lift * toe2), minFloor, maxCeil);
         }
 
-        // 5. Resolution-Independent Physical Silver Halide Grain (Kodak PGI / NPS / Crowded Emulsions)
-        float grainIntensity = u.grain0.x;
-        if (grainIntensity > 1e-4f) {
-            float grainSize = max(u.grain0.y, 0.25f);
-            float grainRoughness = u.grain0.z;
-            float grainChroma = u.grain0.w;
-
-            float longEdge = max(float(outW), float(outH));
-            // 35mm silver halide crystal scale normalized to output long edge
-            float2 grainCoord = (float2(gid) / longEdge) * (2200.0f / grainSize);
-
-            float gLuma = filmNoise(grainCoord, grainRoughness);
-
-            float3 chromaDelta = float3(0.0f);
-            if (grainChroma > 0.001f) {
-                if (u.grainPhysics.x > 0.5f) {
-                    // Multi-Layer Dye Cloud NPS: G finest (1.08x), R medium (0.94x), B coarsest (0.72x)
-                    float nG = filmNoise(grainCoord * 1.08f + float2(5.3f, 11.7f), grainRoughness);
-                    float nR = filmNoise(grainCoord * 0.94f + float2(19.7f, 7.3f), grainRoughness * 0.80f);
-                    float nB = filmNoise(grainCoord * 0.72f + float2(41.1f, 23.9f), grainRoughness * 0.55f);
-                    chromaDelta = float3(nR - gLuma, nG - gLuma, nB - gLuma) * grainChroma;
-                } else {
-                    float2 chromaCoord = grainCoord * 0.70f;
-                    float cWarmCool = filmNoise(chromaCoord + float2(19.7f, 7.3f), grainRoughness * 0.5f);
-                    float cGreenMag = filmNoise(chromaCoord + float2(41.1f, 23.9f), grainRoughness * 0.5f);
-                    chromaDelta = float3(
-                        0.70f * cWarmCool - 0.35f * cGreenMag,
-                        0.60f * cGreenMag,
-                        -0.70f * cWarmCool - 0.35f * cGreenMag
-                    ) * (grainChroma * 0.55f);
-                }
-            }
-
-            float pLuma = dot(srgb, float3(0.2126f, 0.7152f, 0.0722f));
-            float densityResponse;
-            if (u.grainPhysics.y > 0.5f) {
-                // Crowded Emulsions: peaks in upper shadows/midtones, compacts in highlights
-                densityResponse = smoothstep(0.0f, 0.22f, pLuma) * pow(clamp(1.0f - pLuma, 0.0f, 1.0f), 1.45f) * 2.15f;
-            } else {
-                densityResponse = pow(clamp(4.0f * pLuma * (1.0f - pLuma), 0.0f, 1.0f), 0.85f) * (1.15f - 0.35f * pLuma);
-            }
-
-            // Exposure / Push Coupling: pushing exposure or lifting shadows amplifies shadow grain
-            float pushBoost = 1.0f;
-            if (u.grainPhysics.w > 0.5f) {
-                pushBoost += (max(0.0f, u.basic0.x) * 0.22f + max(0.0f, u.basic0.w) * 0.35f) * pow(clamp(1.0f - pLuma, 0.0f, 1.0f), 2.0f);
-            }
-
-            float3 softLightWeight = 0.35f + 1.30f * (1.0f - abs(2.0f * srgb - 1.0f));
-            float3 grainDelta = (float3(gLuma) + chromaDelta) * softLightWeight * (grainIntensity * 0.135f * densityResponse * pushBoost);
-            srgb = clamp(srgb + grainDelta, 0.0f, 1.0f);
+        // 5. Inline Silver Halide Grain when no optical post-passes follow
+        // (when De-sharpen / Clarity / Black Mist / Halation are active, grain runs post-optics via film_grain_apply)
+        if (u.optics0.z > 0.5f) {
+            srgb = applySilverHalideGrain(srgb, gid, outW, outH, u);
         }
 
+        dstTex.write(float4(srgb, 1.0f), gid);
+    }
+
+    kernel void film_grain_apply(
+        texture2d<float, access::read> baseTex [[texture(0)]],
+        texture2d<float, access::write> dstTex [[texture(1)]],
+        constant ProcessUniforms& u [[buffer(0)]],
+        uint2 gid [[thread_position_in_grid]]
+    ) {
+        uint outW = uint(u.dimensions.z);
+        uint outH = uint(u.dimensions.w);
+        if (gid.x >= outW || gid.y >= outH) return;
+
+        float3 srgb = baseTex.read(gid).rgb;
+        srgb = applySilverHalideGrain(srgb, gid, outW, outH, u);
         dstTex.write(float4(srgb, 1.0f), gid);
     }
 
@@ -639,32 +709,42 @@ public enum ShaderSource {
         if (gid.x >= w || gid.y >= h) return;
 
         constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
-        float2 uv = (float2(gid) + 0.5f) / float2(w, h);
-        float3 rgb = srcTex.sample(s, uv).rgb;
-        float luma = dot(rgb, float3(0.2126f, 0.7152f, 0.0722f));
         int mode = int(round(params.w));
-        if (mode == 3 || mode == 4) {
-            // Broad, smooth Black Mist optical veil (no hard threshold edge)
-            float veil = smoothstep(0.28f, 0.98f, luma) * pow(clamp(luma, 0.0f, 1.0f), 1.25f);
-            float3 mistTint = (mode == 4) ? float3(luma) : rgb;
-            haloTex.write(float4(veil * mistTint, 1.0f), gid);
-            return;
-        }
         float thresh = clamp(params.x, 0.0f, 0.99f);
-        float excess = smoothstep(thresh, min(1.0f, thresh + 0.18f), luma);
+        float hiEdge = min(1.0f, thresh + 0.18f);
 
-        float3 tint;
-        if (mode == 2) {
-            // Monochrome silver-white halo for B&W film
-            tint = float3(luma);
-        } else if (mode == 1) {
-            // Source-colored optical bloom
-            tint = rgb;
-        } else {
-            // Classic red-orange film base reflection with subtle source-color fidelity
-            tint = mix(rgb, float3(1.0f, 0.26f, 0.06f), 0.78f);
+        // Area-integrating multi-tap prefilter so 45MP->512px (16x) never drops thin 1-2px specular highlights
+        float ratio = max(float(srcTex.get_width()) / float(w), float(srcTex.get_height()) / float(h));
+        int gridN = clamp(int(ceil(ratio * 0.5f)), 1, 8);
+        float2 cellSize = float2(1.0f / float(w), 1.0f / float(h));
+        float2 uvBase = float2(gid) * cellSize;
+        float3 accHalo = float3(0.0f);
+
+        for (int sy = 0; sy < gridN; sy++) {
+            float v = uvBase.y + ((float(sy) + 0.5f) / float(gridN)) * cellSize.y;
+            for (int sx = 0; sx < gridN; sx++) {
+                float uCoord = uvBase.x + ((float(sx) + 0.5f) / float(gridN)) * cellSize.x;
+                float3 rgb = clamp(srcTex.sample(s, float2(uCoord, v)).rgb, 0.0f, 1.0f);
+                float luma = dot(rgb, float3(0.2126f, 0.7152f, 0.0722f));
+                if (mode == 3 || mode == 4) {
+                    float veil = smoothstep(0.28f, 0.98f, luma) * pow(clamp(luma, 0.0f, 1.0f), 1.25f);
+                    float3 mistTint = (mode == 4) ? float3(luma) : rgb;
+                    accHalo += veil * mistTint;
+                } else {
+                    float excess = smoothstep(thresh, hiEdge, luma);
+                    float3 tint;
+                    if (mode == 2) {
+                        tint = float3(luma);
+                    } else if (mode == 1) {
+                        tint = rgb;
+                    } else {
+                        tint = mix(rgb, float3(1.0f, 0.26f, 0.06f), 0.78f);
+                    }
+                    accHalo += excess * tint;
+                }
+            }
         }
-        haloTex.write(float4(excess * tint, 1.0f), gid);
+        haloTex.write(float4(accHalo / float(gridN * gridN), 1.0f), gid);
     }
 
     kernel void halation_blur(
@@ -706,10 +786,11 @@ public enum ShaderSource {
         constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
         float2 uv = (float2(gid) + 0.5f) / float2(w, h);
         float3 base = baseTex.read(gid).rgb;
-        float3 halo = haloTex.sample(s, uv).rgb * params.x;
-        // Soft screen blend for organic highlight glow
-        float3 out = 1.0f - (1.0f - clamp(base, 0.0f, 1.0f)) * (1.0f - clamp(halo, 0.0f, 1.0f));
-        dstTex.write(float4(out, 1.0f), gid);
+        float3 halo = clamp(haloTex.sample(s, uv).rgb * params.x, 0.0f, 1.0f);
+        // Soft screen blend preserving extended-gamut negative excursions when halo -> 0
+        float3 baseUpper = min(base, float3(1.0f));
+        float3 out = 1.0f - (1.0f - baseUpper) * (1.0f - halo) + max(base - 1.0f, float3(0.0f)) * (1.0f - halo);
+        dstTex.write(float4(clamp(out, -0.5f, 1.25f), 1.0f), gid);
     }
 
     // MARK: - Guided Filter Clarity Kernels
@@ -725,10 +806,25 @@ public enum ShaderSource {
         if (gid.x >= w || gid.y >= h) return;
 
         constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
-        float2 uv = (float2(gid) + 0.5f) / float2(w, h);
-        float3 rgb = clamp(srcTex.sample(s, uv).rgb, 0.0f, 1.0f);
-        float luma = dot(rgb, float3(0.2126f, 0.7152f, 0.0722f));
-        dstTex.write(float4(luma, luma * luma, 0.0f, 1.0f), gid);
+        float ratio = max(float(srcTex.get_width()) / float(w), float(srcTex.get_height()) / float(h));
+        int gridN = clamp(int(ceil(ratio * 0.5f)), 1, 8);
+        float2 cellSize = float2(1.0f / float(w), 1.0f / float(h));
+        float2 uvBase = float2(gid) * cellSize;
+
+        float sumI = 0.0f;
+        float sumII = 0.0f;
+        for (int sy = 0; sy < gridN; sy++) {
+            float v = uvBase.y + ((float(sy) + 0.5f) / float(gridN)) * cellSize.y;
+            for (int sx = 0; sx < gridN; sx++) {
+                float uCoord = uvBase.x + ((float(sx) + 0.5f) / float(gridN)) * cellSize.x;
+                float3 rgb = clamp(srcTex.sample(s, float2(uCoord, v)).rgb, 0.0f, 1.0f);
+                float luma = dot(rgb, float3(0.2126f, 0.7152f, 0.0722f));
+                sumI += luma;
+                sumII += luma * luma;
+            }
+        }
+        float invCount = 1.0f / float(gridN * gridN);
+        dstTex.write(float4(sumI * invCount, sumII * invCount, 0.0f, 1.0f), gid);
     }
 
     kernel void clarity_ab(
@@ -769,7 +865,9 @@ public enum ShaderSource {
         float2 texel = float2(1.0f / float(w), 1.0f / float(h));
         float2 uv = (float2(gid) + 0.5f) * texel;
 
-        float3 baseRGB = clamp(baseTex.sample(s, uv).rgb, 0.0f, 1.0f);
+        float3 rawBaseRGB = baseTex.sample(s, uv).rgb;
+        float3 baseRGB = clamp(rawBaseRGB, 0.0f, 1.0f);
+        float3 gamutDelta = rawBaseRGB - baseRGB;
         const float3 lumaW = float3(0.2126f, 0.7152f, 0.0722f);
         float I = dot(baseRGB, lumaW);
 
@@ -779,8 +877,9 @@ public enum ShaderSource {
 
         float lumaDelta;
         if (clarity > 0.0f) {
-            // Positive clarity: band-pass out 1px film grain & sensor noise while punching 5-30px mid-frequency texture
-            float2 off = texel * 0.75f;
+            // Positive clarity: band-pass out sensor micro-noise (resolution-normalized) while punching mid-frequency texture
+            float resNorm = clamp(max(float(w), float(h)) / 2048.0f, 1.0f, 2.5f);
+            float2 off = texel * (0.75f * resNorm);
             float n1 = dot(clamp(baseTex.sample(s, uv + float2( off.x,  off.y)).rgb, 0.0f, 1.0f), lumaW);
             float n2 = dot(clamp(baseTex.sample(s, uv + float2(-off.x,  off.y)).rgb, 0.0f, 1.0f), lumaW);
             float n3 = dot(clamp(baseTex.sample(s, uv + float2( off.x, -off.y)).rgb, 0.0f, 1.0f), lumaW);
@@ -811,8 +910,9 @@ public enum ShaderSource {
             // Subtle dreamy chroma softening on smoothed midtones
             float chromaSoft = (-clarity) * midMask * 0.14f;
             outRGB = mix(outRGB, float3(newLuma), chromaSoft);
+            gamutDelta *= (1.0f - chromaSoft);
         }
-        dstTex.write(float4(clamp(outRGB, 0.0f, 1.0f), 1.0f), gid);
+        dstTex.write(float4(clamp(outRGB + gamutDelta, -0.5f, 1.25f), 1.0f), gid);
     }
 
     // MARK: - Blind Develop (One-of-One Analog Imperfections)
@@ -844,6 +944,10 @@ public enum ShaderSource {
         uint state = v * 747796405u + 2891336453u;
         uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
         return (word >> 22u) ^ word;
+    }
+
+    inline float scratchRand(uint sSeed, uint salt) {
+        return float(pcg32(sSeed ^ (salt * 1664525u + 1013904223u)) & 0x00FFFFFFu) / 16777216.0f;
     }
 
     inline float2 gradVec2(int2 ip, uint seed) {
@@ -891,6 +995,19 @@ public enum ShaderSource {
             amp *= 0.48f;
         }
         return clamp(0.5f + 0.72f * sum, 0.0f, 1.0f);
+    }
+
+    // High-contrast 1D FBM returning full [0, 1] dynamic range for intermittent physical contact pressure
+    inline float scratchFBM1D(float x, uint seed) {
+        float sum = 0.0f;
+        float amp = 0.56f;
+        float q = x;
+        for (int i = 0; i < 4; i++) {
+            sum += gradNoise2D(float2(q, 0.41f * float(i + 1)), seed + uint(i) * 733u) * amp;
+            q = q * 2.11f + 13.7f;
+            amp *= 0.48f;
+        }
+        return clamp(0.50f + 1.72f * sum, 0.0f, 1.0f);
     }
 
     inline constant LightLeakSourceGPU& getLightLeakSource(constant LightLeakFieldGPU& lf, int idx) {
@@ -1040,15 +1157,18 @@ public enum ShaderSource {
             float nearestHoleU = (holeIdx * holePitch - stripU); // signed delta in u-units
             float dx = nearestHoleU * aspect;
 
-            // Each sprocket hole is ~1.98mm wide (~0.082 frame heights); light spreads into scalloped arcs
-            float halfHole = 0.042f + distV * (0.18f + 0.35f * fan);
-            float holeMask = exp(-pow(max(0.0f, abs(dx) - 0.022f) / max(halfHole, 0.015f), 2.1f));
-            // Smooth continuous rail leakage underneath the scalloped sprocket peaks
+            // Each sprocket hole is ~1.98mm wide (~0.082 frame heights); per-hole PCG variation avoids uniform barcode teeth
+            uint hHash = pcg32(uint(int(holeIdx) + 4096) ^ (seed * 7919u + 17u));
+            float holeRand = float(hHash & 0xFFFFu) / 65535.0f;
+            float holeAmp = 0.25f + 0.75f * pow(holeRand, 1.25f);
+            float halfHole = 0.044f + distV * (0.22f + 0.38f * fan);
+            float holeMask = exp(-pow(max(0.0f, abs(dx) - 0.020f) / max(halfHole, 0.015f), 2.0f)) * holeAmp;
+            // Localized rail envelope underneath the scalloped sprocket peaks
             float macroGap = gradFBM1D(clampedU * aspect * gapFreq, seed + 503u);
             float macroOpen = pow(max(0.0f, macroGap - gapThresh) / max(1.0f - gapThresh, 0.15f), gapSharp);
-            float depthDecay = exp(-distV / max(lambda * (0.75f + 0.65f * holeMask), 0.015f));
+            float depthDecay = exp(-distV / max(lambda * (0.65f + 0.75f * holeMask), 0.015f));
             float tex = mix(1.0f, 0.78f + 0.40f * (0.5f + 0.5f * gradFBM2D(P * 4.5f, seed + 547u)), flicker);
-            energy = (0.20f + 0.80f * holeMask) * (0.25f + 0.75f * macroOpen) * depthDecay * segEnv * tex;
+            energy = (0.08f + 0.92f * holeMask) * (0.10f + 0.90f * macroOpen) * depthDecay * segEnv * tex;
         } else {
             // LoadingFog (4): roll-end fog fixed to the film strip (leader exposed during loading)
             float s0 = src.p0.x;
@@ -1167,7 +1287,8 @@ public enum ShaderSource {
         float decay = max(lf.h2.w, 0.0f);
         float stepSpan = (smearLen / uvSpan) * dirSign;
 
-        const int taps = 20;
+        float pxSpan = abs(stepSpan) * float(w);
+        int taps = clamp(int(ceil(pxSpan * 0.5f)) + 8, 16, 64);
         float3 acc = float3(0.0f);
         float wSum = 0.0f;
         for (int i = 0; i < taps; i++) {
@@ -1215,8 +1336,11 @@ public enum ShaderSource {
 
         float3 rgb = baseTex.read(gid).rgb;
         float2 uv = (float2(gid) + 0.5f) / float2(w, h);
-        float aspect = float(w) / max(float(h), 1.0f);
-        float2 pAspect = float2(uv.x * aspect, uv.y);
+        // Short-edge normalization ensures identical 35mm physical scale & density across landscape and portrait
+        float shortEdge = max(float(min(w, h)), 1.0f);
+        float2 scaleVec = float2(float(w) / shortEdge, float(h) / shortEdge);
+        float2 pAspect = uv * scaleVec;
+        float pxSize = 1.0f / shortEdge;
         float seed = b.meta.x;
         bool isBW = b.meta.w > 0.5f;
 
@@ -1239,7 +1363,7 @@ public enum ShaderSource {
                 // Off-center bath falloff
                 float cx = mix(0.15f, 0.85f, hash21(float2(seed, 3.3f)));
                 float cy = mix(0.15f, 0.85f, hash21(float2(seed, 7.7f)));
-                float d = length((uv - float2(cx, cy)) * float2(aspect, 1.0f));
+                float d = length((uv - float2(cx, cy)) * scaleVec);
                 wave = (0.45f - d) * 1.4f + valueNoise(uv * freq * 0.8f + seed * 0.11f) * 0.35f;
             } else {
                 // Cloud mottling (multi-octave rotated density clouds)
@@ -1249,14 +1373,15 @@ public enum ShaderSource {
                 ) * freq + float2(hash21(float2(seed, 1.7f)) * 13.0f, hash21(float2(seed, 9.3f)) * 17.0f);
                 wave = valueNoise(waveCoord) * 0.7f + valueNoise(waveCoord * 2.1f + 5.3f) * 0.3f;
             }
-            rgb = clamp(rgb * (1.0f + wave * unevenStrength), 0.0f, 1.0f);
+            rgb = rgb * (1.0f + wave * unevenStrength);
         }
 
-        // 2. Microscopic Film Dust Specks (pinpoints & 2-3 sub-grain micro-clusters)
+        // 2. Microscopic Film Dust Specks (pinpoints & 2-3 sub-grain micro-clusters, Nyquist AA floor)
         int dustCount = int(round(b.misc.x));
         float dustScale = b.leak1.z;
         float dustOpacity = b.leak1.w;
         float dustBrightRatio = b.leakColor2.w;
+        float dustAAFloor = pxSize * 0.65f;
         for (int i = 0; i < dustCount; i++) {
             float fi = float(i) + 1.0f;
             float cx = mix(0.01f, 0.99f, hash21(float2(seed * 0.31f + fi * 13.7f, fi * 3.1f)));
@@ -1266,7 +1391,7 @@ public enum ShaderSource {
             int subCount = (hash21(float2(seed * 0.23f, fi * 29.1f)) < 0.45f) ? 3 : 1;
 
             float speck = 0.0f;
-            float2 centerAspect = float2(cx * aspect, cy);
+            float2 centerAspect = float2(cx, cy) * scaleVec;
             for (int sub = 0; sub < subCount; sub++) {
                 float fs = float(sub) + 1.0f;
                 float2 subOffset = float2(0.0f);
@@ -1285,31 +1410,35 @@ public enum ShaderSource {
                 float sa = sin(angle);
                 float2 dr = float2(d.x * ca - d.y * sa, (d.x * sa + d.y * ca) / elong);
                 float dist = length(dr);
-                float sMask = 1.0f - smoothstep(subRad * 0.35f, subRad, dist);
+                float effSubRad = max(subRad, dustAAFloor);
+                float energyScale = pow(clamp(subRad / max(effSubRad, 1e-6f), 0.25f, 1.0f), 1.25f);
+                float sMask = (1.0f - smoothstep(effSubRad * 0.30f, effSubRad, dist)) * energyScale;
                 speck = max(speck, sMask);
             }
 
             if (speck > 0.001f) {
                 float op = speck * dustOpacity;
                 if (isBright) {
-                    rgb = mix(rgb, float3(0.94f, 0.93f, 0.90f), op * 0.78f);
+                    float3 dustTint = isBW ? float3(0.93f) : float3(0.94f, 0.93f, 0.90f);
+                    rgb = mix(rgb, dustTint, op * 0.78f);
                 } else {
                     rgb = rgb * (1.0f - op * 0.75f);
                 }
             }
         }
 
-        // 4. Diverse Organic Micro Fibers (4 morphologies, tapered tips, optical core + defocus halo)
+        // 4. Diverse Organic Micro Fibers (4 morphologies, tapered tips, Nyquist AA core + defocus halo)
         int fiberCount = int(round(b.misc.y));
         float fiberLengthScale = b.uneven0.w;
         float fiberOpacity = b.misc.z;
+        float fiberAAFloor = pxSize * 0.55f;
         for (int i = 0; i < fiberCount; i++) {
             float fi = float(i) + 101.0f;
             int style = int(floor(hash21(float2(seed * 0.17f + fi * 3.1f, fi * 13.7f)) * 4.0f)) & 3;
 
             float sx = mix(0.02f, 0.98f, hash21(float2(seed * 0.41f + fi * 11.3f, fi * 5.7f)));
             float sy = mix(0.02f, 0.98f, hash21(float2(fi * 9.1f, seed * 0.53f + fi * 17.9f)));
-            float2 p0 = float2(sx * aspect, sy);
+            float2 p0 = float2(sx, sy) * scaleVec;
 
             float dirAngle = hash21(float2(fi * 4.7f, seed * 0.71f)) * 6.28318f;
             float2 dirVec = float2(cos(dirAngle), sin(dirAngle));
@@ -1362,7 +1491,7 @@ public enum ShaderSource {
             }
 
             // Tight AABB early rejection so >99% of pixels skip curve evaluation
-            float pad = 0.005f + crimpAmp;
+            float pad = max(0.005f, pxSize * 3.5f) + crimpAmp;
             float2 minB = min(min(p0, p1), min(p2, p3)) - pad;
             float2 maxB = max(max(p0, p1), max(p2, p3)) + pad;
             if (pAspect.x < minB.x || pAspect.x > maxB.x || pAspect.y < minB.y || pAspect.y > maxB.y) {
@@ -1395,11 +1524,13 @@ public enum ShaderSource {
             float focusMod = mix(0.70f, 1.45f, clamp(0.5f + 0.5f * valueNoise(float2(bestT * 4.5f + fi * 2.1f, seed * 0.63f)), 0.0f, 1.0f));
 
             float coreW = baseWidth * mix(0.45f, 1.0f, tipTaper) * widthVar;
-            float haloW = coreW * (2.6f * focusMod);
+            float effCoreW = max(coreW, fiberAAFloor);
+            float fiberWidthEnergy = clamp(coreW / max(effCoreW, 1e-6f), 0.32f, 1.0f);
+            float haloW = max(coreW * (2.6f * focusMod), effCoreW * 1.9f);
 
-            float coreMask = 1.0f - smoothstep(coreW * 0.30f, coreW * 1.15f, minDist);
-            float haloMask = (1.0f - smoothstep(coreW * 0.40f, haloW, minDist)) * 0.34f;
-            float strandProfile = clamp(coreMask * 0.88f + haloMask, 0.0f, 1.0f);
+            float coreMask = 1.0f - smoothstep(effCoreW * 0.28f, effCoreW * 1.15f, minDist);
+            float haloMask = (1.0f - smoothstep(effCoreW * 0.38f, haloW, minDist)) * 0.34f;
+            float strandProfile = clamp(coreMask * 0.88f + haloMask, 0.0f, 1.0f) * fiberWidthEnergy;
 
             // Subtle micro-grain texture so the fiber doesn't look vector-smooth when zoomed in
             float microBreakup = mix(0.84f, 1.08f, clamp(0.5f + 0.5f * valueNoise(pAspect * 420.0f + fi), 0.0f, 1.0f));
@@ -1416,32 +1547,303 @@ public enum ShaderSource {
             }
         }
 
-        // 5. Intermittent Film Transport Scratches
+        // 5. Physical Transport Grit Tracks & Human Handling Micro-Scratches
+        //    3 morphologies: (0) intermittent 35mm transport grit track with skip-and-catch gaps, snag burrs & companion striations;
+        //    (1) curved off-axis human handling / squeegee / tong micro-scratch with asymmetric hand pressure;
+        //    (2) localized sleeve / cutter hairline micro-abrasion cluster.
         int scratchCount = int(round(b.misc.w));
         float scratchInt = b.scratch0.x;
-        bool scratchHoriz = b.scratch0.y > 0.5f;
+        bool preferTransportAxis = b.scratch0.y > 0.5f;
         for (int i = 0; i < scratchCount; i++) {
-            float fi = float(i) + 201.0f;
-            float pos = mix(0.08f, 0.92f, hash21(float2(seed * 0.29f + fi, fi * 7.1f)));
-            float mainCoord = scratchHoriz ? uv.y : uv.x;
-            float runCoord = scratchHoriz ? uv.x : uv.y;
+            uint sSeed = pcg32(uint(max(seed, 1.0f)) * 747796405u + uint(i + 1) * 2891336453u + 918273u);
 
-            float segStart = mix(0.0f, 0.45f, hash21(float2(fi * 3.7f, seed * 0.41f)));
-            float segEnd = mix(segStart + 0.25f, 1.0f, hash21(float2(seed * 0.53f, fi * 9.3f)));
-            float segFade = smoothstep(segStart, segStart + 0.06f, runCoord) * (1.0f - smoothstep(segEnd - 0.06f, segEnd, runCoord));
+            float morphRoll = scratchRand(sSeed, 1u);
+            int morph = (morphRoll < 0.38f) ? 0 : ((morphRoll < 0.78f) ? 1 : 2);
 
-            float wobble = valueNoise(float2(runCoord * 14.0f, seed * 0.19f + fi)) * 0.0007f;
-            float dist = abs(mainCoord - (pos + wobble));
-            float scratchWidth = 0.00042f;
-            float mask = (1.0f - smoothstep(scratchWidth * 0.3f, scratchWidth, dist)) * scratchInt * segFade;
-            if (mask > 0.001f) {
-                bool brightScratch = hash21(float2(fi * 11.7f, seed * 0.61f)) > 0.35f;
-                float3 scCol = brightScratch ? float3(0.94f, 0.92f, 0.88f) : float3(0.06f, 0.06f, 0.06f);
-                rgb = mix(rgb, scCol, mask);
+            float2 pStart;
+            float2 dirVec;
+            float len;
+            float arcBend;
+            float hookBend = 0.0f;
+            bool hookAtEnd = scratchRand(sSeed, 14u) < 0.55f;
+            float sInflect;
+            float snagJog = 0.0f;
+            float snagPos1 = mix(0.14f, 0.46f, scratchRand(sSeed, 15u));
+            float snagPos2 = mix(0.54f, 0.88f, scratchRand(sSeed, 16u));
+            float tremorAmp;
+            float baseWidth;
+            int strandCount;
+            int pressureMode; // 0=skip-catch chatter, 1=dig-in & flick, 2=mid-wipe swell, 3=double-snag
+
+            if (morph == 0) {
+                // Morphology 0: Intermittent 35mm Film-Transport Grit Track (manual lever wind cadence)
+                bool alongX = preferTransportAxis ? (w >= h) : (w < h);
+                float baseAng = alongX ? 0.0f : 1.5707963f;
+                // Guide-rail clearance drift (±0.4°..2.4°) so it never aligns with a digital pixel row/column
+                float driftSign = (scratchRand(sSeed, 17u) < 0.5f) ? -1.0f : 1.0f;
+                float drift = driftSign * mix(0.007f, 0.042f, scratchRand(sSeed, 2u));
+                float ang = baseAng + drift;
+                dirVec = float2(cos(ang), sin(ang));
+
+                float axisSpan = alongX ? scaleVec.x : scaleVec.y;
+                float crossSpan = alongX ? scaleVec.y : scaleVec.x;
+                len = axisSpan * mix(0.30f, 0.94f, scratchRand(sSeed, 3u));
+                float startAlong = mix(-0.03f * axisSpan, max(0.02f, axisSpan - len + 0.03f * axisSpan), scratchRand(sSeed, 4u));
+                float crossPos = crossSpan * mix(0.08f, 0.92f, scratchRand(sSeed, 5u));
+                pStart = alongX ? float2(startAlong, crossPos) : float2(crossPos, startAlong);
+
+                arcBend = len * mix(-0.014f, 0.014f, scratchRand(sSeed, 6u));
+                sInflect = len * mix(-0.007f, 0.007f, scratchRand(sSeed, 7u));
+                // Lateral micro-jog when trapped grit hits a snag and pivots inside the cassette felt
+                snagJog = mix(-0.0022f, 0.0022f, scratchRand(sSeed, 18u));
+                tremorAmp = 0.0016f;
+                baseWidth = mix(0.00036f, 0.00070f, scratchRand(sSeed, 8u));
+                float strandRoll0 = scratchRand(sSeed, 9u);
+                strandCount = (strandRoll0 < 0.46f) ? 2 : ((strandRoll0 < 0.64f) ? 3 : 1);
+                pressureMode = 0;
+            } else if (morph == 1) {
+                // Morphology 1: Human Handling / Tong / Squeegee / Reel-Load Slip Micro-Scratch
+                len = mix(0.075f, 0.38f, pow(max(scratchRand(sSeed, 3u), 1e-5f), 0.80f));
+                // Off-axis human hand/wrist slip angle
+                float signAng = (scratchRand(sSeed, 2u) < 0.5f) ? -1.0f : 1.0f;
+                float baseAxis = (scratchRand(sSeed, 4u) < 0.55f) ? 0.0f : 1.5707963f;
+                float ang = baseAxis + signAng * mix(0.20f, 1.34f, scratchRand(sSeed, 5u));
+                dirVec = float2(cos(ang), sin(ang));
+
+                float2 center = float2(
+                    mix(0.10f, 0.90f, scratchRand(sSeed, 6u)) * scaleVec.x,
+                    mix(0.10f, 0.90f, scratchRand(sSeed, 7u)) * scaleVec.y
+                );
+                pStart = center - dirVec * (len * 0.5f);
+                arcBend = len * mix(-0.16f, 0.16f, scratchRand(sSeed, 8u));
+                // J-hook wrist pull-away flick at start or end of human slip
+                hookBend = len * mix(-0.11f, 0.11f, scratchRand(sSeed, 18u));
+                sInflect = len * mix(-0.036f, 0.036f, scratchRand(sSeed, 9u));
+                snagJog = len * mix(-0.011f, 0.011f, scratchRand(sSeed, 19u));
+                tremorAmp = len * 0.0095f;
+                baseWidth = mix(0.00034f, 0.00068f, scratchRand(sSeed, 10u));
+                strandCount = (scratchRand(sSeed, 11u) < 0.38f) ? 2 : 1;
+                float pm = scratchRand(sSeed, 12u);
+                pressureMode = (pm < 0.42f) ? 1 : ((pm < 0.74f) ? 2 : 3);
+            } else {
+                // Morphology 2: Sleeve / Film-Cutter / Reel-Lip Hairline Scuff Cluster (2..4 splayed hairlines)
+                len = mix(0.055f, 0.21f, scratchRand(sSeed, 3u));
+                float ang = scratchRand(sSeed, 2u) * 6.2831853f;
+                dirVec = float2(cos(ang), sin(ang));
+                float2 center = float2(
+                    mix(0.10f, 0.90f, scratchRand(sSeed, 4u)) * scaleVec.x,
+                    mix(0.10f, 0.90f, scratchRand(sSeed, 5u)) * scaleVec.y
+                );
+                pStart = center - dirVec * (len * 0.5f);
+                arcBend = len * mix(-0.09f, 0.09f, scratchRand(sSeed, 6u));
+                hookBend = len * mix(-0.05f, 0.05f, scratchRand(sSeed, 18u));
+                sInflect = 0.0f;
+                tremorAmp = len * 0.0075f;
+                baseWidth = mix(0.00026f, 0.00050f, scratchRand(sSeed, 7u));
+                strandCount = 2 + int(floor(scratchRand(sSeed, 8u) * 2.99f));
+                pressureMode = (scratchRand(sSeed, 9u) < 0.52f) ? 1 : 2;
+            }
+
+            float2 perpVec = float2(-dirVec.y, dirVec.x);
+            float2 pEnd = pStart + dirVec * len;
+
+            // Tight AABB early rejection (includes arc, J-hook, snag jog, splay & tremor margins)
+            float aabbPad = abs(arcBend) + abs(hookBend) + abs(sInflect) + abs(snagJog) + tremorAmp + max(0.018f, pxSize * 8.0f);
+            float2 minB = min(pStart, pEnd) - aabbPad;
+            float2 maxB = max(pStart, pEnd) + aabbPad;
+            if (pAspect.x < minB.x || pAspect.x > maxB.x || pAspect.y < minB.y || pAspect.y > maxB.y) {
+                continue;
+            }
+
+            float2 relBase = pAspect - pStart;
+            float uBase = dot(relBase, dirVec);
+            float vBase = dot(relBase, perpVec);
+            if (uBase < -aabbPad || uBase > len + aabbPad) {
+                continue;
+            }
+
+            // Determine emulsion scratch optical character (B&W stays strictly monochrome)
+            float colRoll = scratchRand(sSeed, 21u);
+            // 0 = refractive base glint + dark V-bevel, 1 = C-41 top dye-layer gouge (cyan or amber), 2 = dark emulsion groove
+            int optKind = isBW ? ((colRoll < 0.68f) ? 0 : 2) : ((colRoll < 0.50f) ? 0 : ((colRoll < 0.78f) ? 1 : 2));
+            bool cyanDyeScrape = scratchRand(sSeed, 22u) < 0.50f;
+            float bevelSide = (scratchRand(sSeed, 23u) < 0.5f) ? -1.0f : 1.0f;
+
+            // High-frequency gelatin tear grain along groove walls (prevents smooth Bezier vector look under 8x Loupe)
+            float tearNoise = clamp(
+                0.5f + 0.85f * gradNoise2D(pAspect * 580.0f + float2(float(i) * 11.3f, 4.7f), sSeed + 311u),
+                0.0f,
+                1.0f
+            );
+            float tearGrain = mix(0.68f, 1.28f, tearNoise);
+            float edgeSerration = mix(0.76f, 1.26f, tearNoise);
+
+            for (int st = 0; st < strandCount; st++) {
+                uint stSalt = uint(st) * 37u + 40u;
+                float stOffset = 0.0f;
+                float stSplay = 0.0f;
+                float stStart = 0.0f;
+                float stEnd = 1.0f;
+                float stWeight = 1.0f;
+                float stWidthScale = 1.0f;
+
+                if (st > 0) {
+                    float side = (st % 2 == 1) ? 1.0f : -1.0f;
+                    float spacing = (morph == 2)
+                        ? mix(0.0018f, 0.0068f, scratchRand(sSeed, stSalt + 1u))
+                        : mix(0.0011f, 0.0038f, scratchRand(sSeed, stSalt + 1u));
+                    stOffset = side * spacing * float((st + 1) / 2);
+                    stSplay = (morph == 2)
+                        ? mix(-0.085f, 0.085f, scratchRand(sSeed, stSalt + 2u))
+                        : mix(-0.016f, 0.016f, scratchRand(sSeed, stSalt + 2u));
+                    stStart = mix(0.0f, 0.30f, scratchRand(sSeed, stSalt + 3u));
+                    stEnd = mix(0.70f, 1.0f, scratchRand(sSeed, stSalt + 4u));
+                    stWeight = (morph == 2) ? mix(0.60f, 0.96f, scratchRand(sSeed, stSalt + 5u)) : mix(0.36f, 0.68f, scratchRand(sSeed, stSalt + 5u));
+                    stWidthScale = mix(0.58f, 0.88f, scratchRand(sSeed, stSalt + 6u));
+                }
+
+                float tNorm = uBase / max(len, 1e-4f);
+                if (tNorm < stStart - 0.03f || tNorm > stEnd + 0.03f) {
+                    continue;
+                }
+                float stSpan = max(stEnd - stStart, 0.10f);
+                float t = clamp((tNorm - stStart) / stSpan, 0.0f, 1.0f);
+
+                // Centerline lateral trajectory: wrist arc + J-hook flick + S-inflection + snag pivot jog + stiff tool tremor
+                // NOTE: Never use tanh(x) for |x| > 44 on Apple Silicon Metal (exp(2x) overflows to inf/inf = NaN); smoothstep is overflow-free.
+                float lowWander = (scratchFBM1D(t * 3.8f, sSeed + stSalt + 101u) - 0.5f) * tremorAmp;
+                float hiChatter = (scratchFBM1D(t * 17.0f, sSeed + stSalt + 127u) - 0.5f) * (tremorAmp * 0.14f)
+                                + gradNoise2D(float2(t * 68.0f, float(st) * 3.1f), sSeed + stSalt + 149u) * 0.00012f;
+                float hookBasis = hookAtEnd ? (t * t * t) : ((1.0f - t) * (1.0f - t) * (1.0f - t));
+                float hookSlope = hookAtEnd ? (3.0f * t * t) : (-3.0f * (1.0f - t) * (1.0f - t));
+                float jogStep = (smoothstep(snagPos1 - 0.022f, snagPos1 + 0.022f, t) - 0.5f) * snagJog;
+                float centerV = stOffset + (t - 0.5f) * len * stSplay
+                              + 4.0f * t * (1.0f - t) * arcBend
+                              + hookBasis * hookBend
+                              + sin(t * 6.2831853f) * sInflect
+                              + jogStep + lowWander + hiChatter;
+
+                // Local derivative dV/dU for true perpendicular groove thickness along curved hooks
+                float invLen = 1.0f / max(len, 1e-4f);
+                float approxSlope = stSplay
+                                  + (4.0f * (1.0f - 2.0f * t) * arcBend + hookSlope * hookBend + 6.2831853f * cos(t * 6.2831853f) * sInflect) * invLen;
+                float perpNorm = rsqrt(1.0f + approxSlope * approxSlope);
+                float signedDist = (vBase - centerV) * perpNorm;
+                float axialOut = 0.0f;
+                if (tNorm < stStart) axialOut = (stStart - tNorm) * len;
+                else if (tNorm > stEnd) axialOut = (tNorm - stEnd) * len;
+                float absDist = sqrt(signedDist * signedDist + axialOut * axialOut);
+
+                // Full-range uneven physical contact force along stroke
+                float pMacro = scratchFBM1D(t * mix(3.6f, 9.0f, scratchRand(sSeed, stSalt + 7u)), sSeed + stSalt + 173u);
+                float pMicro = scratchFBM1D(t * mix(18.0f, 42.0f, scratchRand(sSeed, stSalt + 8u)), sSeed + stSalt + 197u);
+                float rawForce = clamp(pMacro * 0.66f + pMicro * 0.34f, 0.0f, 1.0f);
+
+                float pressure = 0.0f;
+                if (pressureMode == 0) {
+                    // Intermittent skip-and-catch grit chatter: clean lift-off gaps + uneven catches + localized snag burrs
+                    float env = smoothstep(0.0f, 0.04f, t) * (1.0f - smoothstep(0.90f, 1.0f, t));
+                    float skipThresh = mix(0.35f, 0.52f, scratchRand(sSeed, stSalt + 9u)) + (st > 0 ? 0.07f : 0.0f);
+                    float activeForce = max(0.0f, rawForce - skipThresh) / max(1.0f - skipThresh, 0.15f);
+                    float shaped = (activeForce > 1e-5f) ? pow(activeForce, mix(0.70f, 1.20f, scratchRand(sSeed, stSalt + 10u))) : 0.0f;
+                    pressure = shaped * 1.18f * env;
+                    // 1..2 sharp snag burrs where trapped grit digs in hard and flares the groove
+                    float d1 = (t - snagPos1) / 0.014f;
+                    float d2 = (t - snagPos2) / 0.011f;
+                    float burr = 0.72f * exp(-min(d1 * d1, 30.0f))
+                               + 0.56f * exp(-min(d2 * d2, 30.0f));
+                    pressure = clamp(pressure + burr * env, 0.0f, 1.30f);
+                } else if (pressureMode == 1) {
+                    // Human catch-and-flick: sharp initial gouge head + trembling intermittent drag + razor whip tail
+                    float attack = smoothstep(0.0f, 0.025f, t);
+                    float dh = (t - 0.035f) / 0.022f;
+                    float gougeHead = 0.45f * exp(-min(dh * dh, 30.0f));
+                    float rem = max(1.0f - t, 0.0f);
+                    float decay = (rem > 1e-5f) ? pow(rem, mix(0.95f, 1.85f, scratchRand(sSeed, stSalt + 9u))) : 0.0f;
+                    float skipThresh = mix(0.16f, 0.32f, scratchRand(sSeed, stSalt + 10u));
+                    float cf = max(0.0f, rawForce - skipThresh) / max(1.0f - skipThresh, 0.2f);
+                    float chatter = (cf > 1e-5f) ? pow(cf, 0.80f) : 0.0f;
+                    pressure = clamp(attack * (decay * (0.20f + 1.14f * chatter) + gougeHead), 0.0f, 1.28f);
+                } else if (pressureMode == 2) {
+                    // Mid-wipe squeegee/sleeve gouge: tapered entry/exit with dry-chatter skip notches
+                    float sVal = max(0.0f, sin(t * 3.1415926f));
+                    float swell = (sVal > 1e-5f) ? pow(sVal, 0.95f) : 0.0f;
+                    float skipThresh = mix(0.22f, 0.40f, scratchRand(sSeed, stSalt + 9u));
+                    float cf = max(0.0f, rawForce - skipThresh) / max(1.0f - skipThresh, 0.2f);
+                    float chatter = (cf > 1e-5f) ? pow(cf, 0.85f) : 0.0f;
+                    float db = (t - snagPos1) / 0.024f;
+                    float burr = 0.42f * exp(-min(db * db, 30.0f));
+                    pressure = clamp(swell * (chatter * 1.32f + burr), 0.0f, 1.28f);
+                } else {
+                    // Hesitant double-catch human slip: catches, reflexively lifts into a skip valley, catches a second time
+                    float dc1 = (t - mix(0.15f, 0.28f, scratchRand(sSeed, stSalt + 9u))) / 0.13f;
+                    float dc2 = (t - mix(0.68f, 0.84f, scratchRand(sSeed, stSalt + 10u))) / 0.14f;
+                    float c1 = exp(-min(dc1 * dc1, 30.0f));
+                    float c2 = exp(-min(dc2 * dc2, 30.0f)) * 0.90f;
+                    float tipGuard = smoothstep(0.0f, 0.03f, t) * (1.0f - smoothstep(0.95f, 1.0f, t));
+                    float cf = max(0.0f, rawForce - 0.20f) / 0.80f;
+                    float chatter = (cf > 1e-5f) ? pow(cf, 0.82f) : 0.0f;
+                    pressure = clamp((c1 + c2) * tipGuard * (0.28f + 1.08f * chatter), 0.0f, 1.28f);
+                }
+
+                pressure *= stWeight;
+                if (!(pressure > 0.015f)) {
+                    continue;
+                }
+
+                // Groove width physically breathes with contact force & gelatin tear serrations (3.6:1 dynamic width ratio)
+                float physW = baseWidth * stWidthScale * edgeSerration * mix(0.42f, 1.52f, clamp(pressure, 0.0f, 1.20f));
+                float effW = max(physW, pxSize * 0.58f);
+                if (!(absDist < effW * 2.8f)) {
+                    continue;
+                }
+                // Gamma-perceptual sub-pixel energy conservation so fine scratches stay visible at preview scale
+                float widthEnergy = clamp(sqrt(physW / max(effW, 1e-6f)), 0.50f, 1.0f);
+
+                float core = 1.0f - smoothstep(effW * 0.14f, effW * 1.05f, absDist);
+                float scatter = (1.0f - smoothstep(effW * 0.35f, effW * 2.15f, absDist)) * 0.18f;
+                float grooveMask = (core + scatter) * widthEnergy;
+
+                // Asymmetric 3D V-groove refractive shadow bevel on one lip
+                float lipDist = abs(signedDist - bevelSide * effW * 0.98f) + axialOut;
+                float pressCurve = smoothstep(0.02f, 0.86f, pressure);
+                float shadowLip = (1.0f - smoothstep(0.0f, effW * 1.30f, lipDist))
+                                * widthEnergy * pressCurve * scratchInt;
+
+                float op = clamp(grooveMask * pressCurve * scratchInt * tearGrain * 1.15f, 0.0f, 0.93f);
+                if (op > 0.002f || shadowLip > 0.003f) {
+                    float3 clampedBase = clamp(rgb, 0.0f, 1.0f);
+                    float baseLuma = dot(clampedBase, float3(0.2126f, 0.7152f, 0.0722f));
+                    // Over bright sky/skin/fur, V-groove scatter deflects direct collimated light, deepening 3D relief
+                    float bevelShadow = mix(0.22f, 0.46f, smoothstep(0.42f, 0.88f, baseLuma));
+                    float highlightScatter = smoothstep(0.68f, 0.96f, baseLuma) * 0.24f;
+
+                    if (optKind == 0) {
+                        // Base-side refractive V-groove: dark shadow bevel + warm silver-ivory specular ridge
+                        rgb *= (1.0f - shadowLip * bevelShadow - op * highlightScatter);
+                        float3 glintTint = isBW ? float3(0.94f) : float3(0.96f, 0.93f, 0.87f);
+                        rgb += (1.0f - clamp(rgb, 0.0f, 1.0f)) * glintTint * (op * 0.88f);
+                    } else if (optKind == 1) {
+                        // C-41 emulsion dye-layer scrape: cyan-blue or amber-gold dye loss -> warm cream at deep snag core
+                        rgb *= (1.0f - shadowLip * (bevelShadow * 0.85f) - op * (highlightScatter * 0.85f));
+                        float3 shallowDye = cyanDyeScrape
+                            ? float3(0.64f, 0.88f, 0.99f)
+                            : float3(0.99f, 0.77f, 0.56f);
+                        float deepBreach = smoothstep(0.55f, 0.98f, pressure);
+                        float3 gougeTint = mix(shallowDye, float3(0.96f, 0.94f, 0.90f), deepBreach);
+                        rgb += (1.0f - clamp(rgb, 0.0f, 1.0f)) * gougeTint * (op * 0.86f);
+                    } else {
+                        // Dark emulsion / embedded-oxide scratch + crisp opposite refractive rim
+                        float3 darkTint = isBW ? float3(1.0f - op * 0.74f) : mix(float3(1.0f), float3(0.20f, 0.17f, 0.14f), op * 0.78f);
+                        rgb *= darkTint;
+                        float3 rimTint = isBW ? float3(0.93f) : float3(0.95f, 0.92f, 0.87f);
+                        rgb += (1.0f - clamp(rgb, 0.0f, 1.0f)) * rimTint * (shadowLip * 0.26f);
+                    }
+                }
             }
         }
 
-        dstTex.write(float4(clamp(rgb, 0.0f, 1.0f), 1.0f), gid);
+        dstTex.write(float4(isBW ? clamp(rgb, 0.0f, 1.0f) : clamp(rgb, -0.5f, 1.25f), 1.0f), gid);
     }
 
     // MARK: - GPU Histogram Kernel
@@ -1463,10 +1865,10 @@ public enum ShaderSource {
         float l = 0.2126f * rgb.x + 0.7152f * rgb.y + 0.0722f * rgb.z;
 
         uint maxIdx = bins - 1;
-        uint rBin = min(maxIdx, uint(rgb.x * float(maxIdx)));
-        uint gBin = min(maxIdx, uint(rgb.y * float(maxIdx)));
-        uint bBin = min(maxIdx, uint(rgb.z * float(maxIdx)));
-        uint lBin = min(maxIdx, uint(l * float(maxIdx)));
+        uint rBin = min(maxIdx, uint(rgb.x * float(bins)));
+        uint gBin = min(maxIdx, uint(rgb.y * float(bins)));
+        uint bBin = min(maxIdx, uint(rgb.z * float(bins)));
+        uint lBin = min(maxIdx, uint(l * float(bins)));
 
         atomic_fetch_add_explicit(&histBuf[rBin], 1u, memory_order_relaxed);
         atomic_fetch_add_explicit(&histBuf[bins + gBin], 1u, memory_order_relaxed);
@@ -1517,15 +1919,22 @@ public enum ShaderSource {
         return float2(photoNDC.x * 0.5f + 0.5f, 0.5f - photoNDC.y * 0.5f);
     }
 
-    inline float3 sampleDisplayPhoto(texture2d<float, access::sample> tex, sampler s, float2 uv, bool isLinear) {
+    inline float3 sampleDisplayPhoto(
+        texture2d<float, access::sample> tex,
+        sampler s,
+        float2 uv,
+        float2 ddx,
+        float2 ddy,
+        bool isLinear
+    ) {
         if (uv.x < 0.0f || uv.x > 1.0f || uv.y < 0.0f || uv.y > 1.0f) {
             return float3(0.043f, 0.043f, 0.047f); // #0B0B0C canvas
         }
-        float3 c = tex.sample(s, uv).rgb;
+        float3 c = tex.sample(s, uv, gradient2d(ddx, ddy)).rgb;
         if (isLinear) {
-            c = clamp(linearToSRGB(c), 0.0f, 1.0f);
+            c = linearToSRGB(c);
         }
-        return c;
+        return clamp(c, 0.0f, 1.0f);
     }
 
     fragment float4 display_fragment(
@@ -1533,7 +1942,7 @@ public enum ShaderSource {
         texture2d<float, access::sample> tex [[texture(0)]],
         constant DisplayFragmentUniforms& u [[buffer(0)]]
     ) {
-        constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
+        constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear, mip_filter::linear);
         bool isLinear = u.flags.x > 0.5f;
         float2 drawSize = max(u.loupe1.yz, float2(1.0f));
         float2 fragPx = in.position.xy;
@@ -1543,7 +1952,9 @@ public enum ShaderSource {
         );
 
         float2 photoUV = ndcToPhotoUV(ndc, u.viewTransform);
-        float3 baseCol = sampleDisplayPhoto(tex, s, photoUV, isLinear);
+        float2 dUVdx = dfdx(photoUV);
+        float2 dUVdy = dfdy(photoUV);
+        float3 baseCol = sampleDisplayPhoto(tex, s, photoUV, dUVdx, dUVdy, isLinear);
 
         if (u.loupe1.x > 0.5f) {
             float2 centerPx = u.loupe0.xy;
@@ -1581,7 +1992,7 @@ public enum ShaderSource {
                 );
                 float2 loupePhotoUV = ndcToPhotoUV(centerNDC, u.viewTransform);
                 float2 sampleUV = loupePhotoUV + (photoUV - loupePhotoUV) / mag;
-                float3 lensCol = sampleDisplayPhoto(tex, s, sampleUV, isLinear);
+                float3 lensCol = sampleDisplayPhoto(tex, s, sampleUV, dUVdx / mag, dUVdy / mag, isLinear);
 
                 // Subtle optical edge vignette inside lens
                 float rNorm = clamp(dist / max(lensR, 1.0f), 0.0f, 1.0f);

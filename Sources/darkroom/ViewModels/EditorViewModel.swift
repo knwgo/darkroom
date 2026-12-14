@@ -57,7 +57,13 @@ final class EditorViewModel: ObservableObject {
     @Published var isExporting = false
     @Published var exportProgress: Double = 0
     @Published var errorMessage: String?
-    @Published var showBefore = false
+    @Published var showBefore = false {
+        didSet {
+            if showBefore != oldValue && !isSuppressingPersist {
+                reprocess()
+            }
+        }
+    }
     @Published var isCropping = false {
         didSet {
             guard isCropping != oldValue else { return }
@@ -227,10 +233,11 @@ final class EditorViewModel: ObservableObject {
     }
 
     var displayTexture: MTLTexture? {
-        if showBefore {
-            return fullResTexture ?? proxyTexture
-        }
-        return fullResOutputTexture ?? outputTexture ?? proxyTexture
+        fullResOutputTexture ?? outputTexture ?? proxyTexture
+    }
+
+    var isDisplayingLinearFallback: Bool {
+        fullResOutputTexture == nil && outputTexture == nil
     }
 
     init(settings: AppSettings) {
@@ -662,7 +669,8 @@ final class EditorViewModel: ObservableObject {
                 if Task.isCancelled { return }
 
                 guard let srgbSpace = CGColorSpace(name: CGColorSpace.sRGB),
-                      var ciImage = CIImage(mtlTexture: renderedTex, options: [.colorSpace: srgbSpace]) else {
+                      let extSRGB = CGColorSpace(name: CGColorSpace.extendedSRGB),
+                      var ciImage = CIImage(mtlTexture: renderedTex, options: [.colorSpace: extSRGB]) else {
                     await MainActor.run { self.isRenderingLoupeDeveloped = false }
                     return
                 }
@@ -670,11 +678,7 @@ final class EditorViewModel: ObservableObject {
                 let h = CGFloat(renderedTex.height)
                 ciImage = ciImage.transformed(by: CGAffineTransform(scaleX: 1, y: -1).translatedBy(x: 0, y: -h))
 
-                let ctx = CIContext(mtlDevice: engine.device, options: [
-                    .workingColorSpace: srgbSpace,
-                    .cacheIntermediates: false
-                ])
-                guard let cgImage = ctx.createCGImage(
+                guard let cgImage = engine.ciContext.createCGImage(
                     ciImage,
                     from: CGRect(x: 0, y: 0, width: w, height: h),
                     format: .RGBA8,
@@ -913,7 +917,9 @@ final class EditorViewModel: ObservableObject {
         }
 
         let snapshotParams = params
-        let snapshotLUT = activeLUT
+        let snapshotBefore = showBefore
+        let renderParams = snapshotBefore ? EditParameters(geometry: snapshotParams.geometry) : snapshotParams
+        let snapshotLUT: LUT3D? = snapshotBefore ? nil : activeLUT
         let snapshotPhysics = settings.grainPhysics
         if immediate && !isUpgradingFullRes {
             isUpgradingFullRes = true
@@ -935,16 +941,18 @@ final class EditorViewModel: ObservableObject {
             do {
                 let rendered = try engine.render(
                     source: fullTex,
-                    params: snapshotParams,
+                    params: renderParams,
                     lut: snapshotLUT,
                     targetMaxLongEdge: nil,
                     storageMode: .private,
-                    grainPhysics: snapshotPhysics
+                    grainPhysics: snapshotPhysics,
+                    generateMipmaps: true
                 )
                 if Task.isCancelled { return }
                 await MainActor.run {
                     guard self.currentActiveURL == url,
-                          self.params == snapshotParams else {
+                          self.params == snapshotParams,
+                          self.showBefore == snapshotBefore else {
                         return
                     }
                     self.fullResOutputTexture = rendered
@@ -996,7 +1004,7 @@ final class EditorViewModel: ObservableObject {
 
     private func startPreviewRender() {
         guard let engine = renderEngine, let source = proxyTexture else { return }
-        var effectiveParams = params
+        var effectiveParams = showBefore ? EditParameters(geometry: params.geometry) : params
         if isCropping {
             effectiveParams.geometry.cropX = 0
             effectiveParams.geometry.cropY = 0
@@ -1007,7 +1015,7 @@ final class EditorViewModel: ObservableObject {
         isPreviewRendering = true
         hasPendingPreviewRender = false
         let generation = previewGeneration
-        let lut = activeLUT
+        let lut: LUT3D? = showBefore ? nil : activeLUT
         let physics = settings.grainPhysics
 
         engine.renderPreviewAsync(
@@ -1228,8 +1236,27 @@ final class EditorViewModel: ObservableObject {
     }
 
     func rotate90(clockwise: Bool) {
-        let delta = clockwise ? 1 : 3
-        params.geometry.rotationSteps90 = (params.geometry.rotationSteps90 + delta) % 4
+        if isCropping {
+            let old = draftCrop
+            if clockwise {
+                draftCrop = CGRect(
+                    x: max(0, min(1, 1.0 - old.origin.y - old.height)),
+                    y: max(0, min(1, old.origin.x)),
+                    width: old.height,
+                    height: old.width
+                )
+            } else {
+                draftCrop = CGRect(
+                    x: max(0, min(1, old.origin.y)),
+                    y: max(0, min(1, 1.0 - old.origin.x - old.width)),
+                    width: old.height,
+                    height: old.width
+                )
+            }
+        }
+        var next = params
+        next.geometry.rotate90(clockwise: clockwise)
+        params = next
     }
 
     // MARK: - Single & Batch JPEG Export
@@ -1243,12 +1270,9 @@ final class EditorViewModel: ObservableObject {
         let currentParams = params
         let currentLUT = activeLUT
         let currentPhysics = settings.grainPhysics
-        let rollCtx: LightLeakRollContext? = activeRoll.map { roll in
-            let frameIdx = libraryItems.firstIndex(where: { $0.url == meta.fileURL }) ?? 0
-            return LightLeakRollContext(rollID: roll.id, frameIndex: frameIdx)
-        }
+        // Each One-of-One print draws its own independent camera leak profile from its unique edition seed
         let recipe: BlindDevelopRecipe? = spec.oneOfOnePrint
-            ? BlindDevelopRecipe.generate(editionNumber: settings.nextPrintEditionNumber(), roll: rollCtx)
+            ? BlindDevelopRecipe.generate(editionNumber: settings.nextPrintEditionNumber(), roll: nil)
             : nil
 
         isExporting = true

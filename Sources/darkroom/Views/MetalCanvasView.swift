@@ -168,6 +168,7 @@ struct MetalCanvasView: NSViewRepresentable {
         let mtkView = InteractiveMTKView()
         mtkView.device = renderEngine?.device
         mtkView.colorPixelFormat = .bgra8Unorm
+        mtkView.colorspace = CGColorSpace(name: CGColorSpace.sRGB)
         mtkView.framebufferOnly = false
         mtkView.enableSetNeedsDisplay = true
         mtkView.isPaused = true

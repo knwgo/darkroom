@@ -21,6 +21,8 @@ enum ContactSheetRunner {
         var outPath = "contact-sheet.jpg"
         var count = 24
         var tile = 640
+        var cols: Int? = nil
+        var loupe = false
         var baseSeed: UInt32 = 0xC0FFEE
         var catalogPath = CatalogStore.defaultStoreURL.path
     }
@@ -45,6 +47,10 @@ enum ContactSheetRunner {
                 if i + 1 < args.count { o.count = max(1, Int(args[i + 1]) ?? 24); i += 1 }
             case "--tile":
                 if i + 1 < args.count { o.tile = max(128, Int(args[i + 1]) ?? 640); i += 1 }
+            case "--cols":
+                if i + 1 < args.count { o.cols = max(1, Int(args[i + 1]) ?? 4); i += 1 }
+            case "--loupe":
+                o.loupe = true
             case "--base-seed":
                 if i + 1 < args.count { o.baseSeed = UInt32(args[i + 1]) ?? o.baseSeed; i += 1 }
             case "--catalog":
@@ -67,9 +73,16 @@ enum ContactSheetRunner {
         let lut = CuratedFilmCatalog().loadLUT(for: baseParams.filmLUT.selectedPresetID)
         print("[contact-sheet] mode=\(o.mode.rawValue) stock=\(baseParams.filmLUT.selectedPresetID ?? "none") lut=\(lut?.title ?? "-")")
 
+        let renderEdge = o.loupe ? max(o.tile, 2200) : o.tile
         let engine = try RenderEngine()
-        let cropFactor = Double(max(0.05, max(baseParams.geometry.cropWidth, baseParams.geometry.cropHeight)))
-        let decodeEdge = Int((Double(o.tile) / cropFactor * 1.05).rounded(.up))
+        let meta = try RAWLoader().loadMetadata(from: rawURL)
+        let reqEdge = RenderEngine.requiredSourceLongEdge(
+            sourceWidth: meta.width,
+            sourceHeight: meta.height,
+            geometry: baseParams.geometry,
+            targetMaxLongEdge: renderEdge
+        )
+        let decodeEdge = reqEdge.map { Int((Double($0) * 1.05).rounded(.up)) }
         let source = try RAWLoader().decodeToLinearTexture(
             url: rawURL,
             maxLongEdge: decodeEdge,
@@ -77,10 +90,20 @@ enum ContactSheetRunner {
             ciContext: engine.ciContext
         )
         let srgbSpace = CGColorSpace(name: CGColorSpace.sRGB)!
-        let ciCtx = CIContext(mtlDevice: engine.device, options: [
-            .workingColorSpace: srgbSpace,
-            .cacheIntermediates: false
-        ])
+        let ciCtx = engine.ciContext
+
+        var cleanRGBA: [UInt8]? = nil
+        if o.loupe {
+            let cleanTex = try engine.render(
+                source: source,
+                params: baseParams,
+                lut: lut,
+                targetMaxLongEdge: renderEdge,
+                blindRecipe: nil
+            )
+            let cleanCG = try textureToCGImage(cleanTex, context: ciCtx, colorSpace: srgbSpace)
+            cleanRGBA = rgbaBytes(of: cleanCG, space: srgbSpace)
+        }
 
         var tiles: [(CGImage, String)] = []
         let rollID = UUID(uuidString: "B2F25B90-5959-4E58-9863-8419E91AEDD6")!
@@ -99,14 +122,19 @@ enum ContactSheetRunner {
                 source: source,
                 params: params,
                 lut: lut,
-                targetMaxLongEdge: o.tile,
+                targetMaxLongEdge: renderEdge,
                 blindRecipe: recipe
             )
             let cg = try textureToCGImage(tex, context: ciCtx, colorSpace: srgbSpace)
-            tiles.append((cg, label))
+            if o.loupe, let refBuf = cleanRGBA {
+                let cropped = loupeCrop(cg, cleanRGBA: refBuf, space: srgbSpace, cropW: 560, cropH: 400)
+                tiles.append((cropped, "\(label) [1:1 Loupe]"))
+            } else {
+                tiles.append((cg, label))
+            }
         }
 
-        let cols = (o.mode == .grain) ? 4 : 6
+        let cols = o.cols ?? (o.loupe ? 3 : ((o.mode == .grain) ? 4 : 6))
         let rows = (tiles.count + cols - 1) / cols
         let tw = tiles[0].0.width
         let th = tiles[0].0.height
@@ -210,11 +238,11 @@ enum ContactSheetRunner {
             return (params, recipe, String(format: "#%02d %@ str=%.2f", index + 1, styleNames[style], strength))
 
         case .scratch:
-            let count = 1 + (index % 2)
-            let intensity = randFloat(seed, salt: 9, 0.18, 0.42)
-            let horiz = (index % 3 == 0)
+            let count = 1 + (index % 3)
+            let intensity = randFloat(seed, salt: 9, 0.45, 0.86)
+            let horiz = (index % 4 != 3)
             let recipe = BlindDevelopRecipe(editionNumber: index + 1, seed: seed, scratchCount: count, scratchIntensity: intensity, scratchHorizontal: horiz)
-            return (params, recipe, String(format: "#%02d Scratch x%d %@ %.2f", index + 1, count, horiz ? "H" : "V", intensity))
+            return (params, recipe, String(format: "#%02d Scratch x%d int=%.2f", index + 1, count, intensity))
 
         case .grain:
             let presets: [(String, GrainProfile, Float)] = [
@@ -245,7 +273,8 @@ enum ContactSheetRunner {
     }
 
     private static func textureToCGImage(_ tex: MTLTexture, context: CIContext, colorSpace: CGColorSpace) throws -> CGImage {
-        guard var ci = CIImage(mtlTexture: tex, options: [.colorSpace: colorSpace]) else {
+        let extSRGB = CGColorSpace(name: CGColorSpace.extendedSRGB) ?? colorSpace
+        guard var ci = CIImage(mtlTexture: tex, options: [.colorSpace: extSRGB]) else {
             throw NSError(domain: "ContactSheet", code: 3)
         }
         let w = CGFloat(tex.width)
@@ -255,6 +284,89 @@ enum ContactSheetRunner {
             throw NSError(domain: "ContactSheet", code: 4)
         }
         return cg
+    }
+
+    private static func rgbaBytes(of cg: CGImage, space: CGColorSpace) -> [UInt8] {
+        let w = cg.width
+        let h = cg.height
+        var buf = [UInt8](repeating: 0, count: w * h * 4)
+        if let ctx = CGContext(
+            data: &buf,
+            width: w,
+            height: h,
+            bitsPerComponent: 8,
+            bytesPerRow: w * 4,
+            space: space,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) {
+            ctx.draw(cg, in: CGRect(x: 0, y: 0, width: w, height: h))
+        }
+        return buf
+    }
+
+    private static func loupeCrop(
+        _ cg: CGImage,
+        cleanRGBA: [UInt8],
+        space: CGColorSpace,
+        cropW: Int,
+        cropH: Int
+    ) -> CGImage {
+        let w = cg.width
+        let h = cg.height
+        let cw = min(cropW, w)
+        let ch = min(cropH, h)
+        let cur = rgbaBytes(of: cg, space: space)
+        guard cur.count == cleanRGBA.count else {
+            return cg.cropping(to: CGRect(x: (w - cw) / 2, y: (h - ch) / 2, width: cw, height: ch)) ?? cg
+        }
+
+        // Coarse cell energy map (16x16 px cells) to locate the richest scratch region
+        let cell = 16
+        let gw = (w + cell - 1) / cell
+        let gh = (h + cell - 1) / cell
+        var grid = [Int](repeating: 0, count: gw * gh)
+        for y in stride(from: 0, to: h, by: 2) {
+            let gy = y / cell
+            let rowOff = y * w * 4
+            for x in stride(from: 0, to: w, by: 2) {
+                let i = rowOff + x * 4
+                let dr = abs(Int(cur[i]) - Int(cleanRGBA[i]))
+                let dg = abs(Int(cur[i + 1]) - Int(cleanRGBA[i + 1]))
+                let db = abs(Int(cur[i + 2]) - Int(cleanRGBA[i + 2]))
+                let d = dr + dg + db
+                if d > 8 {
+                    grid[gy * gw + (x / cell)] += d
+                }
+            }
+        }
+
+        let boxGW = max(1, cw / cell)
+        let boxGH = max(1, ch / cell)
+        var bestScore = -1
+        var bestGX = max(0, (gw - boxGW) / 2)
+        var bestGY = max(0, (gh - boxGH) / 2)
+        if gw >= boxGW && gh >= boxGH {
+            for gy in 0...(gh - boxGH) {
+                for gx in 0...(gw - boxGW) {
+                    var s = 0
+                    for dy in 0..<boxGH {
+                        let rOff = (gy + dy) * gw + gx
+                        for dx in 0..<boxGW {
+                            s += grid[rOff + dx]
+                        }
+                    }
+                    if s > bestScore {
+                        bestScore = s
+                        bestGX = gx
+                        bestGY = gy
+                    }
+                }
+            }
+        }
+
+        let px = min(max(0, bestGX * cell), w - cw)
+        let py = min(max(0, bestGY * cell), h - ch)
+        return cg.cropping(to: CGRect(x: px, y: py, width: cw, height: ch)) ?? cg
     }
 
     private static func drawLabel(_ text: String, in ctx: CGContext, at point: CGPoint, size: CGFloat) {

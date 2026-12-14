@@ -1,5 +1,6 @@
 import Foundation
 import CoreGraphics
+import CoreImage
 import ImageIO
 import Metal
 import DarkroomCore
@@ -40,7 +41,35 @@ struct VerifyRunner {
         for name in invalid {
             try check(!RAWLoader.isSupportedRAW(url: URL(fileURLWithPath: "/tmp/\(name)")), "\(name) should be rejected")
         }
-        print("[PASS] 1. RAWLoader.isSupportedRAW")
+        let portraitDims = RAWLoader.orientedDimensions(rawWidth: 6000, rawHeight: 4000, orientation: 6)
+        let landscapeDims = RAWLoader.orientedDimensions(rawWidth: 6000, rawHeight: 4000, orientation: 1)
+        try check(portraitDims.width == 4000 && portraitDims.height == 6000, "EXIF orientation 6 swaps sensor dimensions to upright portrait")
+        try check(landscapeDims.width == 6000 && landscapeDims.height == 4000, "EXIF orientation 1 preserves landscape dimensions")
+
+        let squareCropGeo = GeometrySettings(cropX: 1.0 / 6.0, cropY: 0.0, cropWidth: 2.0 / 3.0, cropHeight: 1.0, aspectRatio: .ratio1x1)
+        let reqDecode = RenderEngine.requiredSourceLongEdge(sourceWidth: 6000, sourceHeight: 4000, geometry: squareCropGeo, targetMaxLongEdge: 2048)
+        try check(reqDecode == 3072, "1:1 crop on 6000x4000 for 2048px target requires 3072px source decode (got \(String(describing: reqDecode)))")
+        let sqOutDims = RenderEngine.computeOutputDimensions(sourceWidth: 3072, sourceHeight: 2048, geometry: squareCropGeo, targetMaxLongEdge: 2048)
+        try check(sqOutDims.width == 2048 && sqOutDims.height == 2048, "Decoded 3072x2048 produces exact 2048x2048 1:1 export (got \(sqOutDims))")
+
+        var rotCropGeo = GeometrySettings(rotationSteps90: 0, cropX: 0.10, cropY: 0.20, cropWidth: 0.50, cropHeight: 0.30, aspectRatio: .ratio3x2)
+        rotCropGeo.rotate90(clockwise: true)
+        try check(
+            rotCropGeo.rotationSteps90 == 1
+                && abs(rotCropGeo.cropX - 0.50) < 1e-5
+                && abs(rotCropGeo.cropY - 0.10) < 1e-5
+                && abs(rotCropGeo.cropWidth - 0.30) < 1e-5
+                && abs(rotCropGeo.cropHeight - 0.50) < 1e-5,
+            "rotate90(clockwise: true) transforms active crop box accurately (\(rotCropGeo))"
+        )
+        rotCropGeo.rotate90(clockwise: false)
+        try check(
+            rotCropGeo.rotationSteps90 == 0
+                && abs(rotCropGeo.cropX - 0.10) < 1e-5
+                && abs(rotCropGeo.cropY - 0.20) < 1e-5,
+            "rotate90 CW + CCW round-trips crop box"
+        )
+        print("[PASS] 1. RAWLoader.isSupportedRAW, EXIF orientation & crop geometry math")
 
         // 2. SplineCurve
         let identity = [CurvePoint(x: 0, y: 0), CurvePoint(x: 1, y: 1)]
@@ -529,7 +558,7 @@ struct VerifyRunner {
                     seenKinds.insert(src.kind)
                     distinctGreenWeights.insert(Int((src.transmission.y * 100.0).rounded()))
                 }
-                if s <= 20 {
+                if s <= 30 {
                     let testRecipe = BlindDevelopRecipe.leakOnly(
                         editionNumber: s,
                         seed: UInt32(s * 104729 + 17),
@@ -538,6 +567,7 @@ struct VerifyRunner {
                     let out = try engine.render(source: grayTex, params: EditParameters(), lut: nil, blindRecipe: testRecipe)
                     var px = [UInt16](repeating: 0, count: w * h * 4)
                     out.getBytes(&px, bytesPerRow: w * 8, from: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0)
+                    var peakChannelDelta: Float = 0
                     for i in stride(from: 0, to: px.count, by: 4) {
                         let r = Float(Float16(bitPattern: px[i]))
                         let g = Float(Float16(bitPattern: px[i + 1]))
@@ -545,10 +575,14 @@ struct VerifyRunner {
                         try check(!r.isNaN && !g.isNaN && !b.isNaN, "LightLeak seed \(s) must not produce NaN")
                         let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b
                         try check(lum >= lumaBase - 0.02, "LightLeak seed \(s) must be strictly additive (no black-bar NaN artifact: \(lum) < \(lumaBase))")
+                        let dMax = max(r - grayBase.0, max(g - grayBase.1, b - grayBase.2))
+                        if dMax > peakChannelDelta { peakChannelDelta = dMax }
                     }
+                    try check(peakChannelDelta >= 0.14,
+                              "LightLeak seed \(s) (\(leak.exifLabel ?? "-")) must be clearly visible in-frame (peakDelta=\(peakChannelDelta))")
                 }
             }
-            try check(seenKinds.count >= 4, "LightLeakEngine covers diverse physical source kinds (\(seenKinds.count)/4 camera kinds)")
+            try check(seenKinds.count == 5, "LightLeakEngine free One-of-One mode covers all 5 physical source kinds (\(seenKinds.count)/5)")
             try check(distinctGreenWeights.count >= 12, "LightLeakEngine produces continuous non-fixed spectra (\(distinctGreenWeights.count) distinct G weights)")
 
             // Roll-end loading fog check on frame 0
@@ -677,6 +711,234 @@ struct VerifyRunner {
             let bwToned = try sampleCenter(try engine.render(source: darkTex, params: bwToneParams, lut: bwStockLUT))
             try check(abs(bwToned.0 - bwToned.2) > 0.02, "B&W film stock + Split Toning applies visible split tone (\(bwToned))")
 
+            // 8q. Light-leak inverse-shoulder responds on bright highlights (>0.80 linear) & single-RAW frameCount=1 skips loadingFog
+            let hiSkyTex = makeSolidTex(0.85, 0.85, 0.85)
+            let hiSkyBase = try sampleCenter(try engine.render(source: hiSkyTex, params: EditParameters(), lut: nil))
+            let modLeakSource = LightLeakSourceGPU(
+                p0: SIMD4<Float>(0.5, -0.02, 0.5, 1.02),
+                p1: SIMD4<Float>(Float(LightLeakSourceKind.sealGap.rawValue), 0.55, 0.65, 1.2),
+                p2: SIMD4<Float>(1.0, 0.18, 0.02, 777.0),
+                p3: SIMD4<Float>(2.0, 0.0, 0.5, 0.0),
+                p4: .zero
+            )
+            let modLeak = LightLeakRecipe(
+                sources: [modLeakSource],
+                dwell: SIMD3<Float>(0, 1, 0),
+                transportSign: 1,
+                stripPosition: 0,
+                smearLength: 0,
+                smearDecay: 0,
+                blurScale: 1.0,
+                psfWeights: SIMD4<Float>(0.25, 0.25, 0.25, 0.25),
+                occluder: SIMD4<Float>(0, 0, 0.01, 1),
+                occluderNoise: .zero,
+                seed: 777
+            )
+            let hiSkyLeaked = try sampleCenter(try engine.render(
+                source: hiSkyTex,
+                params: EditParameters(),
+                lut: nil,
+                blindRecipe: BlindDevelopRecipe.leakOnly(editionNumber: 1, seed: 777, lightLeak: modLeak)
+            ))
+            try check(hiSkyLeaked.0 > hiSkyBase.0 + 0.008 && hiSkyLeaked.0 > hiSkyLeaked.2 + 0.005,
+                      "Moderate light leak warms bright 0.85 linear highlight without dead zone (base=\(hiSkyBase) -> leaked=\(hiSkyLeaked))")
+
+            for s in 1...50 {
+                let singleFileCtx = LightLeakRollContext(rollID: testRollID, frameIndex: 0, frameCount: 1)
+                let singleLeak = LightLeakEngine.generate(seed: UInt32(s * 6151 + 9), probability: 0.0, roll: singleFileCtx)
+                try check(!singleLeak.isActive, "Single-RAW open (frameCount=1) must never trigger roll-leader loadingFog")
+            }
+
+            // 8r. Post-optics Film Grain stays crisp even under negative sharpness (-1.0) & negative clarity (-1.0)
+            var softOpticsGrainParams = EditParameters()
+            softOpticsGrainParams.sharpness = -1.0
+            softOpticsGrainParams.clarity = -1.0
+            softOpticsGrainParams.grain = GrainProfile.medium400.defaultSettings
+            let softGrainTex = try engine.render(source: grayTex, params: softOpticsGrainParams, lut: nil)
+            var softGrainPx = [UInt16](repeating: 0, count: w * h * 4)
+            softGrainTex.getBytes(&softGrainPx, bytesPerRow: w * 8, from: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0)
+            var sgMean: Float = 0
+            for i in stride(from: 0, to: softGrainPx.count, by: 4) {
+                sgMean += Float(Float16(bitPattern: softGrainPx[i]))
+            }
+            sgMean /= Float(w * h)
+            var sgVar: Float = 0
+            for i in stride(from: 0, to: softGrainPx.count, by: 4) {
+                let d = Float(Float16(bitPattern: softGrainPx[i])) - sgMean
+                sgVar += d * d
+            }
+            let sgStd = sqrt(sgVar / Float(w * h))
+            try check(sgStd > 0.014, "Film grain runs after soft-lens de-sharpen & negative clarity so grain remains crisp (std=\(sgStd))")
+
+            // 8s. High-res thin 2px specular line preserves Halation across >4x downsample + generates mipmaps when requested
+            let specW = 2048, specH = 128
+            let specDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: specW, height: specH, mipmapped: false)
+            specDesc.usage = [.shaderRead]
+            let specTex = try XCTUnwrapCompat(engine.device.makeTexture(descriptor: specDesc))
+            var specBytes = [UInt16](repeating: 0, count: specW * specH * 4)
+            let darkBg16 = Float16(0.02).bitPattern
+            let brightWire16 = Float16(1.20).bitPattern
+            // x = 1020..1021 sits deliberately between 512px single-tap centers (which fall at x = 2, 6, 10, ..., 1018, 1022)
+            for y in 0..<specH {
+                for x in 0..<specW {
+                    let v = (x == 1020 || x == 1021) ? brightWire16 : darkBg16
+                    let i = (y * specW + x) * 4
+                    specBytes[i] = v; specBytes[i + 1] = v; specBytes[i + 2] = v; specBytes[i + 3] = oneF16
+                }
+            }
+            specBytes.withUnsafeBytes { ptr in
+                specTex.replace(region: MTLRegionMake2D(0, 0, specW, specH), mipmapLevel: 0, withBytes: ptr.baseAddress!, bytesPerRow: specW * 8)
+            }
+            var thinHaloParams = EditParameters()
+            thinHaloParams.halation = HalationSettings(mode: .halation, intensity: 0.90, threshold: 0.75, radius: 1.5)
+            let thinHaloOut = try engine.render(source: specTex, params: thinHaloParams, lut: nil, generateMipmaps: true)
+            try check(thinHaloOut.mipmapLevelCount > 5, "generateMipmaps: true builds full mipmap chain (\(thinHaloOut.mipmapLevelCount) levels)")
+            var haloRowPx = [UInt16](repeating: 0, count: specW * 4)
+            thinHaloOut.getBytes(&haloRowPx, bytesPerRow: specW * 8, from: MTLRegionMake2D(0, specH / 2, specW, 1), mipmapLevel: 0)
+            let haloNeighborR = Float(Float16(bitPattern: haloRowPx[1026 * 4]))
+            let haloNeighborB = Float(Float16(bitPattern: haloRowPx[1026 * 4 + 2]))
+            try check(haloNeighborR > haloNeighborB + 0.025,
+                      "Area-prefiltered halation_extract captures off-grid 2px specular wire (\(haloNeighborR) vs \(haloNeighborB))")
+
+            // 8t. Auto-inscribed straighten eliminates black corner triangles & false shadowClipped; equal-width top histogram bin; UUID LUT cache
+            var straightParams = EditParameters()
+            straightParams.geometry.straightenDegrees = 12.0
+            let straightOut = try engine.render(source: grayTex, params: straightParams, lut: nil)
+            var stPx = [UInt16](repeating: 0, count: w * h * 4)
+            straightOut.getBytes(&stPx, bytesPerRow: w * 8, from: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0)
+            for (cx, cy) in [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)] {
+                let cVal = Float(Float16(bitPattern: stPx[(cy * w + cx) * 4]))
+                try check(cVal > 0.35, "Straighten 12° corner (\(cx),\(cy)) must be auto-inscribed with zero black border (got \(cVal))")
+            }
+            let straightHist = engine.computeHistogram(from: straightOut)
+            try check(!straightHist.shadowClipped, "Straighten 12° must not trigger false shadowClipped warning")
+
+            let nearPeakWhite = try engine.render(source: makeSolidTex(2.2, 2.2, 2.2), params: EditParameters(), lut: nil)
+            let peakHist = engine.computeHistogram(from: nearPeakWhite)
+            try check(peakHist.luma[63] > 0.99, "Equal-width histogram places 0.996 sRGB highlights into top bin 63 (got \(peakHist.luma[63]))")
+
+            let customA = LUT3D(title: "Custom LUT", size: 2, data: [
+                SIMD4(0,0,0,1), SIMD4(1,0,0,1), SIMD4(0,1,0,1), SIMD4(1,1,0,1),
+                SIMD4(0,0,1,1), SIMD4(1,0,1,1), SIMD4(0,1,1,1), SIMD4(1,1,1,1)
+            ])
+            let customB = LUT3D(title: "Custom LUT", size: 2, data: [
+                SIMD4(0.2,0,0,1), SIMD4(1,0,0,1), SIMD4(0.2,0.5,0,1), SIMD4(1,0.5,0,1),
+                SIMD4(0.2,0,0.5,1), SIMD4(1,0,0.5,1), SIMD4(0.2,0.5,0.5,1), SIMD4(1,0.5,0.5,1)
+            ])
+            var lutCacheParams = EditParameters()
+            lutCacheParams.filmLUT.intensity = 1.0
+            let outCustomA = try sampleCenter(try engine.render(source: grayTex, params: lutCacheParams, lut: customA))
+            let outCustomB = try sampleCenter(try engine.render(source: grayTex, params: lutCacheParams, lut: customB))
+            try check(abs(outCustomA.1 - outCustomB.1) > 0.05, "UUID-keyed LUT cache distinguishes untitled custom LUTs (\(outCustomA) vs \(outCustomB))")
+
+            // 8u. B&W Blind-Develop keeps 100% pure monochrome neutrality across bright dust, fibers & scratches
+            var bwBlindParams = EditParameters()
+            bwBlindParams.filmLUT.selectedPresetID = "ilfordHP5"
+            let bwBlindRecipe = BlindDevelopRecipe(
+                editionNumber: 7,
+                seed: 0x5150C0DE,
+                dustCount: 20,
+                dustScale: 1.4,
+                dustOpacity: 0.85,
+                dustBrightRatio: 1.0,
+                fiberCount: 4,
+                fiberLengthScale: 1.6,
+                fiberOpacity: 0.80,
+                unevenStyle: 1,
+                unevenStrength: 0.12,
+                unevenFreq: 2.2,
+                unevenAngle: 0.7,
+                scratchCount: 2,
+                scratchIntensity: 0.36,
+                scratchHorizontal: false
+            )
+            let bwBlindOut = try engine.render(source: grayTex, params: bwBlindParams, lut: bwStockLUT, blindRecipe: bwBlindRecipe)
+            var bwBlindPx = [UInt16](repeating: 0, count: w * h * 4)
+            bwBlindOut.getBytes(&bwBlindPx, bytesPerRow: w * 8, from: MTLRegionMake2D(0, 0, w * 1, h), mipmapLevel: 0)
+            for i in stride(from: 0, to: bwBlindPx.count, by: 4) {
+                let r = Float(Float16(bitPattern: bwBlindPx[i]))
+                let g = Float(Float16(bitPattern: bwBlindPx[i + 1]))
+                let b = Float(Float16(bitPattern: bwBlindPx[i + 2]))
+                try check(abs(r - g) < 1e-3 && abs(g - b) < 1e-3,
+                          "B&W blind develop must stay pure monochrome on bright dust/scratches (\(r), \(g), \(b))")
+            }
+
+            // 8v. Physical Film Scratches & Micro-Scratches: visibility, zero NaN/AABB-flood, force non-uniformity & B&W purity
+            let scratchBaseOut = try engine.render(source: grayTex, params: EditParameters(), lut: nil)
+            var scratchBasePx = [UInt16](repeating: 0, count: w * h * 4)
+            scratchBaseOut.getBytes(&scratchBasePx, bytesPerRow: w * 8, from: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0)
+            let baseLum0 = 0.2126 * Float(Float16(bitPattern: scratchBasePx[0]))
+                         + 0.7152 * Float(Float16(bitPattern: scratchBasePx[1]))
+                         + 0.0722 * Float(Float16(bitPattern: scratchBasePx[2]))
+
+            var visibleScratchSeeds = 0
+            var nonUniformSeeds = 0
+            for sIdx in 0..<16 {
+                let sSeed = UInt32(0x13572468 &+ UInt32(sIdx) &* 0x9E3779B9) | 1
+                let sRecipe = BlindDevelopRecipe(
+                    editionNumber: sIdx + 1,
+                    seed: sSeed,
+                    scratchCount: 2 + (sIdx % 2),
+                    scratchIntensity: 0.72,
+                    scratchHorizontal: (sIdx % 3 != 0)
+                )
+                let sOut = try engine.render(source: grayTex, params: EditParameters(), lut: nil, blindRecipe: sRecipe)
+                var sPx = [UInt16](repeating: 0, count: w * h * 4)
+                sOut.getBytes(&sPx, bytesPerRow: w * 8, from: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0)
+
+                var touchedCount = 0
+                var activeSum: Float = 0
+                var activeCount = 0
+                var peakDelta: Float = 0
+                for p in stride(from: 0, to: sPx.count, by: 4) {
+                    let r = Float(Float16(bitPattern: sPx[p]))
+                    let g = Float(Float16(bitPattern: sPx[p + 1]))
+                    let b = Float(Float16(bitPattern: sPx[p + 2]))
+                    try check(r.isFinite && g.isFinite && b.isFinite, "Scratch pixel must be finite (seed=\(sSeed))")
+                    let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b
+                    let d = abs(lum - baseLum0)
+                    if d > 0.005 {
+                        touchedCount += 1
+                    }
+                    if d > 0.015 {
+                        activeSum += d
+                        activeCount += 1
+                    }
+                    if d > peakDelta {
+                        peakDelta = d
+                    }
+                }
+                let touchedRatio = Float(touchedCount) / Float(w * h)
+                try check(touchedRatio < 0.035,
+                          "Scratch AABB must never flood bounding box (seed=\(sSeed), ratio=\(touchedRatio))")
+                if peakDelta > 0.06 && touchedCount >= 8 {
+                    visibleScratchSeeds += 1
+                }
+                if activeCount >= 6 {
+                    let meanActive = activeSum / Float(activeCount)
+                    if peakDelta > meanActive * 1.65 {
+                        nonUniformSeeds += 1
+                    }
+                }
+
+                if sIdx < 4 {
+                    let bwOut = try engine.render(source: grayTex, params: bwBlindParams, lut: bwStockLUT, blindRecipe: sRecipe)
+                    var bwPx = [UInt16](repeating: 0, count: w * h * 4)
+                    bwOut.getBytes(&bwPx, bytesPerRow: w * 8, from: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0)
+                    for p in stride(from: 0, to: bwPx.count, by: 16) {
+                        let r = Float(Float16(bitPattern: bwPx[p]))
+                        let g = Float(Float16(bitPattern: bwPx[p + 1]))
+                        let b = Float(Float16(bitPattern: bwPx[p + 2]))
+                        try check(abs(r - g) < 1e-3 && abs(g - b) < 1e-3,
+                                  "B&W physical scratch must stay strictly monochrome (\(r), \(g), \(b))")
+                    }
+                }
+            }
+            try check(visibleScratchSeeds >= 14,
+                      "At least 14/16 multi-scratch seeds must render perceptibly at preview scale (got \(visibleScratchSeeds)/16)")
+            try check(nonUniformSeeds >= 13,
+                      "Physical scratches must exhibit uneven pressure variation rather than flat uniform intensity (got \(nonUniformSeeds)/16)")
+
             print("[PASS] 8. GPU Color Pipeline (Shadows, Temp/Tint, Contrast, Split Toning, Fade, Vignette, Optics, Grain std=\(String(format: "%.3f", stdR)))")
         }
 
@@ -739,7 +1001,93 @@ struct VerifyRunner {
             let cgImg = ctx.makeImage()!
             let limitedData = JPEGExporter.encodeJPEGData(cgImage: cgImg, baseProperties: [:], targetQuality: 0.95, maxFileSizeMB: 0.05)
             try check(limitedData != nil && limitedData!.count <= 52_000, "Max file size 0.05MB caps JPEG (got \(limitedData?.count ?? -1) bytes)")
-            print("[PASS] 10. JPEGExporter Conflict Resolution & File Size Limit (\(limitedData!.count) bytes <= 52000)")
+
+            // 10b. Unified Single-Render Master-Print Export (1:1 crop + companion Lanczos downscale + EXIF dimension sync + Wide-Gamut Display P3)
+            let engine = try RenderEngine()
+            let exporter = JPEGExporter()
+            let srcW = 600, srcH = 400
+            let linDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: srcW, height: srcH, mipmapped: false)
+            linDesc.usage = [.shaderRead]
+            let wideGamutTex = try XCTUnwrapCompat(engine.device.makeTexture(descriptor: linDesc))
+            // Out-of-sRGB-gamut Display P3 emerald green in extendedLinearSRGB: (-0.18, 0.83, -0.063) -> pure P3 ~(0, 0.80, 0)
+            let rP3 = Float16(-0.18).bitPattern
+            let gP3 = Float16(0.83).bitPattern
+            let bP3 = Float16(-0.063).bitPattern
+            let aOne = Float16(1.0).bitPattern
+            var wgBytes = [UInt16](repeating: 0, count: srcW * srcH * 4)
+            for i in stride(from: 0, to: wgBytes.count, by: 4) {
+                wgBytes[i] = rP3; wgBytes[i + 1] = gP3; wgBytes[i + 2] = bP3; wgBytes[i + 3] = aOne
+            }
+            wgBytes.withUnsafeBytes { ptr in
+                wideGamutTex.replace(region: MTLRegionMake2D(0, 0, srcW, srcH), mipmapLevel: 0, withBytes: ptr.baseAddress!, bytesPerRow: srcW * 8)
+            }
+
+            var crop1x1Params = EditParameters()
+            crop1x1Params.geometry = GeometrySettings(cropX: 1.0 / 6.0, cropY: 0.0, cropWidth: 2.0 / 3.0, cropHeight: 1.0, aspectRatio: .ratio1x1)
+            let staleRawProps: [CFString: Any] = [
+                kCGImagePropertyExifDictionary: [
+                    kCGImagePropertyExifPixelXDimension: 8256,
+                    kCGImagePropertyExifPixelYDimension: 5504
+                ] as [CFString: Any]
+            ]
+            let p3PrimaryDest = tmpDir.appendingPathComponent("master_p3.jpg")
+            let p3Spec = JPEGExportSpec(
+                resolutionPreset: .custom(400),
+                colorSpace: .displayP3,
+                quality: 0.98,
+                preserveEXIF: true,
+                stripGPS: true,
+                companion: CompanionExportSpec(resolutionPreset: .custom(200), maxFileSizeMB: nil, suffix: "_200px")
+            )
+            let p3Pair = try exporter.exportFromLinearTexture(
+                sourceTex: wideGamutTex,
+                rawProperties: staleRawProps,
+                params: crop1x1Params,
+                lut: nil,
+                spec: p3Spec,
+                renderEngine: engine,
+                destinationURL: p3PrimaryDest
+            )
+            let compURL = try XCTUnwrapCompat(p3Pair.companionURL, "Companion JPEG URL returned")
+            for (url, expectedDim) in [(p3Pair.primaryURL, 400), (compURL, 200)] {
+                let imgSrc = try XCTUnwrapCompat(CGImageSourceCreateWithURL(url as CFURL, nil))
+                let props = try XCTUnwrapCompat(CGImageSourceCopyPropertiesAtIndex(imgSrc, 0, nil) as? [CFString: Any])
+                let pw = props[kCGImagePropertyPixelWidth] as? Int
+                let ph = props[kCGImagePropertyPixelHeight] as? Int
+                let exif = props[kCGImagePropertyExifDictionary] as? [CFString: Any]
+                let exW = exif?[kCGImagePropertyExifPixelXDimension] as? Int
+                let exH = exif?[kCGImagePropertyExifPixelYDimension] as? Int
+                try check(pw == expectedDim && ph == expectedDim, "Unified export dimensions \(String(describing: pw))x\(String(describing: ph)) == \(expectedDim)x\(expectedDim)")
+                try check(exW == expectedDim && exH == expectedDim, "EXIF PixelX/YDimension synced to \(expectedDim) (got \(String(describing: exW))x\(String(describing: exH)))")
+            }
+
+            let srgbDest = tmpDir.appendingPathComponent("master_srgb.jpg")
+            let srgbSpec = JPEGExportSpec(resolutionPreset: .custom(200), colorSpace: .sRGB, quality: 0.98)
+            let srgbPair = try exporter.exportFromLinearTexture(
+                sourceTex: wideGamutTex,
+                params: crop1x1Params,
+                lut: nil,
+                spec: srgbSpec,
+                renderEngine: engine,
+                destinationURL: srgbDest
+            )
+
+            // Decode both JPEGs into extendedSRGB float buffer to verify true Display P3 wide-gamut preservation
+            let extLinear = CGColorSpace(name: CGColorSpace.extendedLinearSRGB)!
+            let extSRGB = CGColorSpace(name: CGColorSpace.extendedSRGB)!
+            let readCtx = CIContext(options: [.workingColorSpace: extLinear, .workingFormat: CIFormat.RGBAh])
+            func readExtendedCenterRed(_ url: URL) throws -> Float {
+                let ci = try XCTUnwrapCompat(CIImage(contentsOf: url))
+                var rgba = [Float](repeating: 0, count: 4)
+                readCtx.render(ci, toBitmap: &rgba, rowBytes: 16, bounds: CGRect(x: 100, y: 100, width: 1, height: 1), format: .RGBAf, colorSpace: extSRGB)
+                return rgba[0]
+            }
+            let p3ExtRed = try readExtendedCenterRed(compURL)
+            let srgbExtRed = try readExtendedCenterRed(srgbPair.primaryURL)
+            try check(p3ExtRed < -0.25 && srgbExtRed >= -0.02,
+                      "Display P3 export preserves genuine out-of-sRGB-gamut chroma (P3 extR=\(p3ExtRed) vs sRGB extR=\(srgbExtRed))")
+
+            print("[PASS] 10. JPEGExporter Unified Master-Print, Companion Lanczos, EXIF Sync, Size Limit & Wide-Gamut P3 (extR=\(String(format: "%.3f", p3ExtRed)))")
         }
 
         // 11. End-to-End Nikon NEF Pipeline & JPEG Export (when sample RAW exists in workspace)

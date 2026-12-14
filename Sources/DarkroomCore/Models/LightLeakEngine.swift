@@ -75,7 +75,7 @@ public struct LightLeakFieldGPU: Sendable {
 
     public init() {
         h0 = .zero; h1 = .zero; h2 = .zero; h3 = .zero; h4 = .zero
-        h5 = SIMD4<Float>(0, 0, 0.01, 1); h6 = SIMD4<Float>(0, 0, 0.55, 0)
+        h5 = SIMD4<Float>(0, 0, 0.01, 1); h6 = SIMD4<Float>(0, 0, LightLeakEngine.emulsionKnee, 0)
         s0 = .init(); s1 = .init(); s2 = .init(); s3 = .init(); s4 = .init(); s5 = .init()
     }
 }
@@ -84,21 +84,23 @@ public struct LightLeakFieldGPU: Sendable {
 public struct LightLeakRollContext: Sendable, Equatable {
     public let rollSeed: UInt64
     public let frameIndex: Int
+    public let frameCount: Int
 
-    public init(rollSeed: UInt64, frameIndex: Int) {
+    public init(rollSeed: UInt64, frameIndex: Int, frameCount: Int = 36) {
         self.rollSeed = rollSeed
         self.frameIndex = max(0, frameIndex)
+        self.frameCount = max(1, frameCount)
     }
 
     /// Stable camera identity derived from the roll's UUID (FNV-1a over its bytes).
-    public init(rollID: UUID, frameIndex: Int) {
+    public init(rollID: UUID, frameIndex: Int, frameCount: Int = 36) {
         var h: UInt64 = 0xCBF29CE484222325
         let u = rollID.uuid
         for b in [u.0, u.1, u.2, u.3, u.4, u.5, u.6, u.7, u.8, u.9, u.10, u.11, u.12, u.13, u.14, u.15] {
             h ^= UInt64(b)
             h = h &* 0x100000001B3
         }
-        self.init(rollSeed: h, frameIndex: frameIndex)
+        self.init(rollSeed: h, frameIndex: frameIndex, frameCount: frameCount)
     }
 }
 
@@ -195,7 +197,7 @@ public struct LightLeakRecipe: Sendable {
         g.h3 = psfWeights
         g.h4 = SIMD4<Float>(blurScale, 1.0, isActive ? 1 : 0, Float(seed % 65521))
         g.h5 = occluder
-        g.h6 = SIMD4<Float>(occluderNoise.x, occluderNoise.y, 0.55, 0)
+        g.h6 = SIMD4<Float>(occluderNoise.x, occluderNoise.y, LightLeakEngine.emulsionKnee, 0)
         let s = sources + Array(repeating: LightLeakSourceGPU(), count: LightLeakFieldGPU.maxSources)
         g.s0 = s[0]; g.s1 = s[1]; g.s2 = s[2]; g.s3 = s[3]; g.s4 = s[4]; g.s5 = s[5]
         return g
@@ -215,6 +217,8 @@ public enum LightLeakEngine {
     public static let framePitch: Float = 38.0 / 36.0
     /// Extra margin (in frame units) rendered around the gate so off-frame light can scatter in.
     public static let fieldMargin: Float = 0.22
+    /// Three-layer emulsion D-logE shoulder knee in linear exposure units.
+    public static let emulsionKnee: Float = 0.52
 
     struct RNG {
         var state: UInt64
@@ -271,19 +275,30 @@ public enum LightLeakEngine {
         var defects: [Defect]
     }
 
-    static func cameraProfile(rollSeed: UInt64) -> CameraProfile {
+    static func cameraProfile(rollSeed: UInt64, allowStandaloneFog: Bool = false) -> CameraProfile {
         var rng = RNG(rollSeed ^ 0x5A17_C0DE_F11E_0001)
         let sign: Float = rng.chance(0.5) ? 1 : -1
-        let count = rng.pick([(1, Float(0.50)), (2, 0.35), (3, 0.15)])
+        let count = rng.pick([(1, Float(0.64)), (2, 0.28), (3, 0.08)])
         var defects: [Defect] = []
-        for _ in 0..<count {
-            let kind = rng.pick([
-                (LightLeakSourceKind.sealGap, Float(0.61)),
-                (.pinhole, 0.17),
-                (.perforation, 0.14),
-                (.mountFlare, 0.08)
-            ])
-            defects.append(makeDefect(kind: kind, rng: &rng))
+        for idx in 0..<count {
+            let kind: LightLeakSourceKind
+            if allowStandaloneFog && idx == 0 && rng.chance(0.07) {
+                kind = .loadingFog
+            } else {
+                kind = rng.pick([
+                    (LightLeakSourceKind.sealGap, Float(0.54)),
+                    (.perforation, 0.18),
+                    (.mountFlare, 0.15),
+                    (.pinhole, 0.13)
+                ])
+            }
+            var d = makeDefect(kind: kind, rng: &rng)
+            if idx > 0 {
+                // Secondary/tertiary leaks act as subtle supporting accents rather than colliding equally in center
+                d.stops -= rng.float(0.85, 1.55)
+                d.lambda *= rng.float(0.65, 0.85)
+            }
+            defects.append(d)
         }
         return CameraProfile(transportSign: sign, defects: defects)
     }
@@ -293,68 +308,68 @@ public enum LightLeakEngine {
         switch kind {
         case .sealGap:
             let gap = SIMD4<Float>(
-                rng.logNormal(median: 3.6, sigma: 0.50, 1.2, 11),   // openings per frame height
-                rng.float(0.0, 0.42),                              // gap threshold
-                rng.float(0.55, 1.9),                              // opening sharpness
-                rng.float(0.18, 0.58)                              // flicker
+                rng.logNormal(median: 3.4, sigma: 0.45, 1.4, 9.0), // openings per frame height
+                rng.float(0.04, 0.28),                             // gap threshold
+                rng.float(0.55, 1.45),                             // opening sharpness
+                rng.float(0.22, 0.60)                              // flicker
             )
-            let lambda = rng.logNormal(median: 0.24, sigma: 0.55, 0.08, 0.85)
-            let fan = rng.logNormal(median: 0.95, sigma: 0.65, 0.15, 4.2)
+            // Controlled penetration frames the outer 12%..38% without blanketing center subjects
+            let lambda = rng.logNormal(median: 0.18, sigma: 0.34, 0.10, 0.40)
+            let fan = rng.logNormal(median: 0.95, sigma: 0.50, 0.25, 3.2)
             let p0: SIMD4<Float>
-            if rng.chance(0.72) {
-                // Door hinge / latch seal: runs across the film near a short side of the gate
+            if rng.chance(0.74) {
+                // Door hinge / latch seal: vertical band near left/right short side
                 let left = rng.chance(0.5)
                 let u: Float
-                if rng.chance(0.35) {
-                    // Hinge seam casting a vertical band inside the outer quarter of the frame
-                    u = left ? rng.float(0.02, 0.22) : rng.float(0.78, 0.98)
+                if rng.chance(0.45) {
+                    // Classic 35mm hinge-foam column in the outer 3%..15% strip
+                    u = left ? rng.float(0.03, 0.15) : rng.float(0.85, 0.97)
                 } else {
-                    // Door latch / outer edge seal right at or just outside the gate
-                    u = left ? rng.float(-0.14, 0.04) : rng.float(0.96, 1.14)
+                    // Door latch seam right along the gate edge
+                    u = left ? rng.float(-0.02, 0.04) : rng.float(0.96, 1.02)
                 }
-                let v0 = rng.float(-0.20, 0.35), v1 = rng.float(0.65, 1.20)
-                let tilt = rng.float(-0.07, 0.07)
+                let v0 = rng.float(-0.12, 0.30), v1 = rng.float(0.70, 1.12)
+                let tilt = rng.float(-0.04, 0.04)
                 p0 = SIMD4<Float>(u - tilt, v0, u + tilt, v1)
             } else {
-                // Film-rail light-trap channel along a long edge.
+                // Film-rail light-trap channel along top or bottom long edge
                 let top = rng.chance(0.5)
-                let v = top ? rng.float(-0.08, 0.04) : rng.float(0.96, 1.08)
-                let u0 = rng.float(-0.25, 0.55)
-                let len = rng.float(0.40, 1.25)
-                let tilt = rng.float(-0.04, 0.04)
+                let v = top ? rng.float(-0.02, 0.03) : rng.float(0.97, 1.02)
+                let u0 = rng.float(-0.08, 0.48)
+                let len = rng.float(0.42, 0.95)
+                let tilt = rng.float(-0.025, 0.025)
                 p0 = SIMD4<Float>(u0, v - tilt, u0 + len, v + tilt)
             }
             return Defect(kind: kind, p0: p0, lambda: lambda, fan: fan, gap: gap, p4: .zero,
-                          stops: rng.float(1.6, 4.0), emulsionSide: rng.chance(0.05), seed: seed)
+                          stops: rng.float(2.4, 4.3), emulsionSide: rng.chance(0.06), seed: seed)
 
         case .pinhole:
-            // Counter window / loose rivet: positioned near outer frame perimeter (never dead-center)
+            // Counter window / loose rivet: anchored near outer perimeter/corners
             let c: SIMD2<Float>
             if rng.chance(0.55) {
                 let top = rng.chance(0.5)
-                c = SIMD2<Float>(rng.float(0.08, 0.92), top ? rng.float(0.03, 0.22) : rng.float(0.78, 0.97))
+                c = SIMD2<Float>(rng.float(0.06, 0.94), top ? rng.float(0.03, 0.16) : rng.float(0.84, 0.97))
             } else {
                 let left = rng.chance(0.5)
-                c = SIMD2<Float>(left ? rng.float(-0.05, 0.20) : rng.float(0.80, 1.05), rng.float(0.10, 0.90))
+                c = SIMD2<Float>(left ? rng.float(0.02, 0.14) : rng.float(0.86, 0.98), rng.float(0.10, 0.90))
             }
-            // Aim roughly inward toward the frame with organic angular spread
             let inward = SIMD2<Float>(0.5 - c.x, 0.5 - c.y)
             let baseAng = atan2(inward.y, inward.x)
-            let ang = baseAng + rng.float(-0.85, 0.85)
+            let ang = baseAng + rng.float(-0.55, 0.55)
             let aim = c + SIMD2<Float>(cos(ang), sin(ang))
-            let radius = rng.logNormal(median: 0.065, sigma: 0.45, 0.022, 0.18)
+            let radius = rng.logNormal(median: 0.068, sigma: 0.32, 0.038, 0.14)
             return Defect(kind: kind, p0: SIMD4<Float>(c.x, c.y, aim.x, aim.y),
-                          lambda: rng.logNormal(median: 0.26, sigma: 0.50, 0.08, 0.75),
-                          fan: rng.float(0.20, 0.85),
-                          gap: SIMD4<Float>(0, 0, 0, rng.float(0.15, 0.5)),
+                          lambda: rng.logNormal(median: 0.23, sigma: 0.34, 0.13, 0.46),
+                          fan: rng.float(0.24, 0.72),
+                          gap: SIMD4<Float>(0, 0, 0, rng.float(0.18, 0.50)),
                           p4: SIMD4<Float>(radius, 0, 0, 0),
-                          stops: rng.float(1.8, 4.4), emulsionSide: rng.chance(0.08), seed: seed)
+                          stops: rng.float(2.5, 4.4), emulsionSide: rng.chance(0.08), seed: seed)
 
         case .mountFlare:
-            // Emulsion-side glow entering from the mirror box near one gate edge.
+            // Emulsion-side glow hugging one gate edge/corner (never a 70% milky white blob)
             let edge = Int(rng.float(0, 4))
-            let along = rng.float(0.1, 0.9)
-            let inset = rng.float(-0.12, 0.12)
+            let along = rng.float(0.12, 0.88)
+            let inset = rng.float(-0.04, 0.07)
             let c: SIMD2<Float>
             let rot: Float
             switch edge {
@@ -363,25 +378,32 @@ public enum LightLeakEngine {
             case 2: c = SIMD2(along, inset); rot = 0
             default: c = SIMD2(along, 1 - inset); rot = 0
             }
-            let axes = SIMD2<Float>(rng.float(0.18, 0.75), rng.float(0.06, 0.30))
+            let axes = SIMD2<Float>(rng.float(0.22, 0.54), rng.float(0.08, 0.22))
             return Defect(kind: kind, p0: SIMD4<Float>(c.x, c.y, axes.x, axes.y), lambda: 0, fan: 0,
-                          gap: SIMD4<Float>(rng.float(1.5, 4), 0, rng.float(0.6, 1.3), rng.float(0.2, 0.6)),
-                          p4: SIMD4<Float>(0, rot + rng.float(-0.25, 0.25), 0, 0),
-                          stops: rng.float(0.5, 3.0), emulsionSide: rng.chance(0.55), seed: seed)
+                          gap: SIMD4<Float>(rng.float(1.6, 3.8), 0, rng.float(0.6, 1.3), rng.float(0.22, 0.55)),
+                          p4: SIMD4<Float>(0, rot + rng.float(-0.22, 0.22), 0, 0),
+                          stops: rng.float(1.9, 3.4), emulsionSide: rng.chance(0.50), seed: seed)
 
         case .perforation:
+            // Localized 1..3 sprocket-hole flare along top/bottom rail (avoids uniform 8-tooth barcode)
             let top = rng.chance(0.5)
-            let v: Float = top ? -0.01 : 1.01
-            let u0 = rng.float(-0.15, 0.35)
-            return Defect(kind: kind, p0: SIMD4<Float>(u0, v, u0 + rng.float(0.55, 1.25), v),
-                          lambda: rng.logNormal(median: 0.11, sigma: 0.45, 0.045, 0.28),
-                          fan: rng.float(0.12, 0.55),
-                          gap: SIMD4<Float>(rng.float(1.5, 4.5), rng.float(0.0, 0.32), rng.float(0.6, 1.4), rng.float(0.12, 0.38)),
-                          p4: .zero, stops: rng.float(2.0, 4.4), emulsionSide: false, seed: seed)
+            let v: Float = top ? 0.0 : 1.0
+            let span = rng.float(0.20, 0.48)
+            let u0 = rng.float(-0.04, 1.04 - span)
+            return Defect(kind: kind, p0: SIMD4<Float>(u0, v, u0 + span, v),
+                          lambda: rng.logNormal(median: 0.15, sigma: 0.28, 0.09, 0.27),
+                          fan: rng.float(0.18, 0.52),
+                          gap: SIMD4<Float>(rng.float(2.2, 4.5), rng.float(0.14, 0.34), rng.float(0.65, 1.35), rng.float(0.15, 0.40)),
+                          p4: .zero, stops: rng.float(2.7, 4.5), emulsionSide: false, seed: seed)
 
         case .loadingFog:
-            return Defect(kind: kind, p0: .zero, lambda: 0.6, fan: 0, gap: .zero, p4: .zero,
-                          stops: 4, emulsionSide: false, seed: seed)
+            let s0 = rng.float(0.01, 0.10)
+            let edgeLambda = rng.float(0.05, 0.18)
+            let lambda = rng.float(0.13, 0.26)
+            return Defect(kind: kind, p0: SIMD4<Float>(s0, edgeLambda, 0, 0), lambda: lambda, fan: 0,
+                          gap: SIMD4<Float>(rng.float(1.2, 2.8), 0, 0, rng.float(0.2, 0.45)),
+                          p4: SIMD4<Float>(0, 0, rng.float(0.20, 0.75), 0),
+                          stops: rng.float(2.9, 4.5), emulsionSide: false, seed: seed)
         }
     }
 
@@ -401,12 +423,12 @@ public enum LightLeakEngine {
             let b = g * rng.logNormal(median: 0.11, sigma: 0.50, 0.02, 0.30)
             return SIMD3<Float>(1, g, b)
         }
-        if rng.chance(0.90) {
-            let g = rng.float(0.38, 0.76)
-            return SIMD3<Float>(1, g, g * rng.float(0.32, 0.72))
+        if rng.chance(0.92) {
+            let g = rng.float(0.36, 0.72)
+            return SIMD3<Float>(1, g, g * rng.float(0.28, 0.65))
         }
-        // Rare cool daylight leak through the lens mount
-        return SIMD3<Float>(rng.float(0.65, 0.9), rng.float(0.85, 1.0), 1)
+        // Rare warm-daylight emulsion-side leak through lens mount (golden cream rather than digital cold cyan)
+        return SIMD3<Float>(1.0, rng.float(0.84, 0.95), rng.float(0.68, 0.84))
     }
 
     // MARK: Recipe
@@ -422,12 +444,14 @@ public enum LightLeakEngine {
         let fogRoll = rng.float()
 
         let rollSeed = roll?.rollSeed ?? rng.next()
-        let frame = roll?.frameIndex ?? 8
-        let profile = cameraProfile(rollSeed: rollSeed)
+        let profile = cameraProfile(rollSeed: rollSeed, allowStandaloneFog: roll == nil)
+        let hasStandaloneFog = profile.defects.contains { $0.kind == .loadingFog }
+        let frame = roll?.frameIndex ?? (hasStandaloneFog ? 0 : 8)
 
-        // Roll-end fog only on the first frames of a real roll context.
+        // Roll-end fog only on the first frames of a genuine multi-frame roll (>= 6 frames).
+        let isMultiFrameRoll = (roll?.frameCount ?? 0) >= 6
         let fogChance: Float
-        switch (roll != nil, frame) {
+        switch (isMultiFrameRoll, frame) {
         case (true, 0): fogChance = 0.40
         case (true, 1): fogChance = 0.22
         case (true, 2): fogChance = 0.08
@@ -437,20 +461,20 @@ public enum LightLeakEngine {
         let hasLeak = leakRoll < probability
         guard hasLeak || hasFog else { return .none }
 
-        // Per-print exposure of the leak: most are subtle, a few are blown out.
-        let printGainStops = rng.normal() * 0.95
+        // Per-print exposure variation: bounded floor so active leaks are never imperceptible ghosts.
+        let printGainStops = max(-0.40, min(1.35, rng.normal() * 0.65))
 
         var sources: [LightLeakSourceGPU] = []
         if hasLeak {
-            var active = profile.defects.filter { _ in rng.chance(0.72) }
+            var active = profile.defects.filter { _ in rng.chance(0.75) }
             if active.isEmpty { active = [profile.defects[Int(rng.float(0, Float(profile.defects.count))) % profile.defects.count]] }
             for d in active {
-                let stops = d.stops + printGainStops + rng.normal() * 0.35
-                let intensity = 0.18 * pow(2, min(6.5, max(-1.5, stops)))
+                let stops = d.stops + printGainStops + rng.normal() * 0.25
+                let intensity = 0.18 * pow(2, min(6.5, max(1.35, stops)))
                 let t = transmission(emulsionSide: d.emulsionSide, rng: &rng)
                 sources.append(LightLeakSourceGPU(
                     p0: d.p0,
-                    p1: SIMD4<Float>(Float(d.kind.rawValue), intensity, d.lambda * rng.float(0.85, 1.2), d.fan),
+                    p1: SIMD4<Float>(Float(d.kind.rawValue), intensity, d.lambda * rng.float(0.90, 1.18), d.fan),
                     p2: SIMD4<Float>(t.x, t.y, t.z, d.seed),
                     p3: d.gap,
                     p4: d.p4
@@ -459,45 +483,63 @@ public enum LightLeakEngine {
         }
         if hasFog {
             let t = transmission(emulsionSide: false, rng: &rng)
-            let s0 = rng.float(0.0, 0.6)                          // fully fogged leader length (u units)
-            let lambda = rng.logNormal(median: 0.45, sigma: 0.45, 0.15, 1.4)
+            let s0 = rng.float(0.02, 0.35)
+            let lambda = rng.logNormal(median: 0.38, sigma: 0.38, 0.16, 0.95)
             sources.append(LightLeakSourceGPU(
                 p0: SIMD4<Float>(s0, rng.float(0.05, 0.25), 0, 0),
-                p1: SIMD4<Float>(Float(LightLeakSourceKind.loadingFog.rawValue), 0.18 * pow(2, rng.float(3.5, 6.5)), lambda, 0),
+                p1: SIMD4<Float>(Float(LightLeakSourceKind.loadingFog.rawValue), 0.18 * pow(2, rng.float(3.4, 5.8)), lambda, 0),
                 p2: SIMD4<Float>(t.x, t.y, t.z, rng.seed16()),
                 p3: SIMD4<Float>(rng.float(1.0, 3.0), 0, 0, rng.float(0.2, 0.5)),
-                p4: SIMD4<Float>(0, 0, rng.float(0.0, 0.8), 0)
+                p4: SIMD4<Float>(0, 0, rng.float(0.15, 0.8), 0)
             ))
         }
         sources = Array(sources.prefix(LightLeakFieldGPU.maxSources))
 
-        // Neighbouring frames' dwell: light that hit this stretch of film while it sat
-        // up/down-stream of the gate (gives continuity across adjacent frames).
+        // Neighbouring frames' dwell: subtle secondary echo (never overpowering the current frame).
         let dCur = dwell(rollSeed: rollSeed, frame: frame)
         let dPrev = dwell(rollSeed: rollSeed, frame: frame - 1)
         let dNext = dwell(rollSeed: rollSeed, frame: frame + 1)
-        let dwellW = SIMD3<Float>(min(2.5, dNext / dCur), 1, min(2.5, dPrev / dCur)) * rng.float(0.6, 1.0)
+        let dwellW = SIMD3<Float>(min(0.65, dNext / dCur), 1, min(0.65, dPrev / dCur)) * rng.float(0.25, 0.60)
         let dwellVec = SIMD3<Float>(dwellW.x, 1, dwellW.z)
 
         // Film advanced while light was leaking → one-sided streak along transport.
-        let smear: Float = rng.chance(0.28) ? rng.logNormal(median: 0.14, sigma: 0.8, 0.02, 0.7) : 0
-        let smearDecay = rng.float(0.0, 3.0)
+        let smear: Float = rng.chance(0.24) ? rng.logNormal(median: 0.13, sigma: 0.55, 0.03, 0.42) : 0
+        let smearDecay = rng.float(0.5, 2.8)
 
         // Scattering character: crisp (forward-scatter dominated) vs. milky.
         let crisp = rng.float()
         var w = SIMD4<Float>(0.40 * (crisp + 0.15), 0.30, 0.22, 0.20 * (1.25 - crisp))
         w /= (w.x + w.y + w.z + w.w)
-        let blurScale = rng.logNormal(median: 1.0, sigma: 0.4, 0.5, 2.0)
+        let blurScale = rng.logNormal(median: 0.95, sigma: 0.35, 0.5, 1.75)
 
-        // Occasional crisp shadow cast by the pressure plate / gate rail / shutter curtain.
-        var occ = SIMD4<Float>(0, 0, 0.01, 1)
+        // Gate-parallel mechanical baffle / pressure-plate step near the outer frame edge
+        // (strictly parallel to 35mm film gate axes — never a diagonal polygon cutting across mid-frame).
+        var occ = SIMD4<Float>(0, 0, 0.02, 1)
         var occNoise = SIMD2<Float>(0, 0)
-        if rng.chance(0.22) {
-            let axisAligned = rng.chance(0.7)
-            let base: Float = rng.chance(0.5) ? 0 : .pi / 2
-            let angle = axisAligned ? base + rng.float(-0.12, 0.12) : rng.float(0, 2 * .pi)
-            occ = SIMD4<Float>(angle, rng.float(-0.35, 0.35), rng.logNormal(median: 0.012, sigma: 0.6, 0.003, 0.05), rng.float(0.08, 0.5))
-            occNoise = SIMD2<Float>(rng.float(0.0, 0.012), rng.float(3, 12))
+        if rng.chance(0.16), let primary = sources.max(by: { $0.intensity < $1.intensity }) {
+            let srcCenter: SIMD2<Float>
+            switch primary.kind {
+            case .sealGap, .perforation:
+                srcCenter = SIMD2<Float>(0.5 * (primary.p0.x + primary.p0.z), 0.5 * (primary.p0.y + primary.p0.w))
+            case .pinhole, .mountFlare:
+                srcCenter = SIMD2<Float>(primary.p0.x, primary.p0.y)
+            case .loadingFog:
+                srcCenter = SIMD2<Float>(profile.transportSign >= 0 ? 0.0 : 1.0, 0.5)
+            }
+            let dx = (srcCenter.x - 0.5) * 1.5
+            let dy = srcCenter.y - 0.5
+            // Align baffle parallel to whichever gate edge the primary leak enters from
+            var angle: Float = (abs(dx) >= abs(dy)) ? 0.0 : (.pi / 2.0)
+            angle += rng.float(-0.015, 0.015)
+            let toSrc = SIMD2<Float>(dx, dy)
+            let nVec = SIMD2<Float>(cos(angle), sin(angle))
+            if simd_dot(toSrc, nVec) < 0 {
+                angle += .pi
+            }
+            let halfExtent: Float = (abs(dx) >= abs(dy)) ? 0.75 : 0.50
+            let stepPos = halfExtent * rng.float(0.28, 0.58)
+            occ = SIMD4<Float>(angle, stepPos, rng.float(0.018, 0.055), rng.float(0.28, 0.65))
+            occNoise = SIMD2<Float>(rng.float(0.0, 0.006), rng.float(3, 9))
         }
 
         return LightLeakRecipe(

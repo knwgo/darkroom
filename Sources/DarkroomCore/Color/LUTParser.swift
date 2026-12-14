@@ -4,6 +4,7 @@ import ImageIO
 import simd
 
 public struct LUT3D: Sendable {
+    public let cacheID: UUID
     public let title: String
     public let size: Int
     public let domainMin: SIMD3<Float>
@@ -13,12 +14,14 @@ public struct LUT3D: Sendable {
     public let data: [SIMD4<Float>]
 
     public init(
+        cacheID: UUID = UUID(),
         title: String,
         size: Int,
         domainMin: SIMD3<Float> = SIMD3<Float>(0, 0, 0),
         domainMax: SIMD3<Float> = SIMD3<Float>(1, 1, 1),
         data: [SIMD4<Float>]
     ) {
+        self.cacheID = cacheID
         self.title = title
         self.size = size
         self.domainMin = domainMin
@@ -405,14 +408,13 @@ public enum LUTParser {
         var data = [SIMD4<Float>]()
         data.reserveCapacity(count)
         bytes.withUnsafeBytes { rawPtr in
-            let base = rawPtr.baseAddress!.advanced(by: 8)
-            let u16Ptr = base.assumingMemoryBound(to: UInt16.self)
+            let p = rawPtr.bindMemory(to: UInt8.self)
             for i in 0..<count {
-                let idx = i * 3
-                let r = Float(UInt16(littleEndian: u16Ptr[idx])) / 65535.0
-                let g = Float(UInt16(littleEndian: u16Ptr[idx + 1])) / 65535.0
-                let b = Float(UInt16(littleEndian: u16Ptr[idx + 2])) / 65535.0
-                data.append(SIMD4<Float>(r, g, b, 1.0))
+                let off = 8 + i * 6
+                let ur = UInt16(p[off]) | (UInt16(p[off + 1]) << 8)
+                let ug = UInt16(p[off + 2]) | (UInt16(p[off + 3]) << 8)
+                let ub = UInt16(p[off + 4]) | (UInt16(p[off + 5]) << 8)
+                data.append(SIMD4<Float>(Float(ur) / 65535.0, Float(ug) / 65535.0, Float(ub) / 65535.0, 1.0))
             }
         }
 

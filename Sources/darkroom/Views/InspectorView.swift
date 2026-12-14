@@ -564,10 +564,10 @@ struct InspectorView: View {
                         style: .ghost,
                         compact: true
                     ) {
-                        viewModel.params.geometry.resetCrop()
-                        viewModel.params.geometry.straightenDegrees = 0
-                        viewModel.params.geometry.rotationSteps90 = 0
+                        var next = viewModel.params
+                        next.geometry = GeometrySettings()
                         viewModel.draftCrop = CGRect(x: 0, y: 0, width: 1, height: 1)
+                        viewModel.params = next
                     }
                 }
             }

@@ -109,6 +109,7 @@ public final class RenderEngine: @unchecked Sendable {
     public let clarityPreparePipeline: MTLComputePipelineState
     public let clarityABPipeline: MTLComputePipelineState
     public let clarityCompositePipeline: MTLComputePipelineState
+    public let filmGrainPipeline: MTLComputePipelineState
     public let blindDevelopPipeline: MTLComputePipelineState
     public let lightLeakRenderPipeline: MTLComputePipelineState
     public let lightLeakSmearPipeline: MTLComputePipelineState
@@ -123,11 +124,11 @@ public final class RenderEngine: @unchecked Sendable {
     private var cachedCurves: ToneCurves?
 
     private var cachedLUTTexture: MTLTexture?
-    private var cachedLUTTitle: String?
-    private var cachedLUTSize: Int = 0
+    private var cachedLUTID: UUID?
 
     // Dedicated scratch pool for interactive preview rendering (used only by renderPreviewAsync)
     private let previewLock = NSLock()
+    private var isPreviewPoolInFlight: Bool = false
     private var previewOutputRing: [MTLTexture] = []
     private var previewRingIndex: Int = 0
     private var previewWorkTex0: MTLTexture?
@@ -136,8 +137,8 @@ public final class RenderEngine: @unchecked Sendable {
     private var previewMistB: MTLTexture?
     private var previewHaloA: MTLTexture?
     private var previewHaloB: MTLTexture?
-    private let previewHistogramBuffer: MTLBuffer
     private let histogramBins: Int = 64
+    private let histogramBufferLength: Int = (64 * 4 + 2) * MemoryLayout<UInt32>.stride
 
     public init() throws {
         guard let device = MTLCreateSystemDefaultDevice(),
@@ -167,6 +168,7 @@ public final class RenderEngine: @unchecked Sendable {
               let clarPrepFn = library.makeFunction(name: "clarity_prepare"),
               let clarABFn = library.makeFunction(name: "clarity_ab"),
               let clarCompFn = library.makeFunction(name: "clarity_composite"),
+              let grainFn = library.makeFunction(name: "film_grain_apply"),
               let blindFn = library.makeFunction(name: "blind_develop_apply"),
               let leakRenderFn = library.makeFunction(name: "light_leak_render"),
               let leakSmearFn = library.makeFunction(name: "light_leak_smear"),
@@ -182,6 +184,7 @@ public final class RenderEngine: @unchecked Sendable {
             self.clarityPreparePipeline = try device.makeComputePipelineState(function: clarPrepFn)
             self.clarityABPipeline = try device.makeComputePipelineState(function: clarABFn)
             self.clarityCompositePipeline = try device.makeComputePipelineState(function: clarCompFn)
+            self.filmGrainPipeline = try device.makeComputePipelineState(function: grainFn)
             self.blindDevelopPipeline = try device.makeComputePipelineState(function: blindFn)
             self.lightLeakRenderPipeline = try device.makeComputePipelineState(function: leakRenderFn)
             self.lightLeakSmearPipeline = try device.makeComputePipelineState(function: leakSmearFn)
@@ -248,12 +251,48 @@ public final class RenderEngine: @unchecked Sendable {
             bytesPerRow: 8
         )
         self.dummyLeakTexture = dummyLeak
+    }
 
-        let histByteCount = (64 * 4 + 2) * MemoryLayout<UInt32>.stride
-        guard let histBuf = device.makeBuffer(length: histByteCount, options: .storageModeShared) else {
-            throw RenderEngineError.textureAllocationFailed
+    /// Exact inscribed zoom factor `k <= 1` that keeps all 4 corners inside `[0, 1]^2` after rotating by `degrees`.
+    public static func straightenInscribedScale(aspect: Double, degrees: Float) -> Double {
+        let rad = abs(Double(degrees)) * Double.pi / 180.0
+        guard rad > 1e-6 else { return 1.0 }
+        let safeAspect = max(0.05, aspect)
+        let maxAxisRatio = max(safeAspect, 1.0 / safeAspect)
+        let denom = abs(cos(rad)) + maxAxisRatio * abs(sin(rad))
+        return denom > 1e-6 ? min(1.0, 1.0 / denom) : 1.0
+    }
+
+    /// Computes the minimum uncropped `source` long-edge resolution needed so that after 90° rotation,
+    /// auto-inscribed straighten zoom, and `(cropWidth, cropHeight)` cropping, the output still reaches `targetMaxLongEdge`
+    /// without upscaling (`nil` means decode full native sensor resolution).
+    public static func requiredSourceLongEdge(
+        sourceWidth: Int,
+        sourceHeight: Int,
+        geometry: GeometrySettings,
+        targetMaxLongEdge: Int?
+    ) -> Int? {
+        guard let targetEdge = targetMaxLongEdge else { return nil }
+        let cropW = max(0.05, Double(geometry.cropWidth))
+        let cropH = max(0.05, Double(geometry.cropHeight))
+        guard sourceWidth > 0, sourceHeight > 0 else {
+            let fallbackScale = min(cropW, cropH) * straightenInscribedScale(aspect: 1.5, degrees: geometry.straightenDegrees)
+            return Int((Double(targetEdge) / max(0.05, fallbackScale)).rounded(.up))
         }
-        self.previewHistogramBuffer = histBuf
+
+        let isSwapped = (geometry.rotationSteps90 % 2) != 0
+        let rotW = Double(isSwapped ? sourceHeight : sourceWidth)
+        let rotH = Double(isSwapped ? sourceWidth : sourceHeight)
+        let rotAspect = rotW / max(1.0, rotH)
+        let inscribe = straightenInscribedScale(aspect: rotAspect, degrees: geometry.straightenDegrees)
+
+        let effectiveNativeLong = max(1.0, max(rotW * cropW, rotH * cropH) * inscribe)
+        let nativeLong = Double(max(sourceWidth, sourceHeight))
+        if Double(targetEdge) >= effectiveNativeLong {
+            return nil
+        }
+        let needed = Int((nativeLong * Double(targetEdge) / effectiveNativeLong).rounded(.up))
+        return needed >= Int(nativeLong) ? nil : max(targetEdge, needed)
     }
 
     public static func computeOutputDimensions(
@@ -291,7 +330,8 @@ public final class RenderEngine: @unchecked Sendable {
         targetMaxLongEdge: Int? = nil,
         storageMode: MTLStorageMode = .shared,
         blindRecipe: BlindDevelopRecipe? = nil,
-        grainPhysics: GrainPhysicsOptions = GrainPhysicsOptions()
+        grainPhysics: GrainPhysicsOptions = GrainPhysicsOptions(),
+        generateMipmaps: Bool = false
     ) throws -> MTLTexture {
         let dims = Self.computeOutputDimensions(
             sourceWidth: source.width,
@@ -300,11 +340,12 @@ public final class RenderEngine: @unchecked Sendable {
             targetMaxLongEdge: targetMaxLongEdge
         )
 
+        let wantMipmaps = generateMipmaps && (dims.width > 1 || dims.height > 1)
         let outDesc = MTLTextureDescriptor.texture2DDescriptor(
             pixelFormat: .rgba16Float,
             width: dims.width,
             height: dims.height,
-            mipmapped: false
+            mipmapped: wantMipmaps
         )
         outDesc.usage = [.shaderRead, .shaderWrite, .renderTarget]
         outDesc.storageMode = storageMode
@@ -363,6 +404,11 @@ public final class RenderEngine: @unchecked Sendable {
 
         encoder.endEncoding()
 
+        if dstTexture.mipmapLevelCount > 1, let blit = cmdBuffer.makeBlitCommandEncoder() {
+            blit.generateMipmaps(for: dstTexture)
+            blit.endEncoding()
+        }
+
         cmdBuffer.commit()
         cmdBuffer.waitUntilCompleted()
 
@@ -390,7 +436,13 @@ public final class RenderEngine: @unchecked Sendable {
                 targetMaxLongEdge: nil
             )
 
+            let glowDims = Self.computeGlowDimensions(dims: dims)
+            guard let histBuf = device.makeBuffer(length: histogramBufferLength, options: .storageModeShared) else {
+                throw RenderEngineError.textureAllocationFailed
+            }
+
             previewLock.lock()
+            let usesSharedPool: Bool
             let dstTexture: MTLTexture
             let work0: MTLTexture
             let work1: MTLTexture
@@ -399,43 +451,80 @@ public final class RenderEngine: @unchecked Sendable {
             let haloA: MTLTexture
             let haloB: MTLTexture
             do {
-                dstTexture = try nextPreviewOutputTexture(width: dims.width, height: dims.height)
-                let glowDims = Self.computeGlowDimensions(dims: dims)
-                work0 = try ensureScratchTexture(&previewWorkTex0, width: dims.width, height: dims.height)
-                work1 = try ensureScratchTexture(&previewWorkTex1, width: dims.width, height: dims.height)
-                mistA = try ensureScratchTexture(&previewMistA, width: glowDims.w, height: glowDims.h)
-                mistB = try ensureScratchTexture(&previewMistB, width: glowDims.w, height: glowDims.h)
-                haloA = try ensureScratchTexture(&previewHaloA, width: glowDims.w, height: glowDims.h)
-                haloB = try ensureScratchTexture(&previewHaloB, width: glowDims.w, height: glowDims.h)
+                if !isPreviewPoolInFlight {
+                    usesSharedPool = true
+                    isPreviewPoolInFlight = true
+                    dstTexture = try nextPreviewOutputTexture(width: dims.width, height: dims.height)
+                    work0 = try ensureScratchTexture(&previewWorkTex0, width: dims.width, height: dims.height)
+                    work1 = try ensureScratchTexture(&previewWorkTex1, width: dims.width, height: dims.height)
+                    mistA = try ensureScratchTexture(&previewMistA, width: glowDims.w, height: glowDims.h)
+                    mistB = try ensureScratchTexture(&previewMistB, width: glowDims.w, height: glowDims.h)
+                    haloA = try ensureScratchTexture(&previewHaloA, width: glowDims.w, height: glowDims.h)
+                    haloB = try ensureScratchTexture(&previewHaloB, width: glowDims.w, height: glowDims.h)
+                } else {
+                    usesSharedPool = false
+                    var tmpOut: MTLTexture?
+                    var tw0: MTLTexture?, tw1: MTLTexture?
+                    var tmA: MTLTexture?, tmB: MTLTexture?, thA: MTLTexture?, thB: MTLTexture?
+                    let outDesc = MTLTextureDescriptor.texture2DDescriptor(
+                        pixelFormat: .rgba16Float,
+                        width: dims.width,
+                        height: dims.height,
+                        mipmapped: false
+                    )
+                    outDesc.usage = [.shaderRead, .shaderWrite, .renderTarget]
+                    outDesc.storageMode = .private
+                    tmpOut = device.makeTexture(descriptor: outDesc)
+                    guard let out = tmpOut else { throw RenderEngineError.textureAllocationFailed }
+                    dstTexture = out
+                    work0 = try ensureScratchTexture(&tw0, width: dims.width, height: dims.height)
+                    work1 = try ensureScratchTexture(&tw1, width: dims.width, height: dims.height)
+                    mistA = try ensureScratchTexture(&tmA, width: glowDims.w, height: glowDims.h)
+                    mistB = try ensureScratchTexture(&tmB, width: glowDims.w, height: glowDims.h)
+                    haloA = try ensureScratchTexture(&thA, width: glowDims.w, height: glowDims.h)
+                    haloB = try ensureScratchTexture(&thB, width: glowDims.w, height: glowDims.h)
+                }
                 previewLock.unlock()
             } catch {
                 previewLock.unlock()
                 throw error
             }
 
+            let releasePoolIfNeeded: @Sendable () -> Void = { [weak self] in
+                guard usesSharedPool, let self = self else { return }
+                self.previewLock.lock()
+                self.isPreviewPoolInFlight = false
+                self.previewLock.unlock()
+            }
+
             guard let cmdBuffer = commandQueue.makeCommandBuffer(),
                   let encoder = cmdBuffer.makeComputeCommandEncoder() else {
+                releasePoolIfNeeded()
                 throw RenderEngineError.commandBufferFailed
             }
 
             let workPool = [work0, work1]
             let glowPool = [mistA, mistB, haloA, haloB]
 
-            try encodePipeline(
-                encoder: encoder,
-                source: source,
-                dstTexture: dstTexture,
-                dims: dims,
-                params: params,
-                lut: lut,
-                blindRecipe: nil,
-                grainPhysics: grainPhysics,
-                workTexProvider: { idx in workPool[idx] },
-                glowTexProvider: { slot, _, _ in glowPool[slot] }
-            )
+            do {
+                try encodePipeline(
+                    encoder: encoder,
+                    source: source,
+                    dstTexture: dstTexture,
+                    dims: dims,
+                    params: params,
+                    lut: lut,
+                    blindRecipe: nil,
+                    grainPhysics: grainPhysics,
+                    workTexProvider: { idx in workPool[idx] },
+                    glowTexProvider: { slot, _, _ in glowPool[slot] }
+                )
+            } catch {
+                encoder.endEncoding()
+                releasePoolIfNeeded()
+                throw error
+            }
 
-            // Zero histogram buffer and encode GPU histogram pass on the same command buffer
-            memset(previewHistogramBuffer.contents(), 0, previewHistogramBuffer.length)
             let gridW: UInt32 = 160
             let gridH: UInt32 = 120
             let bins = UInt32(histogramBins)
@@ -443,7 +532,7 @@ public final class RenderEngine: @unchecked Sendable {
 
             encoder.setComputePipelineState(histogramPipeline)
             encoder.setTexture(dstTexture, index: 0)
-            encoder.setBuffer(previewHistogramBuffer, offset: 0, index: 0)
+            encoder.setBuffer(histBuf, offset: 0, index: 0)
             encoder.setBytes(&gridInfo, length: MemoryLayout<SIMD4<UInt32>>.stride, index: 1)
 
             let histDispatch = Self.dispatchSizes(for: histogramPipeline, width: Int(gridW), height: Int(gridH))
@@ -451,10 +540,10 @@ public final class RenderEngine: @unchecked Sendable {
 
             encoder.endEncoding()
 
-            let histBuf = previewHistogramBuffer
             let binCount = histogramBins
             let sampledTotal = Int(gridW * gridH)
             cmdBuffer.addCompletedHandler { buf in
+                releasePoolIfNeeded()
                 if buf.status != .completed {
                     completion(.failure(RenderEngineError.commandBufferFailed))
                     return
@@ -608,6 +697,13 @@ public final class RenderEngine: @unchecked Sendable {
 
         let isBWStock = CuratedFilmCatalog.stock(for: params.filmLUT.selectedPresetID)?.category == .blackAndWhite
         let effectiveLUTIntensity: Float = isBWStock ? 1.0 : params.filmLUT.intensity
+        let lutModeFlag: Float = (lut == nil) ? 0.0 : (isBWStock ? 2.0 : 1.0)
+        let hasOpticalPostPasses = (params.sharpness < -0.001)
+            || (abs(params.clarity) > 0.001)
+            || (params.mist > 0.001)
+            || (params.halation.intensity > 0.001)
+        let grainActive = (params.grain.profile != .none) && (params.grain.intensity > 0.0001)
+        let inlineGrainFlag: Float = (grainActive && !hasOpticalPostPasses) ? 1.0 : 0.0
 
         var uniforms = ProcessUniforms(
             basic0: SIMD4<Float>(params.exposure, params.contrast, params.highlights, params.shadows),
@@ -628,7 +724,7 @@ public final class RenderEngine: @unchecked Sendable {
                 lut?.domainMin.x ?? 0,
                 lut?.domainMin.y ?? 0,
                 lut?.domainMin.z ?? 0,
-                lut != nil ? 1.0 : 0.0
+                lutModeFlag
             ),
             lutMax: SIMD4<Float>(
                 lut?.domainMax.x ?? 1,
@@ -640,7 +736,7 @@ public final class RenderEngine: @unchecked Sendable {
                 params.grain.profile == .none ? 0.0 : params.grain.intensity,
                 params.grain.size,
                 params.grain.roughness,
-                (CuratedFilmCatalog.stock(for: params.filmLUT.selectedPresetID)?.category == .blackAndWhite) ? 0.0 : params.grain.chromaAmount
+                isBWStock ? 0.0 : params.grain.chromaAmount
             ),
             cropRect: SIMD4<Float>(
                 params.geometry.cropX,
@@ -664,8 +760,8 @@ public final class RenderEngine: @unchecked Sendable {
             optics0: SIMD4<Float>(
                 params.fade,
                 params.vignette,
-                params.mist,
-                params.clarity
+                inlineGrainFlag,
+                LightLeakEngine.emulsionKnee
             ),
             optics1: SIMD4<Float>(
                 params.sharpness,
@@ -776,7 +872,7 @@ public final class RenderEngine: @unchecked Sendable {
         }
 
         enum PostPass {
-            case desharpen, clarity, mist, halation, blind
+            case desharpen, clarity, mist, halation, grain, blind
         }
 
         var activePasses: [PostPass] = []
@@ -784,6 +880,7 @@ public final class RenderEngine: @unchecked Sendable {
         if abs(params.clarity) > 0.001 { activePasses.append(.clarity) }
         if params.mist > 0.001 { activePasses.append(.mist) }
         if params.halation.intensity > 0.001 { activePasses.append(.halation) }
+        if grainActive && hasOpticalPostPasses { activePasses.append(.grain) }
         if let r = blindRecipe,
            (r.unevenStrength > 0.001 || r.dustCount > 0 || r.fiberCount > 0 || r.scratchCount > 0) {
             activePasses.append(.blind)
@@ -937,6 +1034,14 @@ public final class RenderEngine: @unchecked Sendable {
                 encoder.setBytes(&compParams, length: MemoryLayout<SIMD4<Float>>.stride, index: 0)
                 encoder.dispatchThreadgroups(haloCompDispatch.groups, threadsPerThreadgroup: haloCompDispatch.threadsPerGroup)
 
+            case .grain:
+                let grainDispatch = Self.dispatchSizes(for: filmGrainPipeline, width: dims.width, height: dims.height)
+                encoder.setComputePipelineState(filmGrainPipeline)
+                encoder.setTexture(currentInput, index: 0)
+                encoder.setTexture(target, index: 1)
+                encoder.setBytes(&uniforms, length: MemoryLayout<ProcessUniforms>.stride, index: 0)
+                encoder.dispatchThreadgroups(grainDispatch.groups, threadsPerThreadgroup: grainDispatch.threadsPerGroup)
+
             case .blind:
                 if let recipe = blindRecipe {
                     let seedFloat = Float(recipe.seed % 65521) + 1.0
@@ -1004,8 +1109,7 @@ public final class RenderEngine: @unchecked Sendable {
     private func getOrBuildLUTTexture(lut: LUT3D) throws -> MTLTexture {
         cacheLock.lock()
         if let cached = cachedLUTTexture,
-           cachedLUTTitle == lut.title,
-           cachedLUTSize == lut.size {
+           cachedLUTID == lut.cacheID {
             cacheLock.unlock()
             return cached
         }
@@ -1038,8 +1142,7 @@ public final class RenderEngine: @unchecked Sendable {
 
         cacheLock.lock()
         cachedLUTTexture = tex
-        cachedLUTTitle = lut.title
-        cachedLUTSize = lut.size
+        cachedLUTID = lut.cacheID
         cacheLock.unlock()
         return tex
     }
@@ -1082,10 +1185,10 @@ public final class RenderEngine: @unchecked Sendable {
             let b = max(0, min(1, Float(Float16(bitPattern: pixels[base + 2]))))
             let l = 0.2126 * r + 0.7152 * g + 0.0722 * b
 
-            rBins[min(maxIdx, Int(r * Float(maxIdx)))] += 1
-            gBins[min(maxIdx, Int(g * Float(maxIdx)))] += 1
-            bBins[min(maxIdx, Int(b * Float(maxIdx)))] += 1
-            lBins[min(maxIdx, Int(l * Float(maxIdx)))] += 1
+            rBins[min(maxIdx, Int(r * Float(bins)))] += 1
+            gBins[min(maxIdx, Int(g * Float(bins)))] += 1
+            bBins[min(maxIdx, Int(b * Float(bins)))] += 1
+            lBins[min(maxIdx, Int(l * Float(bins)))] += 1
 
             if l <= 0.005 { shadowClipCount += 1 }
             if l >= 0.995 { hiClipCount += 1 }
