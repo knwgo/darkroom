@@ -75,7 +75,7 @@ An optional, unrepeatable export mode with no live preview. On export, each prin
 ---
 
 ### Lightweight Culling & Export
-- **One Folder, One Roll**: Designed for real shoots like a trip or street walk — drop in a folder to start a working roll that remembers your culling and edits, then remove it once archived. No heavy, sprawling catalog database like Lightroom or Capture One.
+- **One Folder, One Roll**: Designed for real shoots like a trip or street walk — drop in a folder to start a working roll that remembers your culling and edits, then remove it once archived, without maintaining a large catalog library.
 - **Fast Culling with a Safety Net**: Filter by Picks, Stars, and `Untagged / Ready to Print / Printed` status. Before clearing rejects, review them in a thumbnail sheet and rescue any keeper in one click — confirmed rejects go strictly to the macOS Trash, never permanently deleted.
 - **Framing & Social-Ready Export**: Classic film aspect-ratio crops, 90° rotation, and a 3×3 straighten grid. Export your full-resolution master archive with default folder, filename conflict rules, and quality-first MB size limits, and optionally save a companion copy (`_4k` / `_2048px` / `_1200px`) alongside it — sized for crisp social media sharing without heavy platform re-compression.
 
