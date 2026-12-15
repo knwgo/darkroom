@@ -1,0 +1,83 @@
+name: Sync to CNB
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Optional existing GitHub Release tag to mirror to CNB (e.g. v0.0.8)'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Push branches and tags to CNB
+        env:
+          CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
+        run: |
+          if [ -z "$CNB_TOKEN" ]; then
+            echo "CNB_TOKEN not configured; skipping CNB sync."
+            exit 0
+          fi
+          git fetch origin main --tags
+          git push "https://cnb:${CNB_TOKEN}@cnb.cool/kaynw/darkroom.git" refs/remotes/origin/main:refs/heads/main --force
+          git push "https://cnb:${CNB_TOKEN}@cnb.cool/kaynw/darkroom.git" --tags --force
+
+      - name: Mirror GitHub Release to CNB if missing or requested
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CNB_TOKEN: ${{ secrets.CNB_TOKEN }}
+          REQUESTED_TAG: ${{ inputs.release_tag }}
+        run: |
+          if [ -z "$CNB_TOKEN" ]; then
+            echo "CNB_TOKEN not configured; skipping CNB release mirror."
+            exit 0
+          fi
+
+          TAG_NAME="$REQUESTED_TAG"
+          if [ -z "$TAG_NAME" ]; then
+            TAG_NAME="$(gh release view --json tagName -q .tagName 2>/dev/null || true)"
+            if [ -z "$TAG_NAME" ]; then
+              echo "No GitHub Release found; skipping."
+              exit 0
+            fi
+            STATUS="$(curl -sS -o /dev/null -w '%{http_code}' \
+              -H 'Accept: application/vnd.cnb.api+json' \
+              -H "Authorization: Bearer ${CNB_TOKEN}" \
+              "https://api.cnb.cool/kaynw/darkroom/-/releases/tags/${TAG_NAME}")"
+            if [ "$STATUS" = "200" ]; then
+              echo "CNB already has release ${TAG_NAME}; skipping."
+              exit 0
+            fi
+          fi
+
+          mkdir -p cnb_release_assets
+          gh release download "$TAG_NAME" --dir cnb_release_assets
+          gh release view "$TAG_NAME" --json body -q .body > release_notes.md || true
+
+          shopt -s nullglob
+          ASSET_ARGS=()
+          for f in cnb_release_assets/*; do
+            [ -f "$f" ] && ASSET_ARGS+=(--asset "$f")
+          done
+
+          python3 scripts/publish-cnb-release.py \
+            --repo kaynw/darkroom \
+            --tag "$TAG_NAME" \
+            --name "darkroom ${TAG_NAME}" \
+            --body-file release_notes.md \
+            "${ASSET_ARGS[@]}"

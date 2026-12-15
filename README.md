@@ -11,7 +11,7 @@
 
 ## 下载与安装
 
-1. 前往 [**GitHub Releases**](https://github.com/knwgo/darkroom/releases/latest) 下载最新的 `darkroom-v*-macos-arm64.zip`。
+1. 下载最新的 `darkroom-v*-macos-arm64.zip`：[**国内镜像（CNB）**](https://cnb.cool/kaynw/darkroom/-/releases) ｜ [**GitHub Releases**](https://github.com/knwgo/darkroom/releases/latest)。
 2. 解压后将 `darkroom.app` 拖入「应用程序（Applications）」文件夹。
 
 > [!IMPORTANT]

@@ -11,7 +11,7 @@
 
 ## Download & Install
 
-1. Download the latest `darkroom-v*-macos-arm64.zip` from [**GitHub Releases**](https://github.com/knwgo/darkroom/releases/latest).
+1. Download the latest `darkroom-v*-macos-arm64.zip` from [**GitHub Releases**](https://github.com/knwgo/darkroom/releases/latest) (China mirror: [**CNB Releases**](https://cnb.cool/kaynw/darkroom/-/releases)).
 2. Unzip it and drag `darkroom.app` into your `/Applications` folder.
 
 > [!IMPORTANT]
