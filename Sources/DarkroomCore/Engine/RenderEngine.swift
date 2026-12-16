@@ -103,6 +103,9 @@ public final class RenderEngine: @unchecked Sendable {
     public let device: MTLDevice
     public let commandQueue: MTLCommandQueue
     public let ciContext: CIContext
+    /// Dedicated low-priority CIContext on a separate Metal command queue for background full-res RAW
+    /// demosaicing, neighbor proxy prefetching, and Light-Table thumbnails so interactive 2048px switching never stalls.
+    public let backgroundCIContext: CIContext
     public let computePipeline: MTLComputePipelineState
     public let halationExtractPipeline: MTLComputePipelineState
     public let halationBlurPipeline: MTLComputePipelineState
@@ -148,10 +151,18 @@ public final class RenderEngine: @unchecked Sendable {
         }
         self.device = device
         self.commandQueue = queue
-        self.ciContext = CIContext(mtlDevice: device, options: [
-            .workingColorSpace: CGColorSpace(name: CGColorSpace.extendedLinearSRGB)!,
+        let linearSpace = CGColorSpace(name: CGColorSpace.extendedLinearSRGB)!
+        self.ciContext = CIContext(mtlCommandQueue: queue, options: [
+            .workingColorSpace: linearSpace,
             .workingFormat: CIFormat.RGBAh,
             .cacheIntermediates: false
+        ])
+        let bgQueue = device.makeCommandQueue() ?? queue
+        self.backgroundCIContext = CIContext(mtlCommandQueue: bgQueue, options: [
+            .workingColorSpace: linearSpace,
+            .workingFormat: CIFormat.RGBAh,
+            .cacheIntermediates: false,
+            .priorityRequestLow: true
         ])
 
         let library: MTLLibrary
@@ -718,6 +729,7 @@ public final class RenderEngine: @unchecked Sendable {
         let processCode: Float = selectedStock?.process.shaderCode ?? 0.0
         let effectiveLUTIntensity: Float = isBWStock ? 1.0 : params.filmLUT.intensity
         let lutModeFlag: Float = (lut == nil) ? 0.0 : (isBWStock ? 2.0 : 1.0)
+        let stockExposureEV: Float = (lut == nil) ? 0.0 : ((selectedStock?.exposureBiasEV ?? 0.0) * effectiveLUTIntensity)
         let halationActive = params.halation.intensity > 0.001
         let hasOpticalPostPasses = (params.sharpness < -0.001)
             || (abs(params.clarity) > 0.001)
@@ -795,7 +807,7 @@ public final class RenderEngine: @unchecked Sendable {
                 processCode,
                 grainSeedFloat,
                 halationActive ? 1.0 : 0.0,
-                0.0
+                stockExposureEV
             )
         )
 

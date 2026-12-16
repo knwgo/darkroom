@@ -57,7 +57,8 @@ public final class RAWLoader: Sendable {
         guard Self.isSupportedRAW(url: url) else {
             throw RAWLoaderError.unsupportedFormat(url.pathExtension)
         }
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else {
+        let srcOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, srcOptions as CFDictionary) else {
             throw RAWLoaderError.metadataReadFailed(url)
         }
 
@@ -121,7 +122,8 @@ public final class RAWLoader: Sendable {
     /// Reads the strict EXIF capture date (`DateTimeOriginal`, falling back only to `DateTimeDigitized`).
     /// Never uses file modification date or TIFF DateTime. Returns `YYYY.MM.DD` or `nil`.
     public func loadCaptureDateString(from url: URL) -> String? {
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil),
+        let srcOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, srcOptions as CFDictionary),
               let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
               let exif = props[kCGImagePropertyExifDictionary] as? [CFString: Any] else {
             return nil
@@ -221,9 +223,10 @@ public final class RAWLoader: Sendable {
 
     /// Extracts a fast embedded JPEG thumbnail (or falls back to draft RAW decode) for Contact Sheet / Loupe.
     public func loadThumbnail(from url: URL, maxPixelSize: Int = 480) -> CGImage? {
+        let srcOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
         guard FileManager.default.fileExists(atPath: url.path),
               Self.isSupportedRAW(url: url),
-              let source = CGImageSourceCreateWithURL(url as CFURL, nil) else {
+              let source = CGImageSourceCreateWithURL(url as CFURL, srcOptions as CFDictionary) else {
             return nil
         }
 

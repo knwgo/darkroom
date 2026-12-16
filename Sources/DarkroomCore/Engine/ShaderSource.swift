@@ -19,7 +19,7 @@ public enum ShaderSource {
         float4 grainPhysics; // multiLayerNPS, crowdedEmulsions, emulsionMTF, exposureCoupling
         float4 optics0;     // fade, vignette, inlineGrain (0/1), leakKnee
         float4 optics1;     // sharpness, hasLeak (0/1), leakMargin, leakSeed
-        float4 film0;       // processCode (0=none, 1=colorNeg, 2=bwNeg, 3=slide, 4=instant), grainSeed, storeHDRAlpha (0/1), reserved
+        float4 film0;       // processCode (0=none, 1=colorNeg, 2=bwNeg, 3=slide, 4=instant), grainSeed, storeHDRAlpha (0/1), stockExposureEV
     };
 
     struct DisplayUniforms {
@@ -288,6 +288,17 @@ public enum ShaderSource {
         return blended * (1.05f * roughGain);
     }
 
+    // Soft organic C-41 dye-cloud fluctuation (no discrete Voronoi silverCrystalNoise facets;
+    // coupler dye clouds diffuse ~10-15 um into soft overlapping spheres with lower NPS cutoff).
+    inline float dyeCloudNoise(float2 p, float roughness) {
+        const float2x2 rot1 = float2x2(0.80f, -0.60f, 0.60f, 0.80f);
+        float r = clamp(roughness, 0.0f, 1.0f);
+        float n1 = valueNoise(p);
+        float n2 = valueNoise((rot1 * p) * 1.85f + float2(23.7f, 41.3f));
+        float w2 = mix(0.18f, 0.42f, r);
+        return (n1 * 0.88f + n2 * w2) * rsqrt(0.7744f + w2 * w2) * 1.12f;
+    }
+
     // Grain coordinates in crystal-cell units, anchored to the final (cropped / straightened) print frame:
     // for a digital photo the crop IS the photograph, so grain keeps the same size relative to the finished
     // frame regardless of crop or straighten zoom, and the field is identical across preview proxy / full-res /
@@ -362,22 +373,35 @@ public enum ShaderSource {
             acc.x *= min(1.0f, 2.0f * sqrt(corrArea / (corrArea + footprint * footprint)));
         }
 
-        // Dye-layer (chromatic) grain is sampled once at the pixel centre and area-integrated analytically:
-        // chroma noise is visually secondary, and this keeps the low-res preview cost close to a single tap.
+        // Dye-layer (chromatic) grain: lower spatial frequency (~0.38-0.55x of silver crystals) + soft
+        // dye-cloud morphology + 2-tap diagonal aperture integration to prevent 2048px chroma aliasing
+        // and 1:1 digital red/blue pixel speckles.
         if (hasChroma) {
-            float chromaSelwyn = sqrt(0.5f / (0.5f + footprint * footprint));
-            float2 c = filmCoord;
-            if (multiLayer) {
-                // Multi-Layer Dye Cloud NPS: R medium (0.94x, softer), G finest (1.08x), B coarsest (0.72x)
-                acc.y = filmNoise(c * 0.94f + float2(19.7f, 7.3f), grainRoughness * 0.80f);
-                acc.z = filmNoise(c * 1.08f + float2(5.3f, 11.7f), grainRoughness);
-                acc.w = filmNoise(c * 0.72f + float2(41.1f, 23.9f), grainRoughness * 0.55f);
-            } else {
-                float2 cc = c * 0.70f;
-                acc.y = filmNoise(cc + float2(19.7f, 7.3f), grainRoughness * 0.5f);
-                acc.z = filmNoise(cc + float2(41.1f, 23.9f), grainRoughness * 0.5f);
+            int cTaps = (footprint < 0.36f) ? 1 : 2;
+            float cSpread = footprint * smoothstep(0.36f, 0.68f, footprint);
+            float3 cAcc = float3(0.0f);
+            for (int ct = 0; ct < cTaps; ct++) {
+                float2 cOff = (cTaps == 1)
+                    ? float2(0.0f)
+                    : ((ct == 0) ? float2(-0.25f, -0.20f) : float2(0.25f, 0.20f)) * cSpread;
+                float2 c = filmCoord + cOff;
+                if (multiLayer) {
+                    // Multi-Layer Dye Cloud NPS: R medium (0.46x, softer), G sharpest dye (0.55x), B coarsest (0.38x)
+                    cAcc.x += dyeCloudNoise(c * 0.46f + float2(19.7f, 7.3f), grainRoughness * 0.70f);
+                    cAcc.y += dyeCloudNoise(c * 0.55f + float2(5.3f, 11.7f), grainRoughness * 0.85f);
+                    cAcc.z += dyeCloudNoise(c * 0.38f + float2(41.1f, 23.9f), grainRoughness * 0.50f);
+                } else {
+                    float2 cc = c * 0.44f;
+                    cAcc.x += dyeCloudNoise(cc + float2(19.7f, 7.3f), grainRoughness * 0.5f);
+                    cAcc.y += dyeCloudNoise(cc + float2(41.1f, 23.9f), grainRoughness * 0.5f);
+                }
             }
-            acc.yzw *= chromaSelwyn;
+            cAcc /= float(cTaps);
+            float dyeFoot = footprint * 0.48f;
+            float chromaSelwyn = (cTaps == 1)
+                ? 1.0f
+                : min(1.0f, 1.32f * sqrt(0.55f / (0.55f + dyeFoot * dyeFoot)));
+            acc.yzw = cAcc * chromaSelwyn;
         }
 
         float gLuma = acc.x;
@@ -404,15 +428,6 @@ public enum ShaderSource {
         float3 srgbClamped = clamp(srgb, 0.0f, 1.0f);
         float pLuma = dot(srgbClamped, float3(0.2126f, 0.7152f, 0.0722f));
         float printD = -log10(max(srgbToLinearChannel(pLuma), 1e-3f));
-        float toneShape;
-        if (u.grainPhysics.y > 0.5f) {
-            // Natural tone grain curve: fades into paper white (D -> 0) and into the paper shoulder (D > 1),
-            // so visible graininess peaks in the lighter middle tones and highlights stay clean.
-            toneShape = smoothstep(0.0f, 0.25f, printD) * (1.0f - 0.6f * smoothstep(0.9f, 2.0f, printD));
-        } else {
-            // Flat density granularity (only paper white is protected)
-            toneShape = smoothstep(0.0f, 0.12f, printD);
-        }
 
         // Exposure / Push Coupling: printing up a thin negative (or lifting shadows) amplifies shadow grain
         float pushBoost = 1.0f;
@@ -420,11 +435,26 @@ public enum ShaderSource {
             pushBoost += (max(0.0f, u.basic0.x) * 0.22f + max(0.0f, u.basic0.w) * 0.35f) * pow(clamp(1.0f - pLuma, 0.0f, 1.0f), 2.0f);
         }
 
-        // Density fluctuation -> multiplicative transmittance 10^(-dD) in linear light
-        // (0.283 calibrates point-sampled mid-gray visible RMS to the previous full-resolution look)
-        float3 deltaD = layerNoise * (grainIntensity * 0.283f * toneShape * pushBoost);
-        float3 lin = srgbToLinear(srgb) * exp2(-3.3219281f * deltaD);
-        float3 outSRGB = linearToSRGB(lin);
+        float3 outSRGB;
+        if (u.grainPhysics.y > 0.5f) {
+            // Natural tone grain curve: peaks in lighter middle tones (sRGB ~0.74), fades into paper white (D -> 0),
+            // with a scanner base+fog transmittance pedestal so dark shadows (sRGB 0.06..0.28) retain organic
+            // negative-scan silver texture without greying pure black (pLuma -> 0).
+            float toneShape = smoothstep(0.0f, 0.25f, printD) * (1.0f - 0.42f * smoothstep(0.9f, 2.1f, printD));
+            float3 deltaD = layerNoise * (grainIntensity * 0.283f * toneShape * pushBoost);
+            float3 baseLin = srgbToLinear(srgb);
+            float3 multFactor = exp2(-3.3219281f * deltaD);
+            float shadowFog = 0.016f * smoothstep(0.012f, 0.13f, pLuma) * (1.0f - smoothstep(0.20f, 0.50f, pLuma));
+            float3 lin = baseLin * multFactor + float3(shadowFog) * (multFactor - 1.0f);
+            lin = max(lin, min(baseLin, float3(0.0f)));
+            outSRGB = linearToSRGB(lin);
+        } else {
+            // Scanner-flat perceptual grain: uniform perceptual sigma across shadows, midtones & highlights,
+            // fading out only at pure black and paper white to prevent one-sided clipping bias.
+            float flatMask = smoothstep(0.0f, 0.05f, pLuma) * (1.0f - smoothstep(0.92f, 1.0f, pLuma));
+            float3 deltaD = layerNoise * (grainIntensity * 0.283f * flatMask * pushBoost);
+            outSRGB = srgb - deltaD * 0.495f;
+        }
         bool isBWLUT = u.lutMin.w > 1.5f;
         return isBWLUT
             ? clamp(outSRGB, 0.0f, 1.0f)
@@ -610,37 +640,66 @@ public enum ShaderSource {
             rgb = max(float3(newLuma) + (rgb - float3(newLuma)) * cSat, minAllowed);
         }
 
+        // Per-stock middle-gray (0.18) H&D exposure calibration (white-anchored Mobius rational curve):
+        // Shifts 0.18 middle gray by stockExposureEV while keeping black (0.0), paper white (1.0),
+        // and HDR headroom (>=1.15) strictly anchored so normalizing bright stocks never dims whites.
+        float stockBiasEV = u.film0.w;
+        if (abs(stockBiasEV) > 1e-4f) {
+            float3 gamutFloorS = min(rgb, float3(0.0f));
+            float3 posS = max(rgb, float3(0.0f));
+            float sLuma = max(dot(posS, float3(0.2126f, 0.7152f, 0.0722f)), 1e-5f);
+            float maxChS = max(posS.r, max(posS.g, posS.b));
+            float targetMid = clamp(0.18f * exp2(stockBiasEV), 0.04f, 0.55f);
+            float aMid = (0.82f * targetMid) / max(0.18f * (1.0f - targetMid), 1e-4f);
+            float anchorSig = (aMid > 1.0f) ? max(sLuma, maxChS) : mix(sLuma, maxChS, 0.65f);
+            float aEff = mix(aMid, 1.0f, smoothstep(0.68f, 1.12f, anchorSig));
+            float mappedLuma = (aEff * sLuma) / max(1.0f + (aEff - 1.0f) * sLuma, 1e-4f);
+            float scaleS = mappedLuma / sLuma;
+            rgb = max(rgb * scaleS, min(gamutFloorS * scaleS, float3(0.0f)));
+        }
+
         // Capture pre-shoulder HDR linear peak energy for physically-scaled halation extraction
         float3 hdrPos = max(rgb, float3(0.0f));
         float hdrLuma = dot(hdrPos, float3(0.2126f, 0.7152f, 0.0722f));
         float hdrMaxC = max(hdrPos.r, max(hdrPos.g, hdrPos.b));
         float hdrPeak = min(max(hdrPos.r, max(hdrLuma, hdrMaxC * 0.90f)), 64.0f);
 
-        // Process-aware HDR highlight latitude shoulder:
-        // - Original RAW (0): 0.92 knee (clean diffuse whites untouched, strict hue/chroma preservation)
-        // - Color / B&W Negative (1, 2): wider latitude roll-off (0.62 / 0.64 knee blended with LUT intensity)
-        // - Slide / Reversal (3): punchy transparency shoulder (0.86 knee)
-        // - Instant / Peel-Apart (4): print-paper shoulder (0.80 knee)
+        // Process-aware D-logE highlight latitude shoulder (luma-driven below 0.88 to protect bright saturated colors,
+        // logarithmic per-EV roll-off reaching exact paper white 1.0 at finite HDR ceiling):
+        // - Original RAW (0): 0.93 knee, W = 5.5 (clean diffuse whites untouched, strict hue/chroma preservation)
+        // - Color / B&W Negative (1, 2): 0.82 / 0.82 knee, W = 6.4 (crisp SDR whites + multi-stop +3..4.5 EV latitude)
+        // - Slide / Reversal (3): 0.92 knee, W = 4.2 (punchy transparency shoulder)
+        // - Instant / Peel-Apart (4): 0.88 knee, W = 5.0 (print-paper shoulder)
         int filmProcess = int(round(u.film0.x));
         float shoulderBlend = (u.lutMin.w > 0.5f) ? clamp(u.split1.y, 0.0f, 1.0f) : 0.0f;
-        float targetKnee = 0.92f;
+        float targetKnee = 0.93f;
+        float targetWhite = 5.5f;
         if (filmProcess == 1) {
-            targetKnee = 0.62f;
+            targetKnee = 0.82f;
+            targetWhite = 6.4f;
         } else if (filmProcess == 2) {
-            targetKnee = 0.64f;
-        } else if (filmProcess == 3) {
-            targetKnee = 0.86f;
-        } else if (filmProcess == 4) {
             targetKnee = 0.80f;
+            targetWhite = 6.2f;
+        } else if (filmProcess == 3) {
+            targetKnee = 0.92f;
+            targetWhite = 4.2f;
+        } else if (filmProcess == 4) {
+            targetKnee = 0.88f;
+            targetWhite = 5.0f;
         }
-        float shoulderKnee = mix(0.92f, targetKnee, shoulderBlend);
+        float shoulderKnee = mix(0.93f, targetKnee, shoulderBlend);
+        float whitePoint = mix(5.5f, targetWhite, shoulderBlend);
         float shoulderSpan = max(1.0f - shoulderKnee, 0.02f);
+        float hdrSpan = max(whitePoint - shoulderKnee, shoulderSpan + 0.5f);
 
         float maxRGB = max(rgb.r, max(rgb.g, rgb.b));
-        if (maxRGB > shoulderKnee) {
-            float excess = maxRGB - shoulderKnee;
-            float rolled = shoulderKnee + shoulderSpan * (excess / (excess + shoulderSpan));
-            rgb *= (rolled / maxRGB);
+        float shLuma = dot(max(rgb, float3(0.0f)), float3(0.2126f, 0.7152f, 0.0722f));
+        float drive = mix(shLuma, maxRGB, smoothstep(0.88f, 1.08f, maxRGB));
+        if (drive > shoulderKnee) {
+            float excess = min(drive - shoulderKnee, hdrSpan);
+            float logRate = 4.8f / shoulderSpan;
+            float rolled = shoulderKnee + shoulderSpan * (log(1.0f + logRate * excess) / log(1.0f + logRate * hdrSpan));
+            rgb *= (rolled / max(drive, 1e-5f));
             // Natural dye-layer highlight desaturation only for genuine >1.0 HDR overexposure on color film stocks
             if (maxRGB > 1.0f && u.lutMin.w > 0.5f && u.lutMin.w < 1.5f) {
                 float desatMax = (filmProcess == 1) ? 0.42f : 0.22f;
@@ -872,9 +931,12 @@ public enum ShaderSource {
                     float threshLin = max(srgbToLinearChannel(thresh), 0.05f);
                     float ratio = hdrPeak / threshLin;
                     if (ratio > 1.0f) {
-                        float lg = log2(ratio);
-                        float onset = smoothstep(0.0f, 0.45f, lg);
-                        float excess = min(6.0f, onset * (0.45f * lg + 0.16f * lg * lg));
+                        // Convolve linear irradiance excess (rather than pre-blur log2) so intense compact
+                        // point lamps (8x..16x) radiate dramatically stronger halation than large windows (~3x);
+                        // soft saturation happens post-blur via 1 - exp(-rawH) in halation_composite.
+                        float linExcess = min(ratio - 1.0f, 28.0f);
+                        float onset = smoothstep(0.0f, 0.32f, linExcess);
+                        float excess = onset * (0.60f * linExcess);
                         float3 tint;
                         if (mode == 2) {
                             tint = float3(1.0f);
@@ -1521,7 +1583,14 @@ public enum ShaderSource {
                 ) * freq + float2(hash21(float2(seed, 1.7f)) * 13.0f, hash21(float2(seed, 9.3f)) * 17.0f);
                 wave = valueNoise(waveCoord) * 0.7f + valueNoise(waveCoord * 2.1f + 5.3f) * 0.3f;
             }
-            rgb = rgb * (1.0f + wave * unevenStrength);
+            float3 uClamped = clamp(rgb, 0.0f, 1.0f);
+            float uLuma = dot(uClamped, float3(0.2126f, 0.7152f, 0.0722f));
+            // Chemical bath unevenness modulates active mid-densities while keeping paper white (1.0)
+            // and Dmax (0.0) anchored so highlights are never greyed or blown past post-optics grain.
+            float toneEnv = 4.0f * uLuma * (1.0f - uLuma) * (1.0f - smoothstep(0.80f, 0.97f, uLuma));
+            float mod = clamp(wave * unevenStrength * toneEnv * 1.20f, -0.35f, 0.35f);
+            float3 gamutDeltaU = rgb - uClamped;
+            rgb = clamp(uClamped * (1.0f + mod), 0.0f, 1.0f) + gamutDeltaU;
         }
 
         // 2. Microscopic Film Dust Specks (pinpoints & 2-3 sub-grain micro-clusters, Nyquist AA floor)

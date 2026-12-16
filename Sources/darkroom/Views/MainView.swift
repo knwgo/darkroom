@@ -78,8 +78,8 @@ struct MainView: View {
             get: { viewModel.workspaceMode },
             set: { newMode in
                 if newMode == .darkroom,
-                   viewModel.metadata == nil,
-                   let url = viewModel.selectedItemURL ?? viewModel.libraryItems.first?.url {
+                   let url = viewModel.selectedItemURL ?? viewModel.libraryItems.first?.url,
+                   viewModel.metadata?.fileURL != url {
                     viewModel.openInDarkroom(url)
                 } else {
                     viewModel.workspaceMode = newMode

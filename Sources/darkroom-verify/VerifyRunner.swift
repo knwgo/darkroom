@@ -1237,7 +1237,197 @@ struct VerifyRunner {
             try check(slideScratchBright > slideScratchDark,
                       "Slide renders positive scratches predominantly bright (Velvia \(slideScratchBright):\(slideScratchDark))")
 
-            print("[PASS] 8. GPU Color Pipeline (Shadows, Temp/Tint, Contrast, Split Toning, Fade, Vignette, Optics, Latitude, HDR Halation, Process Polarity, Grain std=\(String(format: "%.3f", stdR)))")
+            // 8z. Film Pipeline Calibration Regressions:
+            //     (1) Finite-white shoulder & luma-driven bright saturated color protection;
+            //     (2) 49-stock 18% middle-gray exposure normalization (including Agfa APX 100 & Rollei Retro 80s);
+            //     (3) Soft 2-tap dye-cloud chroma grain (anti-aliased Selwyn parity & softer acutance than silver luma);
+            //     (4) Scanner base+fog shadow grain floor + perceptual-flat mode when crowdedEmulsions=false;
+            //     (5) Linear-energy halation point-lamp vs broad-window differentiation;
+            //     (6) Midtone-weighted uneven development protecting paper white.
+            let pFiniteWhite = try sampleCenter(try engine.render(source: makeSolidTex(6.6, 6.6, 6.6), params: portraParams, lut: portraLUT))
+            let pLumFinite = 0.2126 * pFiniteWhite.0 + 0.7152 * pFiniteWhite.1 + 0.0722 * pFiniteWhite.2
+            try check(pLumFinite > 0.996, "Finite-white shoulder reaches paper white at HDR ceiling (\(pLumFinite))")
+
+            let ektarLUT = try XCTUnwrapCompat(catalog.loadLUT(for: "ektar100"))
+            var ektar100Params = EditParameters()
+            ektar100Params.filmLUT.selectedPresetID = "ektar100"
+            ektar100Params.filmLUT.intensity = 1.0
+            let satYellowOut = try sampleCenter(try engine.render(source: makeSolidTex(0.95, 0.80, 0.05), params: ektar100Params, lut: ektarLUT))
+            let satSkyOut = try sampleCenter(try engine.render(source: makeSolidTex(0.05, 0.35, 0.85), params: ektar100Params, lut: ektarLUT))
+            try check(satYellowOut.0 > 0.84 && satYellowOut.1 > 0.80,
+                      "Luma-driven shoulder preserves bright saturated yellow without maxRGB darkening (\(satYellowOut))")
+            try check(satSkyOut.2 > 0.80,
+                      "Luma-driven shoulder preserves bright sky blue without maxRGB darkening (\(satSkyOut))")
+
+            for st in CuratedFilmCatalog.allStocks {
+                var sp = EditParameters()
+                sp.filmLUT.selectedPresetID = st.id
+                let stLUT = catalog.loadLUT(for: st.id)
+                let gOut = try sampleCenter(try engine.render(source: grayTex, params: sp, lut: stLUT))
+                let gLum = 0.2126 * gOut.0 + 0.7152 * gOut.1 + 0.0722 * gOut.2
+                let evShift = log2(max(srgbToLin(gLum), 1e-4) / 0.18)
+                try check(abs(evShift) < 0.30,
+                          "Stock \(st.id) middle-gray EV shift must stay normalized within +-0.30 EV (got \(evShift) EV, luma=\(gLum))")
+                if st.id == "agfaAPX100" {
+                    try check(abs(evShift) < 0.15, "Agfa APX 100 middle-gray normalized within +-0.15 EV (got \(evShift) EV)")
+                }
+                let wOut = try sampleCenter(try engine.render(source: whiteTex, params: sp, lut: stLUT))
+                let wLum = 0.2126 * wOut.0 + 0.7152 * wOut.1 + 0.0722 * wOut.2
+                try check(wLum > 0.90, "Stock \(st.id) keeps 1.0 linear white crisp > 0.90 (got \(wLum))")
+            }
+
+            // Dye-cloud chroma grain anti-aliasing & softness vs luma silver crystals
+            var chromaGrainP = EditParameters()
+            chromaGrainP.grain = FilmGrainSettings(profile: .medium400, intensity: 0.50, size: 1.15, roughness: 0.65, chromaAmount: 0.80)
+            let cg4k = readPatch(try engine.render(source: bigGray, params: chromaGrainP, lut: nil, grainSeed: 4242), x: 1792, y: 1100, size: 512)
+            let cg2k = readPatch(try engine.render(source: smallGray, params: chromaGrainP, lut: nil, grainSeed: 4242), x: 896, y: 550, size: 256)
+            func chromaStats(_ px: [UInt16], side: Int) -> (stdRB: Float, relAcutRB: Float, relAcutY: Float) {
+                let n = side * side
+                var sumRB: Float = 0, sumY: Float = 0
+                for i in 0..<n {
+                    let r = Float(Float16(bitPattern: px[i * 4]))
+                    let g = Float(Float16(bitPattern: px[i * 4 + 1]))
+                    let b = Float(Float16(bitPattern: px[i * 4 + 2]))
+                    sumRB += (r - b)
+                    sumY += (0.2126 * r + 0.7152 * g + 0.0722 * b)
+                }
+                let meanRB = sumRB / Float(n)
+                let meanY = sumY / Float(n)
+                var varRB: Float = 0, varY: Float = 0, diffRB: Float = 0, diffY: Float = 0
+                var dCount = 0
+                for y in 0..<side {
+                    for x in 0..<side {
+                        let i = (y * side + x) * 4
+                        let r = Float(Float16(bitPattern: px[i]))
+                        let g = Float(Float16(bitPattern: px[i + 1]))
+                        let b = Float(Float16(bitPattern: px[i + 2]))
+                        let rb = r - b
+                        let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b
+                        varRB += (rb - meanRB) * (rb - meanRB)
+                        varY += (lum - meanY) * (lum - meanY)
+                        if x + 1 < side {
+                            let j = i + 4
+                            let r2 = Float(Float16(bitPattern: px[j]))
+                            let g2 = Float(Float16(bitPattern: px[j + 1]))
+                            let b2 = Float(Float16(bitPattern: px[j + 2]))
+                            let drb = (r2 - b2) - rb
+                            let dy = (0.2126 * r2 + 0.7152 * g2 + 0.0722 * b2) - lum
+                            diffRB += drb * drb
+                            diffY += dy * dy
+                            dCount += 1
+                        }
+                    }
+                }
+                let sRB = sqrt(varRB / Float(n))
+                let sY = sqrt(varY / Float(n))
+                let aRB = sqrt(diffRB / Float(max(1, dCount))) / max(sRB, 1e-6)
+                let aY = sqrt(diffY / Float(max(1, dCount))) / max(sY, 1e-6)
+                return (sRB, aRB, aY)
+            }
+            var cg4kBox = [UInt16](repeating: 0, count: 256 * 256 * 4)
+            for y in 0..<256 {
+                for x in 0..<256 {
+                    for ch in 0..<3 {
+                        var acc: Float = 0
+                        for dy in 0..<2 { for dx in 0..<2 {
+                            acc += Float(Float16(bitPattern: cg4k[((y * 2 + dy) * 512 + x * 2 + dx) * 4 + ch]))
+                        } }
+                        cg4kBox[(y * 256 + x) * 4 + ch] = Float16(acc * 0.25).bitPattern
+                    }
+                    cg4kBox[(y * 256 + x) * 4 + 3] = oneF16
+                }
+            }
+            let cs4k = chromaStats(cg4k, side: 512)
+            let cs2k = chromaStats(cg2k, side: 256)
+            let csBox = chromaStats(cg4kBox, side: 256)
+            let chromaSelwynRatio = cs2k.stdRB / max(csBox.stdRB, 1e-6)
+            try check(chromaSelwynRatio > 0.78 && chromaSelwynRatio < 1.25,
+                      "2-tap dye-cloud chroma grain matches 4096->2048 downsampled chroma std without aliasing (ratio=\(chromaSelwynRatio))")
+            try check(cs4k.relAcutRB < cs4k.relAcutY * 0.72,
+                      "Dye-cloud chroma grain is spatially softer than silver-crystal luma grain (chromaAcut=\(cs4k.relAcutRB) vs lumaAcut=\(cs4k.relAcutY))")
+
+            // Shadow base+fog grain floor (default) & scanner-flat mode (enableCrowdedEmulsions = false)
+            let stdPureBlack = try grainStd(atLinear: 0.0)
+            try check(stdShadow > 0.006 && stdPureBlack < 0.0005,
+                      "Dark shadows retain perceptible film-scan grain (\(stdShadow)) while pure black stays clean (\(stdPureBlack))")
+            let flatPhysics = GrainPhysicsOptions(enableMultiLayerNPS: true, enableCrowdedEmulsions: false, enableEmulsionMTF: true, enableExposureCoupling: true)
+            let flatShadow = try patchStats(readPatch(try engine.render(source: makeGrainFrame(0.02, width: 4096, height: 512), params: grainParams, lut: nil, grainPhysics: flatPhysics), x: 1792, y: 0, size: 512), nanLabel: "Flat shadow NaN").stdR
+            let flatMid = try patchStats(readPatch(try engine.render(source: makeGrainFrame(0.18, width: 4096, height: 512), params: grainParams, lut: nil, grainPhysics: flatPhysics), x: 1792, y: 0, size: 512), nanLabel: "Flat mid NaN").stdR
+            try check(flatShadow > flatMid * 0.80 && flatShadow < flatMid * 1.20,
+                      "Scanner-flat grain mode keeps uniform perceptual sigma across shadows & midtones (\(flatShadow) vs \(flatMid))")
+
+            // Linear-energy halation: compact 12x point lamp radiates distinctly stronger halo than wide 3x window
+            let hw = 512, hh = 256
+            let hDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: hw, height: hh, mipmapped: false)
+            hDesc.usage = [.shaderRead]
+            let hScene = try XCTUnwrapCompat(engine.device.makeTexture(descriptor: hDesc))
+            var hBytes = [UInt16](repeating: 0, count: hw * hh * 4)
+            let bgH16 = Float16(0.03).bitPattern
+            let lampH16 = Float16(12.0).bitPattern
+            let winH16 = Float16(3.0).bitPattern
+            for y in 0..<hh {
+                for x in 0..<hw {
+                    let dx = x - 110, dy = y - 128
+                    let v: UInt16
+                    if dx * dx + dy * dy <= 25 {
+                        v = lampH16 // compact r=5px 12x lamp
+                    } else if x >= 300 && x <= 400 && y >= 78 && y <= 178 {
+                        v = winH16  // broad 100x100px 3x window
+                    } else {
+                        v = bgH16
+                    }
+                    let i = (y * hw + x) * 4
+                    hBytes[i] = v; hBytes[i + 1] = v; hBytes[i + 2] = v; hBytes[i + 3] = oneF16
+                }
+            }
+            hBytes.withUnsafeBytes { ptr in
+                hScene.replace(region: MTLRegionMake2D(0, 0, hw, hh), mipmapLevel: 0, withBytes: ptr.baseAddress!, bytesPerRow: hw * 8)
+            }
+            var hTestP = EditParameters()
+            hTestP.halation = HalationSettings(mode: .halation, intensity: 0.55, threshold: 0.80, radius: 1.5)
+            let hOutTex = try engine.render(source: hScene, params: hTestP, lut: nil)
+            var hOutRow = [UInt16](repeating: 0, count: hw * 4)
+            hOutTex.getBytes(&hOutRow, bytesPerRow: hw * 8, from: MTLRegionMake2D(0, 128, hw, 1), mipmapLevel: 0)
+            let hBgR = Float(Float16(bitPattern: hOutRow[8 * 4]))
+            let lampHaloDeltaR = Float(Float16(bitPattern: hOutRow[(110 + 11) * 4])) - hBgR
+            let winHaloDeltaR = Float(Float16(bitPattern: hOutRow[(400 + 6) * 4])) - hBgR
+            try check(lampHaloDeltaR > winHaloDeltaR * 1.40,
+                      "Linear-energy halation gives 12x compact lamp distinctly stronger halo than 3x window (lamp=\(lampHaloDeltaR) vs win=\(winHaloDeltaR))")
+
+            // Midtone-weighted uneven development protects paper white while modulating midtones
+            for uStyle in 0...2 {
+                let uRecipe = BlindDevelopRecipe(
+                    editionNumber: 1,
+                    seed: 0x13579BDF,
+                    unevenStyle: uStyle,
+                    unevenStrength: 0.16,
+                    unevenFreq: 2.6,
+                    unevenAngle: 0.8
+                )
+                let wBase = try sampleCenter(try engine.render(source: whiteTex, params: EditParameters(), lut: nil)).0
+                let wUneven = try engine.render(source: whiteTex, params: EditParameters(), lut: nil, blindRecipe: uRecipe)
+                var wuPx = [UInt16](repeating: 0, count: w * h * 4)
+                wUneven.getBytes(&wuPx, bytesPerRow: w * 8, from: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0)
+                var minWhite: Float = 2.0
+                for i in stride(from: 0, to: wuPx.count, by: 4) {
+                    minWhite = min(minWhite, Float(Float16(bitPattern: wuPx[i])))
+                }
+                try check(minWhite > wBase - 0.015,
+                          "Uneven development style \(uStyle) protects paper white from greying (base=\(wBase), min=\(minWhite))")
+
+                let gUneven = try engine.render(source: grayTex, params: EditParameters(), lut: nil, blindRecipe: uRecipe)
+                var guPx = [UInt16](repeating: 0, count: w * h * 4)
+                gUneven.getBytes(&guPx, bytesPerRow: w * 8, from: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0)
+                var minG: Float = 2.0, maxG: Float = -1.0
+                for i in stride(from: 0, to: guPx.count, by: 4) {
+                    let v = Float(Float16(bitPattern: guPx[i]))
+                    minG = min(minG, v); maxG = max(maxG, v)
+                }
+                try check(maxG - minG > 0.035,
+                          "Uneven development style \(uStyle) retains organic midtone modulation (span=\(maxG - minG))")
+            }
+
+            print("[PASS] 8. GPU Color Pipeline (Shadows, Temp/Tint, Contrast, Split Toning, Fade, Vignette, Optics, Latitude, 49-Stock Calibration, Dye-Cloud Grain, Linear Halation, Process Polarity, Grain std=\(String(format: "%.3f", stdR)))")
         }
 
         // 9. RollStore Session Persistence & CatalogStore.removeRecords

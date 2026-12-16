@@ -32,6 +32,86 @@ enum LoupeMagnification: Int, CaseIterable, Identifiable {
     }
 }
 
+/// Thread-safe bounded LRU cache for 2048px linear RAW proxy textures (~22 MB each; 10 slots ~ 220 MB VRAM)
+/// plus lightweight RAWMetadata so `← / →` navigation and neighbor prefetching switch in <10ms without re-decoding.
+private final class ProxyTextureCache: @unchecked Sendable {
+    struct Entry {
+        let metadata: RAWMetadata
+        let texture: MTLTexture
+    }
+
+    private let lock = NSLock()
+    private let maxProxyCount: Int
+    private var entries: [URL: Entry] = [:]
+    private var lruOrder: [URL] = []
+    private var metadataCache: [URL: RAWMetadata] = [:]
+
+    init(maxProxyCount: Int = 10) {
+        self.maxProxyCount = max(2, maxProxyCount)
+    }
+
+    func getProxy(for url: URL) -> Entry? {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let entry = entries[url] else { return nil }
+        if lruOrder.last != url {
+            lruOrder.removeAll { $0 == url }
+            lruOrder.append(url)
+        }
+        return entry
+    }
+
+    func hasProxy(for url: URL) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return entries[url] != nil
+    }
+
+    func getMetadata(for url: URL) -> RAWMetadata? {
+        lock.lock()
+        defer { lock.unlock() }
+        return entries[url]?.metadata ?? metadataCache[url]
+    }
+
+    func storeMetadata(_ meta: RAWMetadata, for url: URL) {
+        lock.lock()
+        defer { lock.unlock() }
+        metadataCache[url] = meta
+    }
+
+    func insert(url: URL, metadata: RAWMetadata, texture: MTLTexture) {
+        lock.lock()
+        defer { lock.unlock() }
+        metadataCache[url] = metadata
+        entries[url] = Entry(metadata: metadata, texture: texture)
+        lruOrder.removeAll { $0 == url }
+        lruOrder.append(url)
+        while lruOrder.count > maxProxyCount {
+            let evicted = lruOrder.removeFirst()
+            entries.removeValue(forKey: evicted)
+        }
+    }
+
+    func remove(urls: [URL]) {
+        lock.lock()
+        defer { lock.unlock() }
+        let set = Set(urls)
+        for u in set {
+            entries.removeValue(forKey: u)
+            metadataCache.removeValue(forKey: u)
+        }
+        lruOrder.removeAll { set.contains($0) }
+    }
+
+    func clear() {
+        lock.lock()
+        defer { lock.unlock() }
+        entries.removeAll()
+        lruOrder.removeAll()
+        metadataCache.removeAll()
+    }
+}
+
 @MainActor
 final class EditorViewModel: ObservableObject {
     @Published var workspaceMode: WorkspaceMode = .contactSheet {
@@ -45,7 +125,8 @@ final class EditorViewModel: ObservableObject {
     // Active Darkroom photo parameters
     @Published var params = EditParameters() {
         didSet {
-            if params != oldValue {
+            if params != oldValue && !isSuppressingPersist {
+                hasDirtyEdits = true
                 reprocess()
                 persistCurrentEdits()
             }
@@ -182,13 +263,20 @@ final class EditorViewModel: ObservableObject {
     private(set) var fullResTexture: MTLTexture?
     private(set) var fullResOutputTexture: MTLTexture?
     private var currentActiveURL: URL?
+    private let proxyCache = ProxyTextureCache(maxProxyCount: 10)
     private var thumbnailTask: Task<Void, Never>?
     private var loupePreviewTask: Task<Void, Never>?
     private var developedLoupeTask: Task<Void, Never>?
     private var developedLoupeCache: [URL: (edits: EditParameters, image: NSImage)] = [:]
+    private var proxyDecodeTask: Task<Void, Never>?
+    private var loadingIndicatorTask: Task<Void, Never>?
+    private var prefetchProxyTask: Task<Void, Never>?
     private var fullResDecodeTask: Task<Void, Never>?
     private var fullResRenderTask: Task<Void, Never>?
     private var saveDebounceTask: Task<Void, Never>?
+    private var activeLoadToken: UInt64 = 0
+    private var isDecodingProxy = false
+    private var hasDirtyEdits = false
     private var isSuppressingPersist = false
     private var isPreviewRendering = false
     private var hasPendingPreviewRender = false
@@ -360,6 +448,12 @@ final class EditorViewModel: ObservableObject {
             updateStats(for: roll.id, items: newItems)
         }
 
+        proxyDecodeTask?.cancel()
+        prefetchProxyTask?.cancel()
+        fullResDecodeTask?.cancel()
+        fullResRenderTask?.cancel()
+        proxyCache.clear()
+
         self.libraryItems = newItems
         let targetURL = preferredURL ?? newItems.first?.url
         self.selectedItemURL = targetURL
@@ -390,6 +484,12 @@ final class EditorViewModel: ObservableObject {
 
     func selectRoll(_ id: UUID) {
         guard let roll = rolls.first(where: { $0.id == id }) else { return }
+        flushPendingSaveIfNeeded()
+        proxyDecodeTask?.cancel()
+        prefetchProxyTask?.cancel()
+        fullResDecodeTask?.cancel()
+        fullResRenderTask?.cancel()
+        proxyCache.clear()
         activeRollID = id
         rollStore.setActiveRoll(id)
         workspaceMode = .contactSheet
@@ -436,10 +536,12 @@ final class EditorViewModel: ObservableObject {
         if activeRollID == id {
             let urls = libraryItems.map(\.url)
             catalogStore.removeRecords(for: urls)
+            proxyCache.remove(urls: urls)
             for u in urls { thumbnails.removeValue(forKey: u) }
         } else if let roll = rolls.first(where: { $0.id == id }), roll.isAvailable {
             let urls = LibraryScanner.scan(urls: [roll.folderURL], recursive: false)
             catalogStore.removeRecords(for: urls)
+            proxyCache.remove(urls: urls)
         }
         rollStats.removeValue(forKey: id)
         rollStore.removeRoll(id: id)
@@ -512,6 +614,7 @@ final class EditorViewModel: ObservableObject {
         if !trashedURLs.isEmpty {
             let trashedSet = Set(trashedURLs)
             catalogStore.removeRecords(for: trashedURLs)
+            proxyCache.remove(urls: trashedURLs)
             libraryItems.removeAll { trashedSet.contains($0.url) }
             for u in trashedURLs {
                 thumbnails.removeValue(forKey: u)
@@ -646,17 +749,27 @@ final class EditorViewModel: ObservableObject {
         developedLoupeImageURL = nil
         isRenderingLoupeDeveloped = true
 
-        developedLoupeTask = Task.detached(priority: .userInitiated) {
+        let cache = proxyCache
+        developedLoupeTask = Task.detached(priority: .utility) {
             do {
                 try? await Task.sleep(nanoseconds: 35_000_000)
                 if Task.isCancelled { return }
 
-                let sourceTex = try loader.decodeToLinearTexture(
-                    url: url,
-                    maxLongEdge: 2048,
-                    device: engine.device,
-                    ciContext: engine.ciContext
-                )
+                let sourceTex: MTLTexture
+                if let cached = cache.getProxy(for: url) {
+                    sourceTex = cached.texture
+                } else {
+                    let meta = try (cache.getMetadata(for: url) ?? loader.loadMetadata(from: url))
+                    if Task.isCancelled { return }
+                    let decoded = try loader.decodeToLinearTexture(
+                        url: url,
+                        maxLongEdge: 2048,
+                        device: engine.device,
+                        ciContext: engine.backgroundCIContext
+                    )
+                    cache.insert(url: url, metadata: meta, texture: decoded)
+                    sourceTex = decoded
+                }
                 if Task.isCancelled { return }
 
                 let renderedTex = try engine.render(
@@ -679,7 +792,7 @@ final class EditorViewModel: ObservableObject {
                 let h = CGFloat(renderedTex.height)
                 ciImage = ciImage.transformed(by: CGAffineTransform(scaleX: 1, y: -1).translatedBy(x: 0, y: -h))
 
-                guard let cgImage = engine.ciContext.createCGImage(
+                guard let cgImage = engine.backgroundCIContext.createCGImage(
                     ciImage,
                     from: CGRect(x: 0, y: 0, width: w, height: h),
                     format: .RGBA8,
@@ -723,7 +836,7 @@ final class EditorViewModel: ObservableObject {
             }
         }
         selectedItemURL = url
-        if isLoupeMode {
+        if workspaceMode == .contactSheet && isLoupeMode {
             loadLoupePreview(for: url)
         }
     }
@@ -734,15 +847,20 @@ final class EditorViewModel: ObservableObject {
         guard let current = selectedItemURL,
               let idx = list.firstIndex(where: { $0.url == current }) else {
             let first = list[0].url
-            selectItem(first)
-            if workspaceMode == .darkroom { openInDarkroom(first) }
+            if workspaceMode == .darkroom {
+                openInDarkroom(first)
+            } else {
+                selectItem(first)
+            }
             return
         }
         let nextIdx = min(list.count - 1, idx + 1)
         let nextURL = list[nextIdx].url
-        selectItem(nextURL)
-        if workspaceMode == .darkroom && nextURL != current {
+        guard nextURL != current else { return }
+        if workspaceMode == .darkroom {
             openInDarkroom(nextURL)
+        } else {
+            selectItem(nextURL)
         }
     }
 
@@ -752,15 +870,20 @@ final class EditorViewModel: ObservableObject {
         guard let current = selectedItemURL,
               let idx = list.firstIndex(where: { $0.url == current }) else {
             let first = list[0].url
-            selectItem(first)
-            if workspaceMode == .darkroom { openInDarkroom(first) }
+            if workspaceMode == .darkroom {
+                openInDarkroom(first)
+            } else {
+                selectItem(first)
+            }
             return
         }
         let prevIdx = max(0, idx - 1)
         let prevURL = list[prevIdx].url
-        selectItem(prevURL)
-        if workspaceMode == .darkroom && prevURL != current {
+        guard prevURL != current else { return }
+        if workspaceMode == .darkroom {
             openInDarkroom(prevURL)
+        } else {
+            selectItem(prevURL)
         }
     }
 
@@ -793,6 +916,8 @@ final class EditorViewModel: ObservableObject {
     }
 
     func openInDarkroom(_ url: URL) {
+        loupePreviewTask?.cancel()
+        developedLoupeTask?.cancel()
         if let oldURL = selectedItemURL, oldURL != url {
             let list = filteredItems
             if let oldIdx = list.firstIndex(where: { $0.url == oldURL }),
@@ -802,8 +927,11 @@ final class EditorViewModel: ObservableObject {
             }
         }
         selectedItemURL = url
+        let wasAlreadyActive = (currentActiveURL == url && proxyTexture != nil)
         workspaceMode = .darkroom
-        loadRAWIntoDarkroom(url: url)
+        if !wasAlreadyActive {
+            loadRAWIntoDarkroom(url: url)
+        }
     }
 
     func loadRAWIntoDarkroom(url: URL) {
@@ -816,61 +944,83 @@ final class EditorViewModel: ObservableObject {
             return
         }
 
-        // Persist edits of the previous photo before switching
-        persistCurrentEdits()
+        // Flush any dirty edits of the previous photo without mutating CatalogStore on untouched photos
+        flushPendingSaveIfNeeded()
 
+        proxyDecodeTask?.cancel()
+        loadingIndicatorTask?.cancel()
+        prefetchProxyTask?.cancel()
         fullResDecodeTask?.cancel()
         fullResRenderTask?.cancel()
-        fullResTexture = nil
-        fullResOutputTexture = nil
-        isFullResReady = false
-        isUpgradingFullRes = true
 
-        isLoading = true
+        activeLoadToken &+= 1
+        let loadToken = activeLoadToken
         errorMessage = nil
 
         let savedEdits = catalogStore.record(for: url).edits
 
-        Task.detached(priority: .userInitiated) { [rawLoader] in
+        // Fast path: 0ms synchronous VRAM cache hit (from previous visit or neighbor prefetch)
+        if let cached = proxyCache.getProxy(for: url) {
+            isDecodingProxy = false
+            isLoading = false
+            applyLoadedDarkroomFrame(url: url, meta: cached.metadata, tex: cached.texture, savedEdits: savedEdits)
+            return
+        }
+
+        let isRapidScrub = isDecodingProxy
+        isDecodingProxy = true
+        fullResTexture = nil
+        isFullResReady = false
+        isUpgradingFullRes = false
+
+        // Only surface the blocking modal spinner if cold RAW decode exceeds 140ms (eliminates black flash strobing)
+        loadingIndicatorTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 140_000_000)
+            guard !Task.isCancelled, let self = self, self.activeLoadToken == loadToken else { return }
+            self.isLoading = true
+        }
+
+        let cache = proxyCache
+        proxyDecodeTask = Task.detached(priority: .userInitiated) { [rawLoader] in
             do {
-                let meta = try rawLoader.loadMetadata(from: url)
+                // Coalesce rapid arrow-key repeats so intermediate frames skip heavy CIRAWFilter setup
+                if isRapidScrub {
+                    try? await Task.sleep(nanoseconds: 25_000_000)
+                    if Task.isCancelled { return }
+                }
+
+                let meta: RAWMetadata
+                if let cachedMeta = cache.getMetadata(for: url) {
+                    meta = cachedMeta
+                } else {
+                    let loadedMeta = try rawLoader.loadMetadata(from: url)
+                    cache.storeMetadata(loadedMeta, for: url)
+                    meta = loadedMeta
+                }
+                if Task.isCancelled { return }
+
                 let tex = try rawLoader.decodeToLinearTexture(
                     url: url,
                     maxLongEdge: 2048,
                     device: engine.device,
                     ciContext: engine.ciContext
                 )
+                cache.insert(url: url, metadata: meta, texture: tex)
+                if Task.isCancelled { return }
+
                 await MainActor.run {
-                    self.isSuppressingPersist = true
-                    self.currentActiveURL = url
-                    self.metadata = meta
-                    self.previewGeneration &+= 1
-                    self.hasPendingPreviewRender = false
-                    self.proxyTexture = tex
-                    self.params = savedEdits
-                    self.draftCrop = CGRect(
-                        x: CGFloat(savedEdits.geometry.cropX),
-                        y: CGFloat(savedEdits.geometry.cropY),
-                        width: CGFloat(savedEdits.geometry.cropWidth),
-                        height: CGFloat(savedEdits.geometry.cropHeight)
-                    )
-                    self.isCropping = false
-                    self.isStraightening = false
-                    self.zoomScale = 1.0
-                    self.panOffset = .zero
-                    self.showBefore = false
+                    guard self.activeLoadToken == loadToken else { return }
+                    self.isDecodingProxy = false
+                    self.loadingIndicatorTask?.cancel()
                     self.isLoading = false
-                    self.isSuppressingPersist = false
-                    self.reprocess()
-
-                    if let idx = self.libraryItems.firstIndex(where: { $0.url == url }) {
-                        self.libraryItems[idx].metadata = meta
-                    }
-
-                    self.startFullResDecode(for: url)
+                    self.applyLoadedDarkroomFrame(url: url, meta: meta, tex: tex, savedEdits: savedEdits)
                 }
             } catch {
+                if Task.isCancelled { return }
                 await MainActor.run {
+                    guard self.activeLoadToken == loadToken else { return }
+                    self.isDecodingProxy = false
+                    self.loadingIndicatorTask?.cancel()
                     self.isLoading = false
                     self.isUpgradingFullRes = false
                     self.errorMessage = error.localizedDescription
@@ -879,18 +1029,115 @@ final class EditorViewModel: ObservableObject {
         }
     }
 
+    private func applyLoadedDarkroomFrame(
+        url: URL,
+        meta: RAWMetadata,
+        tex: MTLTexture,
+        savedEdits: EditParameters
+    ) {
+        isSuppressingPersist = true
+        hasDirtyEdits = false
+        currentActiveURL = url
+        metadata = meta
+        previewGeneration &+= 1
+        hasPendingPreviewRender = false
+        fullResTexture = nil
+        fullResOutputTexture = nil
+        isFullResReady = false
+        isUpgradingFullRes = false
+        proxyTexture = tex
+        if params != savedEdits {
+            params = savedEdits
+        }
+        let targetDraft = CGRect(
+            x: CGFloat(savedEdits.geometry.cropX),
+            y: CGFloat(savedEdits.geometry.cropY),
+            width: CGFloat(savedEdits.geometry.cropWidth),
+            height: CGFloat(savedEdits.geometry.cropHeight)
+        )
+        if draftCrop != targetDraft { draftCrop = targetDraft }
+        if isCropping { isCropping = false }
+        if isStraightening { isStraightening = false }
+        if zoomScale != 1.0 { zoomScale = 1.0 }
+        if panOffset != .zero { panOffset = .zero }
+        if showBefore { showBefore = false }
+        isSuppressingPersist = false
+
+        reprocess()
+        prefetchAdjacentProxies(around: url)
+        startFullResDecode(for: url)
+    }
+
+    private func prefetchAdjacentProxies(around url: URL) {
+        guard let engine = renderEngine else { return }
+        prefetchProxyTask?.cancel()
+
+        let list = filteredItems
+        guard list.count > 1, let idx = list.firstIndex(where: { $0.url == url }) else { return }
+
+        let primaryStep = navigationDirection >= 0 ? 1 : -1
+        var neighborURLs: [URL] = []
+        let firstIdx = idx + primaryStep
+        if firstIdx >= 0 && firstIdx < list.count {
+            neighborURLs.append(list[firstIdx].url)
+        }
+        let secondIdx = idx - primaryStep
+        if secondIdx >= 0 && secondIdx < list.count {
+            neighborURLs.append(list[secondIdx].url)
+        }
+
+        let uncached = neighborURLs.filter { !proxyCache.hasProxy(for: $0) }
+        guard !uncached.isEmpty else { return }
+
+        let cache = proxyCache
+        let loader = rawLoader
+        prefetchProxyTask = Task.detached(priority: .utility) {
+            // Let the active frame's ~6ms GPU preview complete first
+            try? await Task.sleep(nanoseconds: 55_000_000)
+            for targetURL in uncached {
+                if Task.isCancelled { return }
+                if cache.hasProxy(for: targetURL) { continue }
+                do {
+                    let meta = try (cache.getMetadata(for: targetURL) ?? loader.loadMetadata(from: targetURL))
+                    if Task.isCancelled { return }
+                    let tex = try loader.decodeToLinearTexture(
+                        url: targetURL,
+                        maxLongEdge: 2048,
+                        device: engine.device,
+                        ciContext: engine.backgroundCIContext
+                    )
+                    cache.insert(url: targetURL, metadata: meta, texture: tex)
+                } catch {
+                    continue
+                }
+            }
+        }
+    }
+
     private func startFullResDecode(for url: URL) {
         guard let engine = renderEngine else { return }
         fullResDecodeTask?.cancel()
-        isUpgradingFullRes = true
 
-        fullResDecodeTask = Task.detached(priority: .userInitiated) { [rawLoader] in
+        // Wait until the user settles on the frame before starting an uninterruptible 45MP+ RAW demosaic,
+        // so `← / →` browsing never gets queued behind full-sensor CIRAWFilter & 14-level mipmap work.
+        let settleNs: UInt64 = (isOpticalLoupeActive || zoomScale > 1.05) ? 160_000_000 : 420_000_000
+        fullResDecodeTask = Task.detached(priority: .utility) { [rawLoader] in
+            try? await Task.sleep(nanoseconds: settleNs)
+            if Task.isCancelled { return }
+
+            let stillCurrent = await MainActor.run { () -> Bool in
+                guard self.currentActiveURL == url, !Task.isCancelled else { return false }
+                self.isUpgradingFullRes = true
+                return true
+            }
+            guard stillCurrent else { return }
+
             do {
                 let fullTex = try rawLoader.decodeToLinearTexture(
                     url: url,
                     maxLongEdge: nil,
                     device: engine.device,
-                    ciContext: engine.ciContext
+                    ciContext: engine.backgroundCIContext
                 )
                 if Task.isCancelled { return }
                 await MainActor.run {
@@ -971,9 +1218,21 @@ final class EditorViewModel: ObservableObject {
         }
     }
 
+    private func flushPendingSaveIfNeeded() {
+        guard hasDirtyEdits || saveDebounceTask != nil else { return }
+        saveDebounceTask?.cancel()
+        saveDebounceTask = nil
+        if hasDirtyEdits, !isSuppressingPersist, let url = currentActiveURL {
+            catalogStore.update(url: url, edits: params)
+            hasDirtyEdits = false
+        }
+        catalogStore.save()
+    }
+
     private func persistCurrentEdits() {
         guard !isSuppressingPersist, let url = currentActiveURL else { return }
         catalogStore.update(url: url, edits: params)
+        hasDirtyEdits = false
         let edited = params != EditParameters()
         if let idx = libraryItems.firstIndex(where: { $0.url == url }) {
             if libraryItems[idx].hasEdits != edited || libraryItems[idx].isPrinted {
@@ -985,6 +1244,7 @@ final class EditorViewModel: ObservableObject {
         saveDebounceTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 300_000_000)
             guard !Task.isCancelled else { return }
+            self?.saveDebounceTask = nil
             self?.catalogStore.save()
         }
     }
@@ -1155,7 +1415,11 @@ final class EditorViewModel: ObservableObject {
     }
 
     func clearCatalogCache() {
+        saveDebounceTask?.cancel()
+        saveDebounceTask = nil
+        hasDirtyEdits = false
         catalogStore.clearCache()
+        proxyCache.clear()
         developedLoupeCache.removeAll()
         developedLoupeImage = nil
         for i in libraryItems.indices {

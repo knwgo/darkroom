@@ -114,7 +114,8 @@ struct DarkroomApp: App {
                 .disabled(viewModel.libraryItems.isEmpty)
 
                 Button(settings.t(.darkroom)) {
-                    if viewModel.metadata == nil, let url = viewModel.selectedItemURL ?? viewModel.libraryItems.first?.url {
+                    if let url = viewModel.selectedItemURL ?? viewModel.libraryItems.first?.url,
+                       viewModel.metadata?.fileURL != url {
                         viewModel.openInDarkroom(url)
                     } else {
                         viewModel.workspaceMode = .darkroom
