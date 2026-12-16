@@ -23,9 +23,16 @@ enum L10n {
         case rotateCCW, rotateCW, straighten, filmFormat, cropFrame, doneCrop
         case printOrderTitle, resolution, outputDimensions, colorSpace, jpegQuality
         case preserveEXIF, stripGPS, cancel, exportAction, exportingProgress, done
-        case oneOfOneToggle, oneOfOneSubtitle, bathDeveloping, bathStop, bathFixing, bathReady, showInFinder, editionStamp
+        case oneOfOneToggle, oneOfOneSubtitle, bathDeveloping, bathStop, bathFixing, bathReady, showInFinder, editionStamp, abortPrint
+        case enableDevelopingTrayAnimationLabel
+        case processBadgeBW, processBadgeC41, processBadgeE6, processBadgeInstant
+        case bwPhase1, bwPhase2, bwPhase3, bwPhase4
+        case c41Phase1, c41Phase2, c41Phase3, c41Phase4
+        case e6Phase1, e6Phase2, e6Phase3, e6Phase4
+        case instantPhase1, instantPhase2, instantPhase3, instantPhase4
         case grainPhysicsSection, physicsNPS, physicsCrowded, physicsMTF, physicsPush
         case settingsTitle, languageLabel, appearanceSection
+        case feedbackSection, enableSoundEffectsLabel, enableHapticsLabel
         case showFilmstripLabel, exportDefaultsSection, defaultColorSpaceLabel, defaultQualityLabel
         case resOriginal, res4K, resWebHD, resCompact, resCustom, customLongEdgeLabel, defaultResolutionLabel, defaultOneOfOneLabel
         case exportFolderLabel, defaultExportFolderLabel, askEveryTime, chooseFolderBtn
@@ -220,6 +227,28 @@ enum L10n {
         .bathReady: ("冲印完成", "Print Ready"),
         .showInFinder: ("在访达中显示", "Show in Finder"),
         .editionStamp: ("编号", "EDITION"),
+        .abortPrint: ("中止冲印", "Abort Print"),
+        .enableDevelopingTrayAnimationLabel: ("暗房显影盘浮现动效", "Developing Tray Reveal Animation"),
+        .processBadgeBW: ("B&W · 银盐放相", "B&W · SILVER GELATIN"),
+        .processBadgeC41: ("C-41 · 彩色暗房", "C-41 · RA-4 COLOR"),
+        .processBadgeE6: ("E-6 · 反转冲印", "E-6 · REVERSAL"),
+        .processBadgeInstant: ("INSTANT · 乳剂显影", "INSTANT · DIFFUSION"),
+        .bwPhase1: ("浸入银盐显影液...", "Immersing in Silver Developer..."),
+        .bwPhase2: ("红安全灯 · 暗部潜影正在析出...", "Safelight · Latent Silver Emerging..."),
+        .bwPhase3: ("酸性停显与海波定影中...", "Stop Bath & Hypo Fixing..."),
+        .bwPhase4: ("水洗完成 · 5000K 审片灯亮起", "Washed · 5000K Viewing Light On"),
+        .c41Phase1: ("浸入 C-41 彩色显影液...", "Immersing in Color Developer..."),
+        .c41Phase2: ("三层乳剂发色 · 染料偶合中...", "Coupler Dye Development..."),
+        .c41Phase3: ("漂白除银与定影（Bleach-Fix）...", "Bleach-Fix Clearing Silver..."),
+        .c41Phase4: ("水洗稳定 · 5000K 审片灯亮起", "Stabilized · 5000K Viewing Light"),
+        .e6Phase1: ("E-6 首次显影（黑白负像）...", "E-6 First Developer (B&W)..."),
+        .e6Phase2: ("化学反转曝光（Reversal）...", "Chemical Reversal Exposure..."),
+        .e6Phase3: ("E-6 彩色显影与漂白定影...", "Color Developer & Bleach-Fix..."),
+        .e6Phase4: ("5000K 观片灯箱背光点亮", "5000K Light Table Backlit"),
+        .instantPhase1: ("滚轴碾压药包 · 乳剂涂布...", "Spreading Developer Paste..."),
+        .instantPhase2: ("乳浊层自显影 · 潜影浮现...", "Emulsion Diffusion Developing..."),
+        .instantPhase3: ("乳浊雾消散 · 色彩稳定中...", "Opacifier Clearing · Colors Settling..."),
+        .instantPhase4: ("显影完成 · 编号落印", "Print Developed · Stamping Edition"),
         .grainPhysicsSection: ("胶片颗粒物理仿真", "Film Grain Physics"),
         .physicsNPS: ("红绿蓝分层彩色颗粒", "Multi-Layer Color Grain"),
         .physicsCrowded: ("亮暗部真实颗粒分布", "Natural Tone Grain Curve"),
@@ -229,6 +258,9 @@ enum L10n {
         .settingsTitle: ("偏好设置", "Settings"),
         .languageLabel: ("界面语言", "Language"),
         .appearanceSection: ("界面显示", "Interface"),
+        .feedbackSection: ("暗房反馈", "Darkroom Feedback"),
+        .enableSoundEffectsLabel: ("机械与暗房微音效", "Subtle Mechanical Sounds"),
+        .enableHapticsLabel: ("触控板触觉反馈", "Trackpad Haptic Feedback"),
         .showFilmstripLabel: ("底部显示胶片预览条", "Show Bottom Filmstrip"),
         .exportDefaultsSection: ("默认冲印导出", "Default Export"),
         .defaultColorSpaceLabel: ("默认色彩空间", "Default Color Space"),

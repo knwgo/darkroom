@@ -60,11 +60,20 @@ Discrete crystal-cluster grain across ISO-graded profiles, with four independent
 
 ---
 
-### Analog Lab Print & Sample Output
+### Analog Lab Print & Physical Developing Tray
 An optional, unrepeatable export mode with no live preview. On export, each print randomly combines physical light leaks, microscopic dust, organic fibers, uneven development, and transport scratches, stamping its unique edition number and print notes directly into EXIF.
 
+Powered by a real-time 60fps Metal optical-density shader, your finished print slowly emerges in a physical darkroom tray (~38–44s) following the chemistry of the selected film stock across four distinct processes:
+- **B&W Silver Gelatin**: Under a deep ruby safelight, the deepest shadows break through the induction period first out of blank fiber paper, followed by stop/fix and a 5000K viewing lamp;
+- **C-41 / RA-4 Color Darkroom**: Staggered C/M/Y dye couplers emerge alongside an unbleached metallic silver veil that visibly clears during Bleach-Fix before the 5000K viewing lamp turns on;
+- **E-6 Slide Reversal**: True inverted B&W negative first development, followed by a warm chemical reversal exposure sweep, positive color dye emergence, and a 5000K backlit light table;
+- **Instant Diffusion**: Roller-spread teal-grey opacifier paste slowly clears as dyes diffuse in staggered order into a classic instant print frame.
+
+Paired with subtle procedural mechanical audio (bath agitation, viewing lamp switch, film advance, edition stamp) and trackpad haptics — all independently toggleable in Settings alongside the developing tray animation itself. Aborting mid-development leaves zero files written to your export folder.
+
 <p align="center">
-  <img src="docs/screenshots/analog-print.jpg" width="460" alt="Analog Lab Print card Edition #0166" />
+  <img src="docs/screenshots/developing-tray.gif" width="540" alt="C-41 physical darkroom developing tray reveal (sped up)" /><br />
+  <sub>C-41 Color Darkroom Tray Reveal (~5× sped up · full physical cycle ~42s · Edition #0216)</sub>
 </p>
 
 <p align="center">

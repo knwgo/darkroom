@@ -57,6 +57,7 @@ final class AppSettings: ObservableObject {
         static let defaultPreserveEXIF = "darkroom.settings.defaultPreserveEXIF"
         static let defaultStripGPS = "darkroom.settings.defaultStripGPS"
         static let defaultOneOfOnePrint = "darkroom.settings.defaultOneOfOnePrint"
+        static let enableDevelopingTrayAnimation = "darkroom.settings.enableDevelopingTrayAnimation"
         static let defaultExportFolderPath = "darkroom.settings.defaultExportFolderPath"
         static let defaultConflictPolicy = "darkroom.settings.defaultConflictPolicy"
         static let defaultLimitFileSize = "darkroom.settings.defaultLimitFileSize"
@@ -72,6 +73,8 @@ final class AppSettings: ObservableObject {
         static let physicsCrowded = "darkroom.settings.physicsCrowded"
         static let physicsMTF = "darkroom.settings.physicsMTF"
         static let physicsPush = "darkroom.settings.physicsPush"
+        static let enableSoundEffects = "darkroom.settings.enableSoundEffects"
+        static let enableHaptics = "darkroom.settings.enableHaptics"
     }
 
     @Published var language: AppLanguage {
@@ -104,6 +107,10 @@ final class AppSettings: ObservableObject {
 
     @Published var defaultOneOfOnePrint: Bool {
         didSet { UserDefaults.standard.set(defaultOneOfOnePrint, forKey: Keys.defaultOneOfOnePrint) }
+    }
+
+    @Published var enableDevelopingTrayAnimation: Bool {
+        didSet { UserDefaults.standard.set(enableDevelopingTrayAnimation, forKey: Keys.enableDevelopingTrayAnimation) }
     }
 
     @Published var defaultExportFolderPath: String {
@@ -164,6 +171,20 @@ final class AppSettings: ObservableObject {
         didSet { UserDefaults.standard.set(enableExposureCoupling, forKey: Keys.physicsPush) }
     }
 
+    @Published var enableSoundEffects: Bool {
+        didSet {
+            UserDefaults.standard.set(enableSoundEffects, forKey: Keys.enableSoundEffects)
+            DarkroomFeedback.shared.soundEnabled = enableSoundEffects
+        }
+    }
+
+    @Published var enableHaptics: Bool {
+        didSet {
+            UserDefaults.standard.set(enableHaptics, forKey: Keys.enableHaptics)
+            DarkroomFeedback.shared.hapticsEnabled = enableHaptics
+        }
+    }
+
     var grainPhysics: GrainPhysicsOptions {
         GrainPhysicsOptions(
             enableMultiLayerNPS: enableMultiLayerNPS,
@@ -207,6 +228,7 @@ final class AppSettings: ObservableObject {
         self.defaultPreserveEXIF = ud.object(forKey: Keys.defaultPreserveEXIF) != nil ? ud.bool(forKey: Keys.defaultPreserveEXIF) : true
         self.defaultStripGPS = ud.object(forKey: Keys.defaultStripGPS) != nil ? ud.bool(forKey: Keys.defaultStripGPS) : true
         self.defaultOneOfOnePrint = ud.object(forKey: Keys.defaultOneOfOnePrint) != nil ? ud.bool(forKey: Keys.defaultOneOfOnePrint) : false
+        self.enableDevelopingTrayAnimation = ud.object(forKey: Keys.enableDevelopingTrayAnimation) != nil ? ud.bool(forKey: Keys.enableDevelopingTrayAnimation) : true
 
         self.defaultExportFolderPath = ud.string(forKey: Keys.defaultExportFolderPath) ?? ""
         if let savedConflict = ud.string(forKey: Keys.defaultConflictPolicy),
@@ -246,6 +268,13 @@ final class AppSettings: ObservableObject {
         self.enableCrowdedEmulsions = ud.object(forKey: Keys.physicsCrowded) != nil ? ud.bool(forKey: Keys.physicsCrowded) : true
         self.enableEmulsionMTF = ud.object(forKey: Keys.physicsMTF) != nil ? ud.bool(forKey: Keys.physicsMTF) : true
         self.enableExposureCoupling = ud.object(forKey: Keys.physicsPush) != nil ? ud.bool(forKey: Keys.physicsPush) : true
+
+        let soundOn = ud.object(forKey: Keys.enableSoundEffects) != nil ? ud.bool(forKey: Keys.enableSoundEffects) : true
+        let hapticsOn = ud.object(forKey: Keys.enableHaptics) != nil ? ud.bool(forKey: Keys.enableHaptics) : true
+        self.enableSoundEffects = soundOn
+        self.enableHaptics = hapticsOn
+        DarkroomFeedback.shared.soundEnabled = soundOn
+        DarkroomFeedback.shared.hapticsEnabled = hapticsOn
     }
 
     func t(_ key: L10n.Key) -> String {
@@ -265,5 +294,12 @@ final class AppSettings: ObservableObject {
         let next = current + 1
         UserDefaults.standard.set(next, forKey: Keys.printEditionCounter)
         return next
+    }
+
+    func rollbackPrintEditionNumber(ifCurrentEquals expected: Int) {
+        let current = UserDefaults.standard.integer(forKey: Keys.printEditionCounter)
+        if current == expected && current > 0 {
+            UserDefaults.standard.set(current - 1, forKey: Keys.printEditionCounter)
+        }
     }
 }

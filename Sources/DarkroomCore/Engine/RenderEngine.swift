@@ -102,6 +102,7 @@ public struct HistogramData: Sendable {
 public final class RenderEngine: @unchecked Sendable {
     public let device: MTLDevice
     public let commandQueue: MTLCommandQueue
+    public let backgroundCommandQueue: MTLCommandQueue
     public let ciContext: CIContext
     /// Dedicated low-priority CIContext on a separate Metal command queue for background full-res RAW
     /// demosaicing, neighbor proxy prefetching, and Light-Table thumbnails so interactive 2048px switching never stalls.
@@ -158,6 +159,7 @@ public final class RenderEngine: @unchecked Sendable {
             .cacheIntermediates: false
         ])
         let bgQueue = device.makeCommandQueue() ?? queue
+        self.backgroundCommandQueue = bgQueue
         self.backgroundCIContext = CIContext(mtlCommandQueue: bgQueue, options: [
             .workingColorSpace: linearSpace,
             .workingFormat: CIFormat.RGBAh,

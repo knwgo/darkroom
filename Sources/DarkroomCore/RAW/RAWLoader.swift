@@ -150,11 +150,15 @@ public final class RAWLoader: Sendable {
 
     /// Decodes a RAW file into a 16-bit half-float linear sRGB Metal texture.
     /// Top-left of the photo corresponds to Metal texture (0, 0).
+    /// Pass `commandQueue` (matching `ciContext`'s backing queue) whenever the returned texture will be
+    /// consumed on a *different* `MTLCommandQueue` (e.g. `backgroundCIContext` -> main `commandQueue`),
+    /// so GPU writes are committed and completed before returning.
     public func decodeToLinearTexture(
         url: URL,
         maxLongEdge: Int? = 2048,
         device: MTLDevice,
-        ciContext: CIContext
+        ciContext: CIContext,
+        commandQueue: MTLCommandQueue? = nil
     ) throws -> MTLTexture {
         guard FileManager.default.fileExists(atPath: url.path) else {
             throw RAWLoaderError.fileNotFound(url)
@@ -210,13 +214,25 @@ public final class RAWLoader: Sendable {
         }
 
         let renderBounds = CGRect(x: 0, y: 0, width: outWidth, height: outHeight)
-        ciContext.render(
-            outputImage,
-            to: texture,
-            commandBuffer: nil,
-            bounds: renderBounds,
-            colorSpace: linearSRGB
-        )
+        if let queue = commandQueue, let cmdBuf = queue.makeCommandBuffer() {
+            ciContext.render(
+                outputImage,
+                to: texture,
+                commandBuffer: cmdBuf,
+                bounds: renderBounds,
+                colorSpace: linearSRGB
+            )
+            cmdBuf.commit()
+            cmdBuf.waitUntilCompleted()
+        } else {
+            ciContext.render(
+                outputImage,
+                to: texture,
+                commandBuffer: nil,
+                bounds: renderBounds,
+                colorSpace: linearSRGB
+            )
+        }
 
         return texture
     }

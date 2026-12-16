@@ -765,7 +765,8 @@ final class EditorViewModel: ObservableObject {
                         url: url,
                         maxLongEdge: 2048,
                         device: engine.device,
-                        ciContext: engine.backgroundCIContext
+                        ciContext: engine.backgroundCIContext,
+                        commandQueue: engine.backgroundCommandQueue
                     )
                     cache.insert(url: url, metadata: meta, texture: decoded)
                     sourceTex = decoded
@@ -857,6 +858,7 @@ final class EditorViewModel: ObservableObject {
         let nextIdx = min(list.count - 1, idx + 1)
         let nextURL = list[nextIdx].url
         guard nextURL != current else { return }
+        DarkroomFeedback.shared.play(.filmAdvance)
         if workspaceMode == .darkroom {
             openInDarkroom(nextURL)
         } else {
@@ -880,6 +882,7 @@ final class EditorViewModel: ObservableObject {
         let prevIdx = max(0, idx - 1)
         let prevURL = list[prevIdx].url
         guard prevURL != current else { return }
+        DarkroomFeedback.shared.play(.filmAdvance)
         if workspaceMode == .darkroom {
             openInDarkroom(prevURL)
         } else {
@@ -895,6 +898,7 @@ final class EditorViewModel: ObservableObject {
             libraryItems[idx].flag = flag
         }
         updateStats(for: activeRollID, items: libraryItems)
+        DarkroomFeedback.shared.play(.stampMark)
     }
 
     func setRating(_ rating: Int, for url: URL? = nil) {
@@ -905,6 +909,7 @@ final class EditorViewModel: ObservableObject {
         if let idx = libraryItems.firstIndex(where: { $0.url == target }) {
             libraryItems[idx].rating = clamped
         }
+        DarkroomFeedback.shared.play(.stampMark)
     }
 
     // MARK: - Darkroom Loading & Processing
@@ -1104,7 +1109,8 @@ final class EditorViewModel: ObservableObject {
                         url: targetURL,
                         maxLongEdge: 2048,
                         device: engine.device,
-                        ciContext: engine.backgroundCIContext
+                        ciContext: engine.backgroundCIContext,
+                        commandQueue: engine.backgroundCommandQueue
                     )
                     cache.insert(url: targetURL, metadata: meta, texture: tex)
                 } catch {
@@ -1137,7 +1143,8 @@ final class EditorViewModel: ObservableObject {
                     url: url,
                     maxLongEdge: nil,
                     device: engine.device,
-                    ciContext: engine.backgroundCIContext
+                    ciContext: engine.backgroundCIContext,
+                    commandQueue: engine.backgroundCommandQueue
                 )
                 if Task.isCancelled { return }
                 await MainActor.run {
@@ -1408,10 +1415,14 @@ final class EditorViewModel: ObservableObject {
     func toggleOpticalLoupe() {
         guard !isCropping else { return }
         isOpticalLoupeActive.toggle()
+        DarkroomFeedback.shared.play(.loupeClick)
     }
 
     func stepLoupeMagnification(up: Bool) {
-        loupeMagnification = loupeMagnification.stepped(up: up)
+        let next = loupeMagnification.stepped(up: up)
+        guard next != loupeMagnification else { return }
+        loupeMagnification = next
+        DarkroomFeedback.shared.play(.loupeClick)
     }
 
     func clearCatalogCache() {
@@ -1440,7 +1451,8 @@ final class EditorViewModel: ObservableObject {
     // MARK: - Film Stock & Grain
 
     func selectStock(_ stock: CuratedFilmStock?) {
-        let previousStock = CuratedFilmCatalog.stock(for: params.filmLUT.selectedPresetID)
+        let previousID = params.filmLUT.selectedPresetID
+        let previousStock = CuratedFilmCatalog.stock(for: previousID)
         if let stock = stock {
             params.filmLUT.selectedPresetID = stock.id
             params.filmLUT.customLUTPath = nil
@@ -1454,6 +1466,9 @@ final class EditorViewModel: ObservableObject {
             params.filmLUT.selectedPresetID = nil
             params.filmLUT.customLUTPath = nil
             params.filmLUT.intensity = 0.75
+        }
+        if previousID != params.filmLUT.selectedPresetID {
+            DarkroomFeedback.shared.play(.filmAdvance)
         }
     }
 
@@ -1526,6 +1541,7 @@ final class EditorViewModel: ObservableObject {
         var next = params
         next.geometry.rotate90(clockwise: clockwise)
         params = next
+        DarkroomFeedback.shared.play(.stampMark)
     }
 
     // MARK: - Single & Batch JPEG Export
@@ -1533,6 +1549,7 @@ final class EditorViewModel: ObservableObject {
     func exportJPEG(
         spec: JPEGExportSpec,
         to destinationURL: URL,
+        deferMarkPrinted: Bool = false,
         completion: @escaping (Result<(URL, BlindDevelopRecipe?), Error>) -> Void
     ) {
         guard let engine = renderEngine, let meta = metadata else { return }
@@ -1561,7 +1578,9 @@ final class EditorViewModel: ObservableObject {
                     grainPhysics: currentPhysics
                 )
                 await MainActor.run {
-                    self.markPrinted([meta.fileURL])
+                    if !deferMarkPrinted {
+                        self.markPrinted([meta.fileURL])
+                    }
                     self.exportProgress = 1.0
                     self.isExporting = false
                     completion(.success((writtenURL, recipe)))
@@ -1574,6 +1593,10 @@ final class EditorViewModel: ObservableObject {
                 }
             }
         }
+    }
+
+    func markPhotoPrinted(_ url: URL) {
+        markPrinted([url])
     }
 
     private func markPrinted(_ urls: [URL]) {

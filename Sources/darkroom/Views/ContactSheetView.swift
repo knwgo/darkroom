@@ -653,6 +653,7 @@ struct ContactSheetView: View {
                                 compact: true
                             ) {
                                 viewModel.isLightTableShowDeveloped.toggle()
+                                DarkroomFeedback.shared.play(.loupeClick)
                             }
                         }
 
@@ -666,6 +667,7 @@ struct ContactSheetView: View {
                             withAnimation(.easeInOut(duration: 0.25)) {
                                 viewModel.isLightTableLit.toggle()
                             }
+                            DarkroomFeedback.shared.play(.lightSwitch)
                         }
                         .help(settings.t(.lightTableBacklightHint))
 

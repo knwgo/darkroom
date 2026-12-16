@@ -36,6 +36,21 @@ struct SettingsView: View {
                     Toggle(settings.t(.showFilmstripLabel), isOn: $settings.showFilmstrip)
                 }
 
+                Section(settings.t(.feedbackSection)) {
+                    Toggle(settings.t(.enableSoundEffectsLabel), isOn: $settings.enableSoundEffects)
+                        .onChange(of: settings.enableSoundEffects) { _, enabled in
+                            if enabled {
+                                DarkroomFeedback.shared.play(.lightSwitch)
+                            }
+                        }
+                    Toggle(settings.t(.enableHapticsLabel), isOn: $settings.enableHaptics)
+                        .onChange(of: settings.enableHaptics) { _, enabled in
+                            if enabled {
+                                DarkroomFeedback.shared.play(.loupeClick)
+                            }
+                        }
+                }
+
                 Section(settings.t(.grainPhysicsSection)) {
                     Toggle(settings.t(.physicsNPS), isOn: $settings.enableMultiLayerNPS)
                     Toggle(settings.t(.physicsCrowded), isOn: $settings.enableCrowdedEmulsions)
@@ -156,6 +171,8 @@ struct SettingsView: View {
                     }
 
                     Toggle(settings.t(.defaultOneOfOneLabel), isOn: $settings.defaultOneOfOnePrint)
+                    Toggle(settings.t(.enableDevelopingTrayAnimationLabel), isOn: $settings.enableDevelopingTrayAnimation)
+                        .padding(.leading, 16)
                 }
 
                 Section(settings.t(.catalogSection)) {
