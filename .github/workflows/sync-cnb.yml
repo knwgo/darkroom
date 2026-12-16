@@ -33,7 +33,7 @@ jobs:
             echo "CNB_TOKEN not configured; skipping CNB sync."
             exit 0
           fi
-          git fetch origin main --tags
+          git fetch --force origin +refs/heads/main:refs/remotes/origin/main --tags
           git push "https://cnb:${CNB_TOKEN}@cnb.cool/kaynw/darkroom.git" refs/remotes/origin/main:refs/heads/main --force
           git push "https://cnb:${CNB_TOKEN}@cnb.cool/kaynw/darkroom.git" --tags --force
 
