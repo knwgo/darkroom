@@ -77,8 +77,8 @@
 </p>
 
 <p align="center">
-  <img src="docs/screenshots/sample-print.jpg" width="820" alt="darkroom 冲印样片 Edition #0166" /><br />
-  <sub>冲印样片 · Nikon Z7 II RAW · Kodak Portra 800 · Edition #0166（复合自然漏光 · 微尘 · 微纤维 · 边缘显影渐变）</sub>
+  <img src="docs/screenshots/sample-print.jpg" width="820" alt="darkroom 冲印样片 Edition #0216" /><br />
+  <sub>冲印样片 · Nikon Z7 II RAW · Kodak Portra 800 · Edition #0216（复合自然漏光 · 轻微显影斑驳）</sub>
 </p>
 
 ---

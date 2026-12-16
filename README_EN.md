@@ -77,8 +77,8 @@ Paired with subtle procedural mechanical audio (bath agitation, viewing lamp swi
 </p>
 
 <p align="center">
-  <img src="docs/screenshots/sample-print.jpg" width="820" alt="darkroom sample print Edition #0166" /><br />
-  <sub>Sample Print · Nikon Z7 II RAW · Kodak Portra 800 · Edition #0166 (Multi-Path Door Seal Leak · Dust · Micro Fiber · Directional Uneven Bath)</sub>
+  <img src="docs/screenshots/sample-print.jpg" width="820" alt="darkroom sample print Edition #0216" /><br />
+  <sub>Sample Print · Nikon Z7 II RAW · Kodak Portra 800 · Edition #0216 (Multi-Path Door Seal Leak + Advance Streak · Subtle Uneven Bath)</sub>
 </p>
 
 ---
