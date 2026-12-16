@@ -186,7 +186,8 @@ public final class JPEGExporter: @unchecked Sendable {
         renderEngine: RenderEngine,
         destinationURL: URL,
         blindRecipe: BlindDevelopRecipe? = nil,
-        grainPhysics: GrainPhysicsOptions = GrainPhysicsOptions()
+        grainPhysics: GrainPhysicsOptions = GrainPhysicsOptions(),
+        grainSeed: UInt32 = 0
     ) throws -> (primaryURL: URL, companionURL: URL?) {
         let maxTargetEdge = Self.maxRequestedLongEdge(for: spec)
 
@@ -237,7 +238,8 @@ public final class JPEGExporter: @unchecked Sendable {
             lut: lut,
             targetMaxLongEdge: maxTargetEdge,
             blindRecipe: blindRecipe,
-            grainPhysics: grainPhysics
+            grainPhysics: grainPhysics,
+            grainSeed: grainSeed
         )
 
         guard var masterCI = CIImage(
@@ -364,7 +366,8 @@ public final class JPEGExporter: @unchecked Sendable {
                 renderEngine: renderEngine,
                 destinationURL: destinationURL,
                 blindRecipe: blindRecipe,
-                grainPhysics: grainPhysics
+                grainPhysics: grainPhysics,
+                grainSeed: RenderEngine.grainSeed(for: rawURL)
             )
             return result.primaryURL
         }

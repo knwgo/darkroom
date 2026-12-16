@@ -664,7 +664,8 @@ final class EditorViewModel: ObservableObject {
                     params: edits,
                     lut: lut,
                     targetMaxLongEdge: 2048,
-                    grainPhysics: grainPhysics
+                    grainPhysics: grainPhysics,
+                    grainSeed: RenderEngine.grainSeed(for: url)
                 )
                 if Task.isCancelled { return }
 
@@ -946,7 +947,8 @@ final class EditorViewModel: ObservableObject {
                     targetMaxLongEdge: nil,
                     storageMode: .private,
                     grainPhysics: snapshotPhysics,
-                    generateMipmaps: true
+                    generateMipmaps: true,
+                    grainSeed: RenderEngine.grainSeed(for: url)
                 )
                 if Task.isCancelled { return }
                 await MainActor.run {
@@ -1018,11 +1020,14 @@ final class EditorViewModel: ObservableObject {
         let lut: LUT3D? = showBefore ? nil : activeLUT
         let physics = settings.grainPhysics
 
+        let grainSeed = currentActiveURL.map { RenderEngine.grainSeed(for: $0) } ?? 0
+
         engine.renderPreviewAsync(
             source: source,
             params: effectiveParams,
             lut: lut,
-            grainPhysics: physics
+            grainPhysics: physics,
+            grainSeed: grainSeed
         ) { result in
             Task { @MainActor [weak self] in
                 guard let self = self else { return }

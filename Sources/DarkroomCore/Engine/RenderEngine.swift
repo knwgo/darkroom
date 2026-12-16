@@ -40,6 +40,7 @@ public struct ProcessUniforms {
     public var grainPhysics: SIMD4<Float>
     public var optics0: SIMD4<Float>
     public var optics1: SIMD4<Float>
+    public var film0: SIMD4<Float>
 }
 
 public struct DisplayUniforms {
@@ -323,6 +324,18 @@ public final class RenderEngine: @unchecked Sendable {
         return (max(1, Int(outW.rounded())), max(1, Int(outH.rounded())))
     }
 
+    /// Deterministic per-photo grain seed derived from the file name (FNV-1a 32-bit, non-zero)
+    /// so preview, HQ display, and full-res exports of the same photo share an identical grain field
+    /// while distinct frames on the light table never repeat the same grain pattern.
+    public static func grainSeed(for url: URL) -> UInt32 {
+        var hash: UInt32 = 2166136261
+        for byte in url.lastPathComponent.utf8 {
+            hash ^= UInt32(byte)
+            hash &*= 16777619
+        }
+        return hash == 0 ? 1 : hash
+    }
+
     public func render(
         source: MTLTexture,
         params: EditParameters,
@@ -331,7 +344,8 @@ public final class RenderEngine: @unchecked Sendable {
         storageMode: MTLStorageMode = .shared,
         blindRecipe: BlindDevelopRecipe? = nil,
         grainPhysics: GrainPhysicsOptions = GrainPhysicsOptions(),
-        generateMipmaps: Bool = false
+        generateMipmaps: Bool = false,
+        grainSeed: UInt32 = 0
     ) throws -> MTLTexture {
         let dims = Self.computeOutputDimensions(
             sourceWidth: source.width,
@@ -369,6 +383,7 @@ public final class RenderEngine: @unchecked Sendable {
             lut: lut,
             blindRecipe: blindRecipe,
             grainPhysics: grainPhysics,
+            grainSeed: grainSeed,
             workTexProvider: { index in
                 let workDesc = MTLTextureDescriptor.texture2DDescriptor(
                     pixelFormat: .rgba16Float,
@@ -426,6 +441,7 @@ public final class RenderEngine: @unchecked Sendable {
         params: EditParameters,
         lut: LUT3D?,
         grainPhysics: GrainPhysicsOptions = GrainPhysicsOptions(),
+        grainSeed: UInt32 = 0,
         completion: @escaping @Sendable (Result<(MTLTexture, HistogramData), Error>) -> Void
     ) {
         do {
@@ -516,6 +532,7 @@ public final class RenderEngine: @unchecked Sendable {
                     lut: lut,
                     blindRecipe: nil,
                     grainPhysics: grainPhysics,
+                    grainSeed: grainSeed,
                     workTexProvider: { idx in workPool[idx] },
                     glowTexProvider: { slot, _, _ in glowPool[slot] }
                 )
@@ -667,6 +684,7 @@ public final class RenderEngine: @unchecked Sendable {
         lut: LUT3D?,
         blindRecipe: BlindDevelopRecipe?,
         grainPhysics: GrainPhysicsOptions,
+        grainSeed: UInt32,
         workTexProvider: (Int) throws -> MTLTexture,
         glowTexProvider: (Int, Int, Int) throws -> MTLTexture
     ) throws {
@@ -695,15 +713,19 @@ public final class RenderEngine: @unchecked Sendable {
             wbGain = SIMD4<Float>(r / lumaNorm, g / lumaNorm, b / lumaNorm, 1.0)
         }
 
-        let isBWStock = CuratedFilmCatalog.stock(for: params.filmLUT.selectedPresetID)?.category == .blackAndWhite
+        let selectedStock = CuratedFilmCatalog.stock(for: params.filmLUT.selectedPresetID)
+        let isBWStock = selectedStock?.category == .blackAndWhite
+        let processCode: Float = selectedStock?.process.shaderCode ?? 0.0
         let effectiveLUTIntensity: Float = isBWStock ? 1.0 : params.filmLUT.intensity
         let lutModeFlag: Float = (lut == nil) ? 0.0 : (isBWStock ? 2.0 : 1.0)
+        let halationActive = params.halation.intensity > 0.001
         let hasOpticalPostPasses = (params.sharpness < -0.001)
             || (abs(params.clarity) > 0.001)
             || (params.mist > 0.001)
-            || (params.halation.intensity > 0.001)
+            || halationActive
         let grainActive = (params.grain.profile != .none) && (params.grain.intensity > 0.0001)
         let inlineGrainFlag: Float = (grainActive && !hasOpticalPostPasses) ? 1.0 : 0.0
+        let grainSeedFloat: Float = grainSeed == 0 ? 0.0 : Float(grainSeed % 16_777_215) + 1.0
 
         var uniforms = ProcessUniforms(
             basic0: SIMD4<Float>(params.exposure, params.contrast, params.highlights, params.shadows),
@@ -768,6 +790,12 @@ public final class RenderEngine: @unchecked Sendable {
                 (blindRecipe?.lightLeak.isActive == true) ? 1.0 : 0.0,
                 LightLeakEngine.fieldMargin,
                 Float((blindRecipe?.seed ?? 0) % 65521) + 1.0
+            ),
+            film0: SIMD4<Float>(
+                processCode,
+                grainSeedFloat,
+                halationActive ? 1.0 : 0.0,
+                0.0
             )
         )
 
@@ -999,7 +1027,7 @@ public final class RenderEngine: @unchecked Sendable {
                 runBlurPasses(texA: mistA, texB: mistB, width: mistW, height: mistH, radii: [1.6, 3.2])
 
                 let mistCompDispatch = Self.dispatchSizes(for: halationCompositePipeline, width: dims.width, height: dims.height)
-                var mistComp = SIMD4<Float>(params.mist * 0.55, Float(dims.width), Float(dims.height), 0)
+                var mistComp = SIMD4<Float>(params.mist * 0.55, Float(dims.width), Float(dims.height), halationActive ? 1.0 : 0.0)
                 encoder.setComputePipelineState(halationCompositePipeline)
                 encoder.setTexture(currentInput, index: 0)
                 encoder.setTexture(mistA, index: 1)
@@ -1053,7 +1081,7 @@ public final class RenderEngine: @unchecked Sendable {
                         leakColor2: SIMD4<Float>(0, 0, 0, recipe.dustBrightRatio),
                         uneven0: SIMD4<Float>(Float(recipe.unevenStyle), recipe.unevenFreq, recipe.unevenAngle, recipe.fiberLengthScale),
                         misc: SIMD4<Float>(Float(recipe.dustCount), Float(recipe.fiberCount), recipe.fiberOpacity, Float(recipe.scratchCount)),
-                        scratch0: SIMD4<Float>(recipe.scratchIntensity, recipe.scratchHorizontal ? 1.0 : 0.0, 0, 0)
+                        scratch0: SIMD4<Float>(recipe.scratchIntensity, recipe.scratchHorizontal ? 1.0 : 0.0, processCode, 0)
                     )
                     let blindDispatch = Self.dispatchSizes(for: blindDevelopPipeline, width: dims.width, height: dims.height)
                     encoder.setComputePipelineState(blindDevelopPipeline)

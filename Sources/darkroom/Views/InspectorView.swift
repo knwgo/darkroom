@@ -348,14 +348,17 @@ struct InspectorView: View {
                         format: "%.0f%%",
                         multiplier: 100
                     )
-                    DarkroomSlider(
-                        title: settings.t(.grainChroma),
-                        value: $viewModel.params.grain.chromaAmount,
-                        range: 0...1,
-                        defaultValue: viewModel.params.grain.profile.defaultSettings.chromaAmount,
-                        format: "%.0f%%",
-                        multiplier: 100
-                    )
+                    let isBWStock = CuratedFilmCatalog.stock(for: viewModel.params.filmLUT.selectedPresetID)?.category == .blackAndWhite
+                    if !isBWStock && viewModel.params.grain.profile != .silverMono {
+                        DarkroomSlider(
+                            title: settings.t(.grainChroma),
+                            value: $viewModel.params.grain.chromaAmount,
+                            range: 0...1,
+                            defaultValue: viewModel.params.grain.profile.defaultSettings.chromaAmount,
+                            format: "%.0f%%",
+                            multiplier: 100
+                        )
+                    }
                 } else {
                     Text(grainProfileLabel(.none))
                         .font(.system(size: 11))

@@ -19,6 +19,7 @@ public enum ShaderSource {
         float4 grainPhysics; // multiLayerNPS, crowdedEmulsions, emulsionMTF, exposureCoupling
         float4 optics0;     // fade, vignette, inlineGrain (0/1), leakKnee
         float4 optics1;     // sharpness, hasLeak (0/1), leakMargin, leakSeed
+        float4 film0;       // processCode (0=none, 1=colorNeg, 2=bwNeg, 3=slide, 4=instant), grainSeed, storeHDRAlpha (0/1), reserved
     };
 
     struct DisplayUniforms {
@@ -40,7 +41,7 @@ public enum ShaderSource {
         float4 leakColor2; // 0, 0, 0, dustBrightRatio
         float4 uneven0;    // unevenStyle, unevenFreq, unevenAngle, fiberLengthScale
         float4 misc;       // dustCount, fiberCount, fiberOpacity, scratchCount
-        float4 scratch0;   // scratchIntensity, scratchHorizontal, 0, 0
+        float4 scratch0;   // scratchIntensity, scratchHorizontal, processCode (0..4), 0
     };
 
     struct LightLeakSourceGPU {
@@ -184,6 +185,13 @@ public enum ShaderSource {
 
     // MARK: - Film Grain Noise Helpers
 
+    // PCG32 integer hash -> zero floating-point offset artifacts
+    inline uint pcg32(uint v) {
+        uint state = v * 747796405u + 2891336453u;
+        uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
+        return (word >> 22u) ^ word;
+    }
+
     inline float hash21(float2 p) {
         float3 p3 = fract(float3(p.xyx) * 0.1031f);
         p3 += dot(p3, p3.yzx + 33.33f);
@@ -237,11 +245,16 @@ public enum ShaderSource {
         }
 
         float dist = sqrt(minDist);
+        float r = clamp(roughness, 0.0f, 1.0f);
         float polarity = gaussianHash(bestCell + float2(5.3f, 17.9f));
-        float rad = mix(0.36f, 0.62f, hash21(bestCell + float2(83.7f, 11.3f)));
-        // Crisp, slightly sharp crystal edge controlled by roughness
-        float edgeSoftness = mix(0.55f, 0.15f, clamp(roughness, 0.0f, 1.0f));
-        float profile = 1.0f - smoothstep(rad * edgeSoftness, rad, dist);
+        // Higher roughness yields peakier, irregular cubic-crystal contrast (zero-mean odd shaping)
+        polarity *= (1.0f + r * (0.42f * abs(polarity) - 0.08f));
+        float radLo = mix(0.46f, 0.28f, r);
+        float radHi = mix(0.54f, 0.68f, r);
+        float rad = mix(radLo, radHi, hash21(bestCell + float2(83.7f, 11.3f)));
+        // Larger inner edge = sharper, grittier crystal boundary (0% smooth soft T-grain -> 100% crisp cubic grain)
+        float innerEdge = mix(0.15f, 0.82f, r);
+        float profile = 1.0f - smoothstep(rad * innerEdge, rad, dist);
         return polarity * profile;
     }
 
@@ -251,23 +264,64 @@ public enum ShaderSource {
         const float2x2 rot2 = float2x2(0.36f, -0.933f, 0.933f, 0.36f);
         const float2x2 rot3 = float2x2(0.928f, -0.371f, 0.371f, 0.928f);
 
+        float r = clamp(roughness, 0.0f, 1.0f);
         float n1 = valueNoise(p);
         float n2 = valueNoise((rot1 * p) * 2.07f + float2(17.3f, 31.7f));
         float n3 = valueNoise((rot2 * p) * 4.19f + float2(43.1f, 11.9f));
 
-        float fineWeight = mix(0.20f, 0.60f, roughness);
-        float organic = (n1 * 0.48f + n2 * 0.34f + n3 * fineWeight) / (0.82f + fineWeight);
+        // L2-normalized octaves preserve constant variance while shifting energy toward finer grit as roughness increases
+        float w2 = mix(0.25f, 0.65f, r);
+        float w3 = mix(0.05f, 0.50f, r);
+        float organic = (n1 * 0.70f + n2 * w2 + n3 * w3) * rsqrt(0.49f + w2 * w2 + w3 * w3);
 
-        // Discrete silver halide crystal clusters with slight acutance edge
-        float c1 = silverCrystalNoise((rot2 * p) * 1.35f + float2(9.2f, 27.4f), roughness);
-        float c2 = silverCrystalNoise((rot3 * p) * 2.65f + float2(51.8f, 14.6f), roughness);
-        float crystal = c1 * 0.62f + c2 * mix(0.28f, 0.55f, roughness);
+        // Discrete silver halide crystal clusters with acutance edge controlled monotonically by roughness
+        float c1 = silverCrystalNoise((rot2 * p) * 1.35f + float2(9.2f, 27.4f), r);
+        float c2 = silverCrystalNoise((rot3 * p) * 2.65f + float2(51.8f, 14.6f), r);
+        float wc2 = mix(0.20f, 0.70f, r);
+        float crystal = (c1 * 0.85f + c2 * wc2) * rsqrt(0.7225f + wc2 * wc2) * 1.38f;
 
-        // Blend organic clumping + crisp silver crystals and normalize amplitude (~2.6x)
-        float crystalMix = mix(0.38f, 0.56f, roughness);
-        return mix(organic, crystal, crystalMix) * 2.60f;
+        // Equal-power blend (sqrt weights) prevents uncorrelated mid-range variance dip;
+        // 0% = silky fine organic grain, 100% = crisp, gritty, irregular silver-halide clumps
+        float crystalMix = mix(0.12f, 0.84f, r);
+        float blended = sqrt(1.0f - crystalMix) * organic + sqrt(crystalMix) * crystal;
+        float roughGain = mix(0.80f, 1.10f, r);
+        return blended * (1.05f * roughGain);
     }
 
+    // Grain coordinates in crystal-cell units, anchored to the final (cropped / straightened) print frame:
+    // for a digital photo the crop IS the photograph, so grain keeps the same size relative to the finished
+    // frame regardless of crop or straighten zoom, and the field is identical across preview proxy / full-res /
+    // every export resolution. `footprintCells` returns the frame area (in cells) integrated by one output
+    // pixel (the scan aperture).
+    inline float2 grainFilmCoord(
+        uint2 gid,
+        uint outW,
+        uint outH,
+        constant ProcessUniforms& u,
+        thread float& footprintCells
+    ) {
+        float cellsPerLong = 2200.0f / max(u.grain0.y, 0.25f);
+        float outLong = float(max(max(outW, outH), 1u));
+        footprintCells = cellsPerLong / outLong;
+        float2 seedOffset = float2(0.0f);
+        if (u.film0.y > 0.5f) {
+            uint gs = uint(round(u.film0.y));
+            float ox = float(pcg32(gs ^ 0x9E3779B9u) & 0x00FFFFFFu) * (4096.0f / 16777216.0f);
+            float oy = float(pcg32(gs ^ 0x85EBCA6Bu) & 0x00FFFFFFu) * (4096.0f / 16777216.0f);
+            seedOffset = float2(ox, oy);
+        }
+        return (float2(gid) + 0.5f) * footprintCells + seedOffset;
+    }
+
+    // Silver-halide / dye-cloud grain modelled as print-density granularity (Kodak E-58, Kane & Cookingham 1998):
+    //  1. The density field lives on the film plane; each output pixel area-integrates it over its footprint,
+    //     so RMS granularity obeys Selwyn's law (sigma * sqrt(A) ~ const) and a 2048px render matches a
+    //     full-res render downsampled to 2048px instead of showing aliased per-pixel white noise.
+    //  2. Density noise is applied multiplicatively in linear light (T = 10^-D), so blacks stay clean and
+    //     the visual tone response follows print density, peaking in the lighter middle tones
+    //     (Kodak: "graininess reproduced in the print is most apparent in the lighter middle tones").
+    //  3. Color-negative dye layers: channel-independent printing-density noise with sigma_B ~ 2 sigma_R ~ 2 sigma_G,
+    //     normalised to constant visual RMS granularity sigma_v = sqrt(.2368 sR^2 + .6579 sG^2 + .1053 sB^2).
     inline float3 applySilverHalideGrain(
         float3 srgb,
         uint2 gid,
@@ -278,29 +332,67 @@ public enum ShaderSource {
         float grainIntensity = u.grain0.x;
         if (grainIntensity <= 1e-4f) return srgb;
 
-        float grainSize = max(u.grain0.y, 0.25f);
         float grainRoughness = u.grain0.z;
-        float grainChroma = u.grain0.w;
+        float grainChroma = clamp(u.grain0.w, 0.0f, 1.0f);
+        bool hasChroma = grainChroma > 0.001f;
+        bool multiLayer = u.grainPhysics.x > 0.5f;
 
-        float longEdge = max(float(outW), float(outH));
-        // 35mm silver halide crystal scale normalized to output long edge
-        float2 grainCoord = (float2(gid) / longEdge) * (2200.0f / grainSize);
+        float footprint;
+        float2 filmCoord = grainFilmCoord(gid, outW, outH, u, footprint);
 
-        float gLuma = filmNoise(grainCoord, grainRoughness);
+        // Scan-aperture integration of the achromatic (visually dominant, Bartleson) grain: stratified 2x2 taps
+        // across the pixel footprint whenever a pixel spans a noticeable part of a crystal cell. The tap spread
+        // eases in from 0 (= point sample) over footprint 0.24..0.40 cells so granularity stays continuous.
+        int taps = (footprint < 0.24f) ? 1 : 2;
+        float tapSpread = footprint * smoothstep(0.24f, 0.40f, footprint);
+        float4 acc = float4(0.0f);
+        for (int sy = 0; sy < taps; sy++) {
+            for (int sx = 0; sx < taps; sx++) {
+                float2 c = filmCoord + ((float2(float(sx), float(sy)) + 0.5f) / float(taps) - 0.5f) * tapSpread;
+                acc.x += filmNoise(c, grainRoughness);
+            }
+        }
+        acc.x /= float(taps * taps);
+        // Beyond the tap budget the taps decorrelate, so finish the aperture integral analytically with
+        // Selwyn's law (sigma^2 * A ~ const). The factor is exactly 1 at footprint ~0.77 cells (continuous);
+        // the effective correlation area eases from 0.196 to 0.36 cell^2 as the 2x2 taps fully decorrelate
+        // (calibrated against full-res renders box-downsampled to 1024..3072px).
+        if (taps == 2) {
+            float corrArea = min(0.196f + 0.15f * max(footprint - 0.9f, 0.0f), 0.36f);
+            acc.x *= min(1.0f, 2.0f * sqrt(corrArea / (corrArea + footprint * footprint)));
+        }
 
-        float3 chromaDelta = float3(0.0f);
-        if (grainChroma > 0.001f) {
-            if (u.grainPhysics.x > 0.5f) {
-                // Multi-Layer Dye Cloud NPS: G finest (1.08x), R medium (0.94x), B coarsest (0.72x)
-                float nG = filmNoise(grainCoord * 1.08f + float2(5.3f, 11.7f), grainRoughness);
-                float nR = filmNoise(grainCoord * 0.94f + float2(19.7f, 7.3f), grainRoughness * 0.80f);
-                float nB = filmNoise(grainCoord * 0.72f + float2(41.1f, 23.9f), grainRoughness * 0.55f);
-                chromaDelta = float3(nR - gLuma, nG - gLuma, nB - gLuma) * grainChroma;
+        // Dye-layer (chromatic) grain is sampled once at the pixel centre and area-integrated analytically:
+        // chroma noise is visually secondary, and this keeps the low-res preview cost close to a single tap.
+        if (hasChroma) {
+            float chromaSelwyn = sqrt(0.5f / (0.5f + footprint * footprint));
+            float2 c = filmCoord;
+            if (multiLayer) {
+                // Multi-Layer Dye Cloud NPS: R medium (0.94x, softer), G finest (1.08x), B coarsest (0.72x)
+                acc.y = filmNoise(c * 0.94f + float2(19.7f, 7.3f), grainRoughness * 0.80f);
+                acc.z = filmNoise(c * 1.08f + float2(5.3f, 11.7f), grainRoughness);
+                acc.w = filmNoise(c * 0.72f + float2(41.1f, 23.9f), grainRoughness * 0.55f);
             } else {
-                float2 chromaCoord = grainCoord * 0.70f;
-                float cWarmCool = filmNoise(chromaCoord + float2(19.7f, 7.3f), grainRoughness * 0.5f);
-                float cGreenMag = filmNoise(chromaCoord + float2(41.1f, 23.9f), grainRoughness * 0.5f);
-                chromaDelta = float3(
+                float2 cc = c * 0.70f;
+                acc.y = filmNoise(cc + float2(19.7f, 7.3f), grainRoughness * 0.5f);
+                acc.z = filmNoise(cc + float2(41.1f, 23.9f), grainRoughness * 0.5f);
+            }
+            acc.yzw *= chromaSelwyn;
+        }
+
+        float gLuma = acc.x;
+        float3 layerNoise = float3(gLuma);
+        if (hasChroma) {
+            if (multiLayer) {
+                float w = grainChroma;
+                float3 indep = float3(acc.y, acc.z, acc.w * 2.0f);
+                // Keep visual RMS granularity constant as chroma grain is mixed in
+                float norm = rsqrt((1.0f - w) * (1.0f - w) + w * w * (0.2368f + 0.6579f + 0.1053f * 4.0f));
+                layerNoise = ((1.0f - w) * float3(gLuma) + w * indep) * norm;
+            } else {
+                float cWarmCool = acc.y;
+                float cGreenMag = acc.z;
+                layerNoise += float3(
                     0.70f * cWarmCool - 0.35f * cGreenMag,
                     0.60f * cGreenMag,
                     -0.70f * cWarmCool - 0.35f * cGreenMag
@@ -308,28 +400,35 @@ public enum ShaderSource {
             }
         }
 
+        // Print density of the local tone (reflection density relative to paper white)
         float3 srgbClamped = clamp(srgb, 0.0f, 1.0f);
         float pLuma = dot(srgbClamped, float3(0.2126f, 0.7152f, 0.0722f));
-        float densityResponse;
+        float printD = -log10(max(srgbToLinearChannel(pLuma), 1e-3f));
+        float toneShape;
         if (u.grainPhysics.y > 0.5f) {
-            // Crowded Emulsions: peaks in upper shadows/midtones, compacts in highlights
-            densityResponse = smoothstep(0.0f, 0.22f, pLuma) * pow(clamp(1.0f - pLuma, 0.0f, 1.0f), 1.45f) * 2.15f;
+            // Natural tone grain curve: fades into paper white (D -> 0) and into the paper shoulder (D > 1),
+            // so visible graininess peaks in the lighter middle tones and highlights stay clean.
+            toneShape = smoothstep(0.0f, 0.25f, printD) * (1.0f - 0.6f * smoothstep(0.9f, 2.0f, printD));
         } else {
-            densityResponse = pow(clamp(4.0f * pLuma * (1.0f - pLuma), 0.0f, 1.0f), 0.85f) * (1.15f - 0.35f * pLuma);
+            // Flat density granularity (only paper white is protected)
+            toneShape = smoothstep(0.0f, 0.12f, printD);
         }
 
-        // Exposure / Push Coupling: pushing exposure or lifting shadows amplifies shadow grain
+        // Exposure / Push Coupling: printing up a thin negative (or lifting shadows) amplifies shadow grain
         float pushBoost = 1.0f;
         if (u.grainPhysics.w > 0.5f) {
             pushBoost += (max(0.0f, u.basic0.x) * 0.22f + max(0.0f, u.basic0.w) * 0.35f) * pow(clamp(1.0f - pLuma, 0.0f, 1.0f), 2.0f);
         }
 
-        float3 softLightWeight = 0.35f + 1.30f * (1.0f - abs(2.0f * srgbClamped - 1.0f));
-        float3 grainDelta = (float3(gLuma) + chromaDelta) * softLightWeight * (grainIntensity * 0.135f * densityResponse * pushBoost);
+        // Density fluctuation -> multiplicative transmittance 10^(-dD) in linear light
+        // (0.283 calibrates point-sampled mid-gray visible RMS to the previous full-resolution look)
+        float3 deltaD = layerNoise * (grainIntensity * 0.283f * toneShape * pushBoost);
+        float3 lin = srgbToLinear(srgb) * exp2(-3.3219281f * deltaD);
+        float3 outSRGB = linearToSRGB(lin);
         bool isBWLUT = u.lutMin.w > 1.5f;
         return isBWLUT
-            ? clamp(srgb + grainDelta, 0.0f, 1.0f)
-            : clamp(srgb + grainDelta, -0.5f, 1.25f);
+            ? clamp(outSRGB, 0.0f, 1.0f)
+            : clamp(outSRGB, -0.5f, 1.25f);
     }
 
     // MARK: - Main Compute Kernel
@@ -511,12 +610,44 @@ public enum ShaderSource {
             rgb = max(float3(newLuma) + (rgb - float3(newLuma)) * cSat, minAllowed);
         }
 
-        // Hue-preserving HDR highlight shoulder (leaves 0..0.92 linear whites untouched)
+        // Capture pre-shoulder HDR linear peak energy for physically-scaled halation extraction
+        float3 hdrPos = max(rgb, float3(0.0f));
+        float hdrLuma = dot(hdrPos, float3(0.2126f, 0.7152f, 0.0722f));
+        float hdrMaxC = max(hdrPos.r, max(hdrPos.g, hdrPos.b));
+        float hdrPeak = min(max(hdrPos.r, max(hdrLuma, hdrMaxC * 0.90f)), 64.0f);
+
+        // Process-aware HDR highlight latitude shoulder:
+        // - Original RAW (0): 0.92 knee (clean diffuse whites untouched, strict hue/chroma preservation)
+        // - Color / B&W Negative (1, 2): wider latitude roll-off (0.62 / 0.64 knee blended with LUT intensity)
+        // - Slide / Reversal (3): punchy transparency shoulder (0.86 knee)
+        // - Instant / Peel-Apart (4): print-paper shoulder (0.80 knee)
+        int filmProcess = int(round(u.film0.x));
+        float shoulderBlend = (u.lutMin.w > 0.5f) ? clamp(u.split1.y, 0.0f, 1.0f) : 0.0f;
+        float targetKnee = 0.92f;
+        if (filmProcess == 1) {
+            targetKnee = 0.62f;
+        } else if (filmProcess == 2) {
+            targetKnee = 0.64f;
+        } else if (filmProcess == 3) {
+            targetKnee = 0.86f;
+        } else if (filmProcess == 4) {
+            targetKnee = 0.80f;
+        }
+        float shoulderKnee = mix(0.92f, targetKnee, shoulderBlend);
+        float shoulderSpan = max(1.0f - shoulderKnee, 0.02f);
+
         float maxRGB = max(rgb.r, max(rgb.g, rgb.b));
-        if (maxRGB > 0.92f) {
-            float excess = maxRGB - 0.92f;
-            float rolled = 0.92f + 0.08f * (excess / (excess + 0.08f));
+        if (maxRGB > shoulderKnee) {
+            float excess = maxRGB - shoulderKnee;
+            float rolled = shoulderKnee + shoulderSpan * (excess / (excess + shoulderSpan));
             rgb *= (rolled / maxRGB);
+            // Natural dye-layer highlight desaturation only for genuine >1.0 HDR overexposure on color film stocks
+            if (maxRGB > 1.0f && u.lutMin.w > 0.5f && u.lutMin.w < 1.5f) {
+                float desatMax = (filmProcess == 1) ? 0.42f : 0.22f;
+                float hiDesat = smoothstep(1.0f, 4.5f, maxRGB) * desatMax * shoulderBlend;
+                float rolledLuma = dot(rgb, float3(0.2126f, 0.7152f, 0.0722f));
+                rgb = mix(rgb, float3(rolledLuma), hiDesat);
+            }
         }
 
         // Saturation in linear space (soft-shoulder gamut-aware, preserving true wide-gamut RAW colors)
@@ -552,7 +683,9 @@ public enum ShaderSource {
             float rNorm = sqrt(clamp(dot(vp, vp) / max(maxR2, 1e-5f), 0.0f, 1.0f));
             float cosTheta = cos(rNorm * 0.96f);
             float vFalloff = pow(max(cosTheta, 0.0f), 4.0f);
-            rgb *= mix(1.0f, vFalloff, vignette);
+            float vFactor = mix(1.0f, vFalloff, vignette);
+            rgb *= vFactor;
+            hdrPeak *= vFactor;
         }
 
         // 2b. Physical 35mm Film Light-Leak Exposure (pre-curve, pre-LUT, pre-grain, pre-halation)
@@ -641,7 +774,8 @@ public enum ShaderSource {
         if (shSat > 1e-4f || hiSat > 1e-4f) {
             float3 stClamped = clamp(srgb, 0.0f, 1.0f);
             float pLuma = dot(stClamped, float3(0.2126f, 0.7152f, 0.0722f));
-            float pivot = clamp(0.5f + u.split1.x * 0.35f, 0.1f, 0.9f);
+            // Negative balance (left) shifts pivot higher -> favors Shadows; positive balance (right) shifts pivot lower -> favors Highlights
+            float pivot = clamp(0.5f - u.split1.x * 0.35f, 0.1f, 0.9f);
             float shWeight = clamp((pivot - pLuma) / pivot, 0.0f, 1.0f);
             float hiWeight = clamp((pLuma - pivot) / (1.0f - pivot), 0.0f, 1.0f);
 
@@ -678,7 +812,8 @@ public enum ShaderSource {
             srgb = applySilverHalideGrain(srgb, gid, outW, outH, u);
         }
 
-        dstTex.write(float4(srgb, 1.0f), gid);
+        float outAlpha = (u.film0.z > 0.5f) ? hdrPeak : 1.0f;
+        dstTex.write(float4(srgb, outAlpha), gid);
     }
 
     kernel void film_grain_apply(
@@ -711,7 +846,6 @@ public enum ShaderSource {
         constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
         int mode = int(round(params.w));
         float thresh = clamp(params.x, 0.0f, 0.99f);
-        float hiEdge = min(1.0f, thresh + 0.18f);
 
         // Area-integrating multi-tap prefilter so 45MP->512px (16x) never drops thin 1-2px specular highlights
         float ratio = max(float(srcTex.get_width()) / float(w), float(srcTex.get_height()) / float(h));
@@ -724,23 +858,35 @@ public enum ShaderSource {
             float v = uvBase.y + ((float(sy) + 0.5f) / float(gridN)) * cellSize.y;
             for (int sx = 0; sx < gridN; sx++) {
                 float uCoord = uvBase.x + ((float(sx) + 0.5f) / float(gridN)) * cellSize.x;
-                float3 rgb = clamp(srcTex.sample(s, float2(uCoord, v)).rgb, 0.0f, 1.0f);
+                float4 sampled = srcTex.sample(s, float2(uCoord, v));
+                float3 rgb = clamp(sampled.rgb, 0.0f, 1.0f);
                 float luma = dot(rgb, float3(0.2126f, 0.7152f, 0.0722f));
                 if (mode == 3 || mode == 4) {
                     float veil = smoothstep(0.28f, 0.98f, luma) * pow(clamp(luma, 0.0f, 1.0f), 1.25f);
                     float3 mistTint = (mode == 4) ? float3(luma) : rgb;
                     accHalo += veil * mistTint;
                 } else {
-                    float excess = smoothstep(thresh, hiEdge, luma);
-                    float3 tint;
-                    if (mode == 2) {
-                        tint = float3(luma);
-                    } else if (mode == 1) {
-                        tint = rgb;
-                    } else {
-                        tint = mix(rgb, float3(1.0f, 0.26f, 0.06f), 0.78f);
+                    // Use pre-shoulder HDR linear peak energy packed in alpha so real light sources
+                    // (4x..16x) radiate dramatically stronger halation than diffuse white walls (~0.85x)
+                    float hdrPeak = max(sampled.a, srgbToLinearChannel(luma));
+                    float threshLin = max(srgbToLinearChannel(thresh), 0.05f);
+                    float ratio = hdrPeak / threshLin;
+                    if (ratio > 1.0f) {
+                        float lg = log2(ratio);
+                        float onset = smoothstep(0.0f, 0.45f, lg);
+                        float excess = min(6.0f, onset * (0.45f * lg + 0.16f * lg * lg));
+                        float3 tint;
+                        if (mode == 2) {
+                            tint = float3(1.0f);
+                        } else if (mode == 1) {
+                            float peakCh = max(rgb.r, max(rgb.g, rgb.b));
+                            tint = (peakCh > 1e-4f) ? (rgb / peakCh) : float3(1.0f);
+                        } else {
+                            // Physical film-base halation: reflected light hits red layer first (R >> G, B ~ 0)
+                            tint = float3(1.0f, mix(0.18f, 0.28f, rgb.g), 0.015f);
+                        }
+                        accHalo += excess * tint;
                     }
-                    accHalo += excess * tint;
                 }
             }
         }
@@ -763,20 +909,20 @@ public enum ShaderSource {
         float2 uv = (float2(gid) + 0.5f) * texel;
 
         const float weights[5] = { 0.227027f, 0.1945946f, 0.1216216f, 0.054054f, 0.016216f };
-        float3 sum = srcTex.sample(s, uv).rgb * weights[0];
+        float4 sum = srcTex.sample(s, uv) * weights[0];
         for (int i = 1; i < 5; i++) {
             float2 off = dir * float(i);
-            sum += srcTex.sample(s, uv + off).rgb * weights[i];
-            sum += srcTex.sample(s, uv - off).rgb * weights[i];
+            sum += srcTex.sample(s, uv + off) * weights[i];
+            sum += srcTex.sample(s, uv - off) * weights[i];
         }
-        dstTex.write(float4(sum, 1.0f), gid);
+        dstTex.write(sum, gid);
     }
 
     kernel void halation_composite(
         texture2d<float, access::read> baseTex [[texture(0)]],
         texture2d<float, access::sample> haloTex [[texture(1)]],
         texture2d<float, access::write> dstTex [[texture(2)]],
-        constant float4& params [[buffer(0)]], // x: intensity, y: outW, z: outH
+        constant float4& params [[buffer(0)]], // x: intensity, y: outW, z: outH, w: preserveAlpha (0/1)
         uint2 gid [[thread_position_in_grid]]
     ) {
         uint w = uint(params.y);
@@ -785,12 +931,17 @@ public enum ShaderSource {
 
         constexpr sampler s(coord::normalized, address::clamp_to_edge, filter::linear);
         float2 uv = (float2(gid) + 0.5f) / float2(w, h);
-        float3 base = baseTex.read(gid).rgb;
-        float3 halo = clamp(haloTex.sample(s, uv).rgb * params.x, 0.0f, 1.0f);
+        float4 base4 = baseTex.read(gid);
+        float3 base = base4.rgb;
+        // Exponential shoulder (1 - exp(-E)) prevents flat-top clipping on intense HDR lamps and
+        // naturally shifts intense halation cores from deep red toward glowing orange-amber
+        float3 rawH = max(haloTex.sample(s, uv).rgb * params.x, float3(0.0f));
+        float3 halo = 1.0f - exp(-rawH);
         // Soft screen blend preserving extended-gamut negative excursions when halo -> 0
         float3 baseUpper = min(base, float3(1.0f));
         float3 out = 1.0f - (1.0f - baseUpper) * (1.0f - halo) + max(base - 1.0f, float3(0.0f)) * (1.0f - halo);
-        dstTex.write(float4(clamp(out, -0.5f, 1.25f), 1.0f), gid);
+        float outA = (params.w > 0.5f) ? base4.a : 1.0f;
+        dstTex.write(float4(clamp(out, -0.5f, 1.25f), outA), gid);
     }
 
     // MARK: - Guided Filter Clarity Kernels
@@ -865,7 +1016,8 @@ public enum ShaderSource {
         float2 texel = float2(1.0f / float(w), 1.0f / float(h));
         float2 uv = (float2(gid) + 0.5f) * texel;
 
-        float3 rawBaseRGB = baseTex.sample(s, uv).rgb;
+        float4 rawBase4 = baseTex.sample(s, uv);
+        float3 rawBaseRGB = rawBase4.rgb;
         float3 baseRGB = clamp(rawBaseRGB, 0.0f, 1.0f);
         float3 gamutDelta = rawBaseRGB - baseRGB;
         const float3 lumaW = float3(0.2126f, 0.7152f, 0.0722f);
@@ -912,7 +1064,7 @@ public enum ShaderSource {
             outRGB = mix(outRGB, float3(newLuma), chromaSoft);
             gamutDelta *= (1.0f - chromaSoft);
         }
-        dstTex.write(float4(clamp(outRGB + gamutDelta, -0.5f, 1.25f), 1.0f), gid);
+        dstTex.write(float4(clamp(outRGB + gamutDelta, -0.5f, 1.25f), rawBase4.a), gid);
     }
 
     // MARK: - Blind Develop (One-of-One Analog Imperfections)
@@ -937,13 +1089,6 @@ public enum ShaderSource {
         float a = min(lo, hi);
         float b = max(lo, hi) + 1e-5f;
         return 1.0f - smoothstep(a, b, x);
-    }
-
-    // PCG32 integer hash -> zero floating-point offset artifacts
-    inline uint pcg32(uint v) {
-        uint state = v * 747796405u + 2891336453u;
-        uint word = ((state >> ((state >> 28u) + 4u)) ^ state) * 277803737u;
-        return (word >> 22u) ^ word;
     }
 
     inline float scratchRand(uint sSeed, uint salt) {
@@ -1343,6 +1488,9 @@ public enum ShaderSource {
         float pxSize = 1.0f / shortEdge;
         float seed = b.meta.x;
         bool isBW = b.meta.w > 0.5f;
+        int filmProcess = int(round(b.scratch0.z)); // 0=default/neg, 1=colorNeg, 2=bwNeg, 3=slide, 4=instant
+        bool isSlide = (filmProcess == 3);
+        bool isInstant = (filmProcess == 4);
 
         // 1. Multi-Variant Uneven Development
         float unevenStrength = b.leakColor.w;
@@ -1377,10 +1525,15 @@ public enum ShaderSource {
         }
 
         // 2. Microscopic Film Dust Specks (pinpoints & 2-3 sub-grain micro-clusters, Nyquist AA floor)
+        //    Polarity follows analog process: negatives -> bright white dust (blocks printing light);
+        //    slides -> dark dust (blocks projection/scan light); instant -> mixed surface debris.
         int dustCount = int(round(b.misc.x));
         float dustScale = b.leak1.z;
         float dustOpacity = b.leak1.w;
-        float dustBrightRatio = b.leakColor2.w;
+        float rawDustBrightRatio = clamp(b.leakColor2.w, 0.0f, 1.0f);
+        float dustBrightRatio = isSlide
+            ? mix(0.02f, 0.14f, rawDustBrightRatio)
+            : (isInstant ? mix(0.35f, 0.65f, rawDustBrightRatio) : mix(0.84f, 0.98f, rawDustBrightRatio));
         float dustAAFloor = pxSize * 0.65f;
         for (int i = 0; i < dustCount; i++) {
             float fi = float(i) + 1.0f;
@@ -1537,7 +1690,10 @@ public enum ShaderSource {
             float op = clamp(strandProfile * fiberOpacity * microBreakup * (0.45f + 0.55f * tipTaper), 0.0f, 0.95f);
 
             if (op > 0.002f) {
-                bool isBrightFiber = hash21(float2(fi * 23.3f, seed * 0.67f)) > 0.30f;
+                float fiberPolRoll = hash21(float2(fi * 23.3f, seed * 0.67f));
+                bool isBrightFiber = isSlide
+                    ? (fiberPolRoll > 0.88f)
+                    : (isInstant ? (fiberPolRoll > 0.45f) : (fiberPolRoll > 0.10f));
                 if (isBrightFiber) {
                     float3 fiberTint = isBW ? float3(0.95f) : float3(0.96f, 0.94f, 0.90f);
                     rgb = rgb + (1.0f - rgb) * fiberTint * (op * 0.85f);
@@ -1558,7 +1714,10 @@ public enum ShaderSource {
             uint sSeed = pcg32(uint(max(seed, 1.0f)) * 747796405u + uint(i + 1) * 2891336453u + 918273u);
 
             float morphRoll = scratchRand(sSeed, 1u);
-            int morph = (morphRoll < 0.38f) ? 0 : ((morphRoll < 0.78f) ? 1 : 2);
+            // Instant / peel-apart film has no 35mm transport rail -> handling slips & surface scuffs only
+            int morph = isInstant
+                ? ((morphRoll < 0.55f) ? 1 : 2)
+                : ((morphRoll < 0.38f) ? 0 : ((morphRoll < 0.78f) ? 1 : 2));
 
             float2 pStart;
             float2 dirVec;
@@ -1662,10 +1821,21 @@ public enum ShaderSource {
                 continue;
             }
 
-            // Determine emulsion scratch optical character (B&W stays strictly monochrome)
+            // Determine emulsion scratch optical character by analog process (B&W stays strictly monochrome):
+            // 0 = bright base-side refractive glint (or instant surface scuff)
+            // 1 = slide E-6/K-14 positive dye-layer breach (bright cyan/amber -> cream)
+            // 2 = dark emulsion / oxide groove (black on B&W negative, dark groove on color)
+            // 3 = C-41 color-negative emulsion dye-layer gouge (dark amber/rust -> near-black after inversion)
             float colRoll = scratchRand(sSeed, 21u);
-            // 0 = refractive base glint + dark V-bevel, 1 = C-41 top dye-layer gouge (cyan or amber), 2 = dark emulsion groove
-            int optKind = isBW ? ((colRoll < 0.68f) ? 0 : 2) : ((colRoll < 0.50f) ? 0 : ((colRoll < 0.78f) ? 1 : 2));
+            int optKind;
+            if (isSlide) {
+                optKind = isBW ? ((colRoll < 0.68f) ? 0 : 2) : ((colRoll < 0.50f) ? 0 : ((colRoll < 0.82f) ? 1 : 2));
+            } else if (isInstant) {
+                optKind = (colRoll < 0.55f) ? 0 : 2;
+            } else {
+                // Negative film (color or B&W): emulsion gouges print dark; base-side scratches scatter bright
+                optKind = isBW ? ((colRoll < 0.72f) ? 2 : 0) : ((colRoll < 0.55f) ? 3 : ((colRoll < 0.80f) ? 2 : 0));
+            }
             bool cyanDyeScrape = scratchRand(sSeed, 22u) < 0.50f;
             float bevelSide = (scratchRand(sSeed, 23u) < 0.5f) ? -1.0f : 1.0f;
 
@@ -1819,12 +1989,14 @@ public enum ShaderSource {
                     float highlightScatter = smoothstep(0.68f, 0.96f, baseLuma) * 0.24f;
 
                     if (optKind == 0) {
-                        // Base-side refractive V-groove: dark shadow bevel + warm silver-ivory specular ridge
-                        rgb *= (1.0f - shadowLip * bevelShadow - op * highlightScatter);
+                        // Base-side refractive V-groove (or matte print surface scuff on instant film)
+                        float bevelMult = isInstant ? 0.45f : 1.0f;
+                        float glintMult = isInstant ? 0.58f : 0.88f;
+                        rgb *= (1.0f - shadowLip * bevelShadow * bevelMult - op * highlightScatter * bevelMult);
                         float3 glintTint = isBW ? float3(0.94f) : float3(0.96f, 0.93f, 0.87f);
-                        rgb += (1.0f - clamp(rgb, 0.0f, 1.0f)) * glintTint * (op * 0.88f);
+                        rgb += (1.0f - clamp(rgb, 0.0f, 1.0f)) * glintTint * (op * glintMult);
                     } else if (optKind == 1) {
-                        // C-41 emulsion dye-layer scrape: cyan-blue or amber-gold dye loss -> warm cream at deep snag core
+                        // Slide positive dye-layer breach: cyan-blue or amber-gold dye loss -> bright cream at deep core
                         rgb *= (1.0f - shadowLip * (bevelShadow * 0.85f) - op * (highlightScatter * 0.85f));
                         float3 shallowDye = cyanDyeScrape
                             ? float3(0.64f, 0.88f, 0.99f)
@@ -1832,12 +2004,25 @@ public enum ShaderSource {
                         float deepBreach = smoothstep(0.55f, 0.98f, pressure);
                         float3 gougeTint = mix(shallowDye, float3(0.96f, 0.94f, 0.90f), deepBreach);
                         rgb += (1.0f - clamp(rgb, 0.0f, 1.0f)) * gougeTint * (op * 0.86f);
+                    } else if (optKind == 3) {
+                        // C-41 color-negative emulsion gouge: scraped yellow / yellow+magenta layers transmit more
+                        // light through the negative -> inverted print darkens toward deep amber/rust, black at breach
+                        float3 shallowDark = cyanDyeScrape
+                            ? float3(0.56f, 0.36f, 0.12f)
+                            : float3(0.46f, 0.16f, 0.12f);
+                        float deepBreach = smoothstep(0.52f, 0.96f, pressure);
+                        float3 negTarget = mix(shallowDark, float3(0.08f, 0.07f, 0.06f), deepBreach);
+                        rgb *= mix(float3(1.0f), negTarget, op * 0.86f);
+                        rgb *= (1.0f - shadowLip * (bevelShadow * 0.45f));
+                        float3 rimTint = float3(0.92f, 0.89f, 0.84f);
+                        rgb += (1.0f - clamp(rgb, 0.0f, 1.0f)) * rimTint * (shadowLip * 0.18f);
                     } else {
-                        // Dark emulsion / embedded-oxide scratch + crisp opposite refractive rim
-                        float3 darkTint = isBW ? float3(1.0f - op * 0.74f) : mix(float3(1.0f), float3(0.20f, 0.17f, 0.14f), op * 0.78f);
+                        // Dark emulsion / embedded-oxide scratch (prints deep black on B&W negative)
+                        float darkStrength = isBW ? 0.82f : 0.78f;
+                        float3 darkTint = isBW ? float3(1.0f - op * darkStrength) : mix(float3(1.0f), float3(0.16f, 0.14f, 0.12f), op * darkStrength);
                         rgb *= darkTint;
                         float3 rimTint = isBW ? float3(0.93f) : float3(0.95f, 0.92f, 0.87f);
-                        rgb += (1.0f - clamp(rgb, 0.0f, 1.0f)) * rimTint * (shadowLip * 0.26f);
+                        rgb += (1.0f - clamp(rgb, 0.0f, 1.0f)) * rimTint * (shadowLip * (isInstant ? 0.14f : 0.22f));
                     }
                 }
             }

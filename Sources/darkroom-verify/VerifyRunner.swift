@@ -167,7 +167,12 @@ struct VerifyRunner {
                 }
             }
         }
-        print("[PASS] 5. CuratedFilmCatalog (49 stocks: 3 Darkroom neutral + 46 bundled .dlut, size 48)")
+        let processCounts = Dictionary(grouping: CuratedFilmCatalog.allStocks, by: \.process).mapValues(\.count)
+        try check(processCounts[.colorNegative] == 18, "Expected 18 color negative stocks, got \(processCounts[.colorNegative] ?? 0)")
+        try check(processCounts[.bwNegative] == 15, "Expected 15 B&W negative stocks, got \(processCounts[.bwNegative] ?? 0)")
+        try check(processCounts[.slide] == 11, "Expected 11 slide stocks, got \(processCounts[.slide] ?? 0)")
+        try check(processCounts[.instant] == 5, "Expected 5 instant stocks, got \(processCounts[.instant] ?? 0)")
+        print("[PASS] 5. CuratedFilmCatalog (49 stocks: 18 C-41, 15 B&W neg, 11 slide, 5 instant; size 48)")
 
         // 6. Orthogonal BlindDevelopRecipe Probabilities
         var sawLeakOnly = false, sawDustOnly = false, sawUnevenOnly = false, sawClean = false
@@ -247,6 +252,41 @@ struct VerifyRunner {
                 tex.replace(region: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0, withBytes: px, bytesPerRow: w * 8)
                 return tex
             }
+            /// Realistically sized solid frame (default 4096x2731) for grain tests: grain is area-integrated on the
+            /// film plane, so a 64px frame correctly shows almost no grain.
+            func makeGrainFrame(_ v: Float, width: Int = 4096, height: Int = 2731) -> MTLTexture {
+                let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: width, height: height, mipmapped: false)
+                desc.usage = [.shaderRead]
+                let tex = engine.device.makeTexture(descriptor: desc)!
+                let hv = Float16(v).bitPattern, ah = Float16(1.0).bitPattern
+                var row = [UInt16](repeating: 0, count: width * 4)
+                for i in stride(from: 0, to: row.count, by: 4) { row[i] = hv; row[i + 1] = hv; row[i + 2] = hv; row[i + 3] = ah }
+                for y in 0..<height {
+                    tex.replace(region: MTLRegionMake2D(0, y, width, 1), mipmapLevel: 0, withBytes: row, bytesPerRow: width * 8)
+                }
+                return tex
+            }
+            func readPatch(_ tex: MTLTexture, x: Int, y: Int, size: Int) -> [UInt16] {
+                var px = [UInt16](repeating: 0, count: size * size * 4)
+                tex.getBytes(&px, bytesPerRow: size * 8, from: MTLRegionMake2D(x, y, size, size), mipmapLevel: 0)
+                return px
+            }
+            func patchStats(_ px: [UInt16], nanLabel: String) throws -> (meanR: Float, stdR: Float) {
+                let n = px.count / 4
+                var sum: Float = 0
+                for i in stride(from: 0, to: px.count, by: 4) {
+                    let r = Float(Float16(bitPattern: px[i]))
+                    try check(!r.isNaN, nanLabel)
+                    sum += r
+                }
+                let mean = sum / Float(n)
+                var v: Float = 0
+                for i in stride(from: 0, to: px.count, by: 4) {
+                    let d = Float(Float16(bitPattern: px[i])) - mean
+                    v += d * d
+                }
+                return (mean, sqrt(v / Float(n)))
+            }
             func sampleCenter(_ tex: MTLTexture) throws -> (Float, Float, Float) {
                 var px = [UInt16](repeating: 0, count: w * h * 4)
                 tex.getBytes(&px, bytesPerRow: w * 8, from: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0)
@@ -299,6 +339,16 @@ struct VerifyRunner {
             let wht = try sampleCenter(try engine.render(source: whiteTex, params: stParams, lut: nil))
             try check(max(blk.0, max(blk.1, blk.2)) < 0.01, "Split Toning keeps pure black clean (\(blk))")
             try check(min(wht.0, min(wht.1, wht.2)) > 0.90, "Split Toning keeps pure white clean (\(wht))")
+
+            // 8d-2. Split Toning Balance polarity: negative (left) favors Shadows; positive (right) favors Highlights
+            var balNeg = EditParameters()
+            balNeg.splitToning = SplitToning(shadowHue: 0.66, shadowSaturation: 0.85, highlightHue: 0.02, highlightSaturation: 0.85, balance: -1.0)
+            var balPos = balNeg
+            balPos.splitToning.balance = 1.0
+            let midBalNeg = try sampleCenter(try engine.render(source: grayTex, params: balNeg, lut: nil))
+            let midBalPos = try sampleCenter(try engine.render(source: grayTex, params: balPos, lut: nil))
+            try check(midBalNeg.2 > midBalNeg.0 + 0.04, "Split Toning balance -1.0 (left) favors Shadows tint (\(midBalNeg))")
+            try check(midBalPos.0 > midBalPos.2 + 0.04, "Split Toning balance +1.0 (right) favors Highlights tint (\(midBalPos))")
 
             // 8e. Film Fade lifts pure black smoothly while leaving bright tones untouched
             var fadeParams = EditParameters()
@@ -643,20 +693,28 @@ struct VerifyRunner {
                 try check(coreMean > edgeMean, "Leak hot core G/R (\(coreMean)) must shift more neutral/yellow-white than red edge (\(edgeMean))")
             }
 
-            // Grain preservation inside leaked region (pre-grain injection)
+            // Grain preservation inside leaked region (pre-grain injection).
+            // Film grain is area-integrated on the film plane (Selwyn), so it is only measurable on a
+            // realistically sized frame: render a 4096px gray frame and inspect a 512px tall band across the leak falloff.
+            let bigGray = makeGrainFrame(0.18)
+            let leakOnlyBig = try engine.render(source: bigGray, params: EditParameters(), lut: nil, blindRecipe: physicsRecipe)
             var leakGrainParams = EditParameters()
             leakGrainParams.grain = GrainProfile.medium400.defaultSettings
-            let leakGrainOut = try engine.render(source: grayTex, params: leakGrainParams, lut: nil, blindRecipe: physicsRecipe)
-            var lgPx = [UInt16](repeating: 0, count: w * h * 4)
-            leakGrainOut.getBytes(&lgPx, bytesPerRow: w * 8, from: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0)
+            let leakGrainOut = try engine.render(source: bigGray, params: leakGrainParams, lut: nil, blindRecipe: physicsRecipe)
+            var physBigPx: [UInt16] = []
+            var lgPx: [UInt16] = []
+            for bx in stride(from: 0, to: 4096, by: 512) {
+                physBigPx += readPatch(leakOnlyBig, x: bx, y: 1100, size: 512)
+                lgPx += readPatch(leakGrainOut, x: bx, y: 1100, size: 512)
+            }
             var leakDiffSq: Double = 0
             var leakDiffN = 0
             var minPhysLum: Float = 999
             var maxPhysLum: Float = -999
             for i in stride(from: 0, to: lgPx.count, by: 4) {
-                let r0 = Float(Float16(bitPattern: physPx[i]))
-                let g0 = Float(Float16(bitPattern: physPx[i + 1]))
-                let b0 = Float(Float16(bitPattern: physPx[i + 2]))
+                let r0 = Float(Float16(bitPattern: physBigPx[i]))
+                let g0 = Float(Float16(bitPattern: physBigPx[i + 1]))
+                let b0 = Float(Float16(bitPattern: physBigPx[i + 2]))
                 let lum0 = 0.2126 * r0 + 0.7152 * g0 + 0.0722 * b0
                 if lum0 < minPhysLum { minPhysLum = lum0 }
                 if lum0 > maxPhysLum { maxPhysLum = lum0 }
@@ -676,32 +734,127 @@ struct VerifyRunner {
             let leakGrainStd = sqrt(leakDiffSq / Double(max(1, leakDiffN)))
             try check(leakGrainStd > 0.005, "Film grain must be preserved inside leaked regions (std=\(leakGrainStd))")
 
-            // 8h. Film Grain: zero-bias mean, perceptible stdDev, and B&W monochrome neutrality
+            // 8h. Film Grain: zero-bias mean, perceptible stdDev, and B&W monochrome neutrality (full-res 4096px frame)
             var grainParams = EditParameters()
             grainParams.grain = GrainProfile.medium400.defaultSettings
-            let grainTex = try engine.render(source: grayTex, params: grainParams, lut: nil)
-            var grainPx = [UInt16](repeating: 0, count: w * h * 4)
-            grainTex.getBytes(&grainPx, bytesPerRow: w * 8, from: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0)
-            var sumR: Float = 0
-            for i in stride(from: 0, to: grainPx.count, by: 4) {
-                let r = Float(Float16(bitPattern: grainPx[i]))
-                try check(!r.isNaN, "Grain pixel must not be NaN")
-                sumR += r
-            }
-            let meanR = sumR / Float(w * h)
-            var varR: Float = 0
-            for i in stride(from: 0, to: grainPx.count, by: 4) {
-                let d = Float(Float16(bitPattern: grainPx[i])) - meanR
-                varR += d * d
-            }
-            let stdR = sqrt(varR / Float(w * h))
+            let grainTex = try engine.render(source: bigGray, params: grainParams, lut: nil)
+            let grainPx = readPatch(grainTex, x: 1792, y: 1100, size: 512)
+            let grainStats = try patchStats(grainPx, nanLabel: "Grain pixel must not be NaN")
+            let meanR = grainStats.meanR
+            let stdR = grainStats.stdR
             try check(abs(meanR - lumaBase) < 0.02, "Grain preserves mean luminance (\(lumaBase) vs \(meanR))")
-            try check(stdR > 0.015 && stdR < 0.08, "Grain stdDev is perceptible and controlled (std=\(stdR))")
+            try check(stdR > 0.010 && stdR < 0.08, "Grain stdDev is perceptible and controlled (std=\(stdR))")
 
             var monoGrainParams = EditParameters()
             monoGrainParams.grain = GrainProfile.silverMono.defaultSettings
             let monoSample = try sampleCenter(try engine.render(source: grayTex, params: monoGrainParams, lut: nil))
             try check(abs(monoSample.0 - monoSample.1) < 1e-4 && abs(monoSample.1 - monoSample.2) < 1e-4, "Silver Mono grain preserves R=G=B neutrality (\(monoSample))")
+
+            // 8h-2. Selwyn resolution consistency: grain rendered at 2048px must match the 4096px render
+            // box-downsampled 2x (Kodak E-58 / Selwyn sigma*sqrt(A) law) instead of aliasing into per-pixel noise.
+            let smallGray = makeGrainFrame(0.18, width: 2048, height: 1365)
+            let smallGrainPx = readPatch(try engine.render(source: smallGray, params: grainParams, lut: nil), x: 896, y: 550, size: 256)
+            let smallStd = try patchStats(smallGrainPx, nanLabel: "Small grain pixel must not be NaN").stdR
+            var boxed = [UInt16](repeating: 0, count: 256 * 256 * 4)
+            for y in 0..<256 {
+                for x in 0..<256 {
+                    var acc: Float = 0
+                    for dy in 0..<2 { for dx in 0..<2 {
+                        acc += Float(Float16(bitPattern: grainPx[((y * 2 + dy) * 512 + x * 2 + dx) * 4]))
+                    } }
+                    boxed[(y * 256 + x) * 4] = Float16(acc / 4).bitPattern
+                }
+            }
+            let boxedStd = try patchStats(boxed, nanLabel: "Boxed grain must not be NaN").stdR
+            let selwynRatio = smallStd / max(boxedStd, 1e-6)
+            try check(selwynRatio > 0.85 && selwynRatio < 1.18, "2048px grain matches 4096px grain downsampled 2x (ratio=\(selwynRatio), \(smallStd) vs \(boxedStd))")
+
+            // 8h-3. Natural tone grain curve: graininess is most apparent in the lighter middle tones (Kodak),
+            // while paper white stays clean and deep shadows stay quiet.
+            func grainStd(atLinear v: Float) throws -> Float {
+                let tex = try engine.render(source: makeGrainFrame(v, width: 4096, height: 512), params: grainParams, lut: nil)
+                let stats = try patchStats(readPatch(tex, x: 1792, y: 0, size: 512), nanLabel: "Tone grain NaN")
+                return stats.stdR
+            }
+            let stdShadow = try grainStd(atLinear: 0.02)
+            let stdMid = try grainStd(atLinear: 0.18)
+            let stdLightMid = try grainStd(atLinear: 0.50)
+            let stdWhite = try grainStd(atLinear: 0.97)
+            try check(stdLightMid > stdMid && stdMid > stdShadow, "Grain peaks in lighter midtones (shadow \(stdShadow) < mid \(stdMid) < light-mid \(stdLightMid))")
+            try check(stdWhite < stdMid * 0.25, "Paper white stays clean (white \(stdWhite) vs mid \(stdMid))")
+
+            // 8h-4. Digital crop is the final photograph: a 50% crop rendered at the same output size keeps the
+            // same grain as the uncropped frame (grain is anchored to the finished frame, not magnified by crop).
+            var cropGrainParams = grainParams
+            cropGrainParams.geometry.cropX = 0.25
+            cropGrainParams.geometry.cropY = 0.25
+            cropGrainParams.geometry.cropWidth = 0.5
+            cropGrainParams.geometry.cropHeight = 0.5
+            let cropStd = try patchStats(readPatch(try engine.render(source: bigGray, params: cropGrainParams, lut: nil), x: 896, y: 550, size: 256), nanLabel: "Crop grain NaN").stdR
+            let uncropStd = try patchStats(readPatch(try engine.render(source: bigGray, params: grainParams, lut: nil, targetMaxLongEdge: 2048), x: 896, y: 550, size: 256), nanLabel: "Uncrop grain NaN").stdR
+            let cropRatio = cropStd / max(uncropStd, 1e-6)
+            try check(cropRatio > 0.92 && cropRatio < 1.08, "Cropped photo keeps the same grain at equal output size (ratio=\(cropRatio), \(cropStd) vs \(uncropStd))")
+
+            // 8h-5. Per-photo grainSeed: distinct seeds produce spatially independent grain fields with matching stats,
+            // while identical seeds remain bit-exact deterministic.
+            let seedA = RenderEngine.grainSeed(for: URL(fileURLWithPath: "/tmp/DSC_0001.NEF"))
+            let seedB = RenderEngine.grainSeed(for: URL(fileURLWithPath: "/tmp/DSC_0002.NEF"))
+            try check(seedA != 0 && seedB != 0 && seedA != seedB, "RenderEngine.grainSeed produces distinct non-zero seeds (\(seedA) vs \(seedB))")
+            let gSeedA1 = readPatch(try engine.render(source: smallGray, params: grainParams, lut: nil, grainSeed: seedA), x: 896, y: 550, size: 128)
+            let gSeedA2 = readPatch(try engine.render(source: smallGray, params: grainParams, lut: nil, grainSeed: seedA), x: 896, y: 550, size: 128)
+            let gSeedB  = readPatch(try engine.render(source: smallGray, params: grainParams, lut: nil, grainSeed: seedB), x: 896, y: 550, size: 128)
+            var maxSameDiff: Float = 0
+            var sumCrossDiff: Float = 0
+            let seedPxCount = 128 * 128
+            for i in stride(from: 0, to: gSeedA1.count, by: 4) {
+                let a1 = Float(Float16(bitPattern: gSeedA1[i]))
+                let a2 = Float(Float16(bitPattern: gSeedA2[i]))
+                let b1 = Float(Float16(bitPattern: gSeedB[i]))
+                maxSameDiff = max(maxSameDiff, abs(a1 - a2))
+                sumCrossDiff += abs(a1 - b1)
+            }
+            let meanCrossDiff = sumCrossDiff / Float(seedPxCount)
+            try check(maxSameDiff < 1e-6, "Identical grainSeed is bit-exact deterministic (diff=\(maxSameDiff))")
+            try check(meanCrossDiff > smallStd * 0.5, "Distinct grainSeeds produce independent grain patterns (meanDiff=\(meanCrossDiff), std=\(smallStd))")
+
+            // 8h-6. Grain Roughness monotonicity: 0% -> 50% -> 100% must strictly increase edge acutance & RMS
+            // at both 4096px and 2048px (never inverted or U-dipped).
+            func grainAcutanceAndStd(tex: MTLTexture, x: Int, y: Int, size: Int) throws -> (std: Float, acut: Float) {
+                let patch = readPatch(tex, x: x, y: y, size: size)
+                let stats = try patchStats(patch, nanLabel: "Roughness grain NaN")
+                var diffSqSum: Float = 0
+                var diffCount = 0
+                for py in 0..<size {
+                    for px in 0..<(size - 1) {
+                        let a = Float(Float16(bitPattern: patch[(py * size + px) * 4]))
+                        let b = Float(Float16(bitPattern: patch[(py * size + px + 1) * 4]))
+                        let d = a - b
+                        diffSqSum += d * d
+                        diffCount += 1
+                    }
+                }
+                return (stats.stdR, sqrt(diffSqSum / Float(max(1, diffCount))))
+            }
+            func measureRoughness(_ r: Float, source: MTLTexture, x: Int, y: Int, size: Int) throws -> (std: Float, acut: Float) {
+                var rp = grainParams
+                rp.grain.roughness = r
+                let out = try engine.render(source: source, params: rp, lut: nil)
+                return try grainAcutanceAndStd(tex: out, x: x, y: y, size: size)
+            }
+            let r4k00 = try measureRoughness(0.0, source: bigGray, x: 1792, y: 1100, size: 256)
+            let r4k50 = try measureRoughness(0.5, source: bigGray, x: 1792, y: 1100, size: 256)
+            let r4k10 = try measureRoughness(1.0, source: bigGray, x: 1792, y: 1100, size: 256)
+            try check(r4k00.acut < r4k50.acut && r4k50.acut < r4k10.acut && r4k10.acut > r4k00.acut * 1.8,
+                      "4096px grain roughness strictly increases edge acutance (0%=\(r4k00.acut) < 50%=\(r4k50.acut) < 100%=\(r4k10.acut))")
+            try check(r4k00.std < r4k50.std && r4k50.std < r4k10.std,
+                      "4096px grain roughness strictly increases RMS (0%=\(r4k00.std) < 50%=\(r4k50.std) < 100%=\(r4k10.std))")
+            let r2k00 = try measureRoughness(0.0, source: smallGray, x: 896, y: 550, size: 256)
+            let r2k50 = try measureRoughness(0.5, source: smallGray, x: 896, y: 550, size: 256)
+            let r2k10 = try measureRoughness(1.0, source: smallGray, x: 896, y: 550, size: 256)
+            try check(r2k00.acut < r2k50.acut && r2k50.acut < r2k10.acut,
+                      "2048px grain roughness strictly increases edge acutance (0%=\(r2k00.acut) < 50%=\(r2k50.acut) < 100%=\(r2k10.acut))")
+            try check(r2k00.std < r2k50.std && r2k50.std < r2k10.std,
+                      "2048px grain roughness strictly increases RMS (0%=\(r2k00.std) < 50%=\(r2k50.std) < 100%=\(r2k10.std))")
 
             // 8i. B&W Film LUT + Split Toning preserves toning tint (Split Toning runs post-LUT)
             let bwStockLUT = CuratedFilmCatalog().loadLUT(for: "ilfordHP5")
@@ -754,21 +907,10 @@ struct VerifyRunner {
             softOpticsGrainParams.sharpness = -1.0
             softOpticsGrainParams.clarity = -1.0
             softOpticsGrainParams.grain = GrainProfile.medium400.defaultSettings
-            let softGrainTex = try engine.render(source: grayTex, params: softOpticsGrainParams, lut: nil)
-            var softGrainPx = [UInt16](repeating: 0, count: w * h * 4)
-            softGrainTex.getBytes(&softGrainPx, bytesPerRow: w * 8, from: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0)
-            var sgMean: Float = 0
-            for i in stride(from: 0, to: softGrainPx.count, by: 4) {
-                sgMean += Float(Float16(bitPattern: softGrainPx[i]))
-            }
-            sgMean /= Float(w * h)
-            var sgVar: Float = 0
-            for i in stride(from: 0, to: softGrainPx.count, by: 4) {
-                let d = Float(Float16(bitPattern: softGrainPx[i])) - sgMean
-                sgVar += d * d
-            }
-            let sgStd = sqrt(sgVar / Float(w * h))
-            try check(sgStd > 0.014, "Film grain runs after soft-lens de-sharpen & negative clarity so grain remains crisp (std=\(sgStd))")
+            let softGrainTex = try engine.render(source: bigGray, params: softOpticsGrainParams, lut: nil)
+            let softGrainPx = readPatch(softGrainTex, x: 1792, y: 1100, size: 512)
+            let sgStd = try patchStats(softGrainPx, nanLabel: "Soft-optics grain NaN").stdR
+            try check(sgStd > stdR * 0.85, "Film grain runs after soft-lens de-sharpen & negative clarity so grain remains crisp (std=\(sgStd))")
 
             // 8s. High-res thin 2px specular line preserves Halation across >4x downsample + generates mipmaps when requested
             let specW = 2048, specH = 128
@@ -939,7 +1081,163 @@ struct VerifyRunner {
             try check(nonUniformSeeds >= 13,
                       "Physical scratches must exhibit uneven pressure variation rather than flat uniform intensity (got \(nonUniformSeeds)/16)")
 
-            print("[PASS] 8. GPU Color Pipeline (Shadows, Temp/Tint, Contrast, Split Toning, Fade, Vignette, Optics, Grain std=\(String(format: "%.3f", stdR)))")
+            // 8w. Process-aware Highlight Latitude Shoulder:
+            //     Color/B&W negatives retain multi-stop highlight gradation (+3.0 vs +4.5 EV) while keeping diffuse white
+            //     (0.90 linear) crisp; slide retains punchier highlights; lutIntensity=0 is continuous with Original RAW.
+            let portraLUT = catalog.loadLUT(for: "portra400")
+            let velviaLUT = catalog.loadLUT(for: "velvia50")
+            let hp5LUT = catalog.loadLUT(for: "ilfordHP5")
+            var portraParams = EditParameters(); portraParams.filmLUT.selectedPresetID = "portra400"
+            var velviaParams = EditParameters(); velviaParams.filmLUT.selectedPresetID = "velvia50"
+            var hp5Params = EditParameters(); hp5Params.filmLUT.selectedPresetID = "ilfordHP5"
+
+            let pWhite090 = try sampleCenter(try engine.render(source: makeSolidTex(0.90, 0.90, 0.90), params: portraParams, lut: portraLUT))
+            let pEv30 = try sampleCenter(try engine.render(source: makeSolidTex(1.44, 1.44, 1.44), params: portraParams, lut: portraLUT))
+            let pEv45 = try sampleCenter(try engine.render(source: makeSolidTex(4.07, 4.07, 4.07), params: portraParams, lut: portraLUT))
+            let pLum090 = 0.2126 * pWhite090.0 + 0.7152 * pWhite090.1 + 0.0722 * pWhite090.2
+            let pLum30 = 0.2126 * pEv30.0 + 0.7152 * pEv30.1 + 0.0722 * pEv30.2
+            let pLum45 = 0.2126 * pEv45.0 + 0.7152 * pEv45.1 + 0.0722 * pEv45.2
+            try check(pLum090 > 0.90, "Portra 400 keeps 0.90 linear diffuse white crisp & bright (\(pLum090))")
+            try check(pLum45 > pLum30 + 0.015, "Portra 400 retains multi-stop negative highlight latitude (+3.0 EV \(pLum30) -> +4.5 EV \(pLum45))")
+
+            let pEv25 = try sampleCenter(try engine.render(source: makeSolidTex(1.02, 1.02, 1.02), params: portraParams, lut: portraLUT))
+            let vEv25 = try sampleCenter(try engine.render(source: makeSolidTex(1.02, 1.02, 1.02), params: velviaParams, lut: velviaLUT))
+            let pLum25 = 0.2126 * pEv25.0 + 0.7152 * pEv25.1 + 0.0722 * pEv25.2
+            let vLum25 = 0.2126 * vEv25.0 + 0.7152 * vEv25.1 + 0.0722 * vEv25.2
+            try check(vLum25 > pLum25 + 0.01, "Slide (Velvia 50) keeps punchier highlight roll-off than color negative (Portra 400) at +2.5 EV (\(vLum25) vs \(pLum25))")
+
+            let hp5Ev25 = try sampleCenter(try engine.render(source: makeSolidTex(1.02, 1.02, 1.02), params: hp5Params, lut: hp5LUT)).0
+            let hp5Ev35 = try sampleCenter(try engine.render(source: makeSolidTex(2.04, 2.04, 2.04), params: hp5Params, lut: hp5LUT)).0
+            try check(hp5Ev25 < 0.985 && hp5Ev35 > hp5Ev25 + 0.01,
+                      "B&W negative (HP5) avoids +2.5 EV hard clip and preserves +3.5 EV gradation (\(hp5Ev25) -> \(hp5Ev35))")
+
+            var zeroIntPortra = portraParams; zeroIntPortra.filmLUT.intensity = 0.0
+            let orig144 = try sampleCenter(try engine.render(source: makeSolidTex(1.44, 1.44, 1.44), params: EditParameters(), lut: nil)).0
+            let zeroPortra144 = try sampleCenter(try engine.render(source: makeSolidTex(1.44, 1.44, 1.44), params: zeroIntPortra, lut: portraLUT)).0
+            try check(abs(orig144 - zeroPortra144) < 1e-3,
+                      "Film shoulder blends smoothly to Original RAW at lutIntensity=0 (\(orig144) vs \(zeroPortra144))")
+
+            // 8x. HDR Energy-Aware Halation & Alpha=1.0 Invariant:
+            //     16.0 > 4.0 > 1.0 peak spots radiate strictly increasing red-dominated halation rings,
+            //     and combined optical post-passes preserve exact alpha = 1.0 on dstTexture.
+            func measureSpotHalo(peakLinear: Float, withOptics: Bool = false) throws -> (dR: Float, dG: Float, dB: Float, alpha: Float) {
+                let sw = 256, sh = 256
+                let sd = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: sw, height: sh, mipmapped: false)
+                sd.usage = [.shaderRead]
+                let st = try XCTUnwrapCompat(engine.device.makeTexture(descriptor: sd))
+                var bytes = [UInt16](repeating: 0, count: sw * sh * 4)
+                let bg16 = Float16(0.02).bitPattern
+                let pk16 = Float16(peakLinear).bitPattern
+                for y in 0..<sh {
+                    for x in 0..<sw {
+                        let dx = x - sw / 2, dy = y - sh / 2
+                        let v = (dx * dx + dy * dy <= 36) ? pk16 : bg16 // radius 6px bright lamp
+                        let i = (y * sw + x) * 4
+                        bytes[i] = v; bytes[i + 1] = v; bytes[i + 2] = v; bytes[i + 3] = oneF16
+                    }
+                }
+                bytes.withUnsafeBytes { ptr in
+                    st.replace(region: MTLRegionMake2D(0, 0, sw, sh), mipmapLevel: 0, withBytes: ptr.baseAddress!, bytesPerRow: sw * 8)
+                }
+                var hp = EditParameters()
+                hp.halation = HalationSettings(mode: .halation, intensity: 0.65, threshold: 0.80, radius: 1.5)
+                if withOptics {
+                    hp.sharpness = -0.35
+                    hp.clarity = 0.25
+                    hp.mist = 0.20
+                }
+                let out = try engine.render(source: st, params: hp, lut: nil)
+                var row = [UInt16](repeating: 0, count: sw * 4)
+                out.getBytes(&row, bytesPerRow: sw * 8, from: MTLRegionMake2D(0, sh / 2, sw, 1), mipmapLevel: 0)
+                let bgIdx = 4 * 4 // far dark background
+                let bgR = Float(Float16(bitPattern: row[bgIdx]))
+                let bgG = Float(Float16(bitPattern: row[bgIdx + 1]))
+                let bgB = Float(Float16(bitPattern: row[bgIdx + 2]))
+                let idx = (sw / 2 + 16) * 4 // 10px outside the lamp edge
+                return (
+                    Float(Float16(bitPattern: row[idx])) - bgR,
+                    Float(Float16(bitPattern: row[idx + 1])) - bgG,
+                    Float(Float16(bitPattern: row[idx + 2])) - bgB,
+                    Float(Float16(bitPattern: row[idx + 3]))
+                )
+            }
+            let h1 = try measureSpotHalo(peakLinear: 1.0)
+            let h4 = try measureSpotHalo(peakLinear: 4.0)
+            let h16 = try measureSpotHalo(peakLinear: 16.0)
+            let hOptics = try measureSpotHalo(peakLinear: 16.0, withOptics: true)
+            try check(h4.dR > h1.dR * 3.0 && h16.dR > h4.dR * 1.8,
+                      "Halation scales strictly with pre-shoulder HDR energy (1x=\(h1.dR) < 4x=\(h4.dR) < 16x=\(h16.dR))")
+            try check(h16.dR > h16.dG * 2.5 && h16.dG > h16.dB * 4.0,
+                      "Halation ring is physically red-orange dominated (dR=\(h16.dR), dG=\(h16.dG), dB=\(h16.dB))")
+            try check(abs(hOptics.alpha - 1.0) < 1e-3 && hOptics.dR > h1.dR * 4.0,
+                      "Combined desharpen+clarity+mist+halation preserves HDR energy & alpha == 1.0 (dR=\(hOptics.dR), a=\(hOptics.alpha))")
+
+            // 8y. Process-Aware Blind-Develop Defect Polarity:
+            //     Negatives (Portra/HP5) -> bright white dust/fibers & predominantly dark emulsion scratches;
+            //     Slides (Velvia) -> dark dust/fibers & predominantly bright scratches.
+            let midBlank = makeSolidTex(0.22, 0.22, 0.22)
+            let dustFiberRecipe = BlindDevelopRecipe(
+                editionNumber: 1,
+                seed: 0x2468ACE1,
+                dustCount: 24,
+                dustScale: 1.5,
+                dustOpacity: 0.85,
+                dustBrightRatio: 0.50,
+                fiberCount: 4,
+                fiberLengthScale: 1.8,
+                fiberOpacity: 0.85
+            )
+            func signedDeltaStats(params p: EditParameters, lut l: LUT3D?, recipe r: BlindDevelopRecipe) throws -> (meanDelta: Float, brightPx: Int, darkPx: Int) {
+                let baseTex = try engine.render(source: midBlank, params: p, lut: l)
+                let blindTex = try engine.render(source: midBlank, params: p, lut: l, blindRecipe: r)
+                var bPx = [UInt16](repeating: 0, count: w * h * 4)
+                var dPx = [UInt16](repeating: 0, count: w * h * 4)
+                baseTex.getBytes(&bPx, bytesPerRow: w * 8, from: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0)
+                blindTex.getBytes(&dPx, bytesPerRow: w * 8, from: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0)
+                var sum: Float = 0
+                var bright = 0, dark = 0
+                for i in stride(from: 0, to: bPx.count, by: 4) {
+                    let bL = 0.2126 * Float(Float16(bitPattern: bPx[i])) + 0.7152 * Float(Float16(bitPattern: bPx[i + 1])) + 0.0722 * Float(Float16(bitPattern: bPx[i + 2]))
+                    let dL = 0.2126 * Float(Float16(bitPattern: dPx[i])) + 0.7152 * Float(Float16(bitPattern: dPx[i + 1])) + 0.0722 * Float(Float16(bitPattern: dPx[i + 2]))
+                    let diff = dL - bL
+                    sum += diff
+                    if diff > 0.02 { bright += 1 }
+                    else if diff < -0.02 { dark += 1 }
+                }
+                return (sum / Float(w * h), bright, dark)
+            }
+            let dfPortra = try signedDeltaStats(params: portraParams, lut: portraLUT, recipe: dustFiberRecipe)
+            let dfHP5 = try signedDeltaStats(params: hp5Params, lut: hp5LUT, recipe: dustFiberRecipe)
+            let dfVelvia = try signedDeltaStats(params: velviaParams, lut: velviaLUT, recipe: dustFiberRecipe)
+            try check(dfPortra.brightPx > dfPortra.darkPx * 3 && dfHP5.brightPx > dfHP5.darkPx * 3,
+                      "Negatives render dust & fibers predominantly bright (Portra \(dfPortra.brightPx):\(dfPortra.darkPx), HP5 \(dfHP5.brightPx):\(dfHP5.darkPx))")
+            try check(dfVelvia.darkPx > dfVelvia.brightPx * 3,
+                      "Slide (Velvia) renders dust & fibers predominantly dark (\(dfVelvia.darkPx):\(dfVelvia.brightPx))")
+
+            var negScratchDark = 0, negScratchBright = 0
+            var bwScratchDark = 0, bwScratchBright = 0
+            var slideScratchDark = 0, slideScratchBright = 0
+            for k in 0..<12 {
+                let r = BlindDevelopRecipe(
+                    editionNumber: k + 1,
+                    seed: UInt32(0x31415927 &+ UInt32(k) &* 0x9E3779B9) | 1,
+                    scratchCount: 3,
+                    scratchIntensity: 0.80,
+                    scratchHorizontal: true
+                )
+                let pSt = try signedDeltaStats(params: portraParams, lut: portraLUT, recipe: r)
+                let bSt = try signedDeltaStats(params: hp5Params, lut: hp5LUT, recipe: r)
+                let vSt = try signedDeltaStats(params: velviaParams, lut: velviaLUT, recipe: r)
+                negScratchDark += pSt.darkPx; negScratchBright += pSt.brightPx
+                bwScratchDark += bSt.darkPx; bwScratchBright += bSt.brightPx
+                slideScratchDark += vSt.darkPx; slideScratchBright += vSt.brightPx
+            }
+            try check(negScratchDark > negScratchBright && bwScratchDark > bwScratchBright,
+                      "Negatives render emulsion scratches predominantly dark (Portra \(negScratchDark):\(negScratchBright), HP5 \(bwScratchDark):\(bwScratchBright))")
+            try check(slideScratchBright > slideScratchDark,
+                      "Slide renders positive scratches predominantly bright (Velvia \(slideScratchBright):\(slideScratchDark))")
+
+            print("[PASS] 8. GPU Color Pipeline (Shadows, Temp/Tint, Contrast, Split Toning, Fade, Vignette, Optics, Latitude, HDR Halation, Process Polarity, Grain std=\(String(format: "%.3f", stdR)))")
         }
 
         // 9. RollStore Session Persistence & CatalogStore.removeRecords
