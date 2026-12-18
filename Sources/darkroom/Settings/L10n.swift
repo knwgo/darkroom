@@ -5,11 +5,13 @@ enum L10n {
         case contactSheet, darkroom, openFolder, openRAW, printExport, settings
         case before, after, reset, filmstrip
         case zoomFit, zoomIn, zoomOut, zoomReset
-        case emptyTitle, emptySubtitle, openFolderBtn, openSingleRAWBtn
+        case emptyTitle, emptySubtitle, emptyDropActiveTitle, openFolderBtn, openSingleRAWBtn
         case filterAll, filterPicked, filterUnflagged, filterRejected
         case minRatingAll, searchFilename, gridView, loupeView
         case pickAction, rejectAction, unflagAction, openInDarkroom, editedBadge, printedBadge
         case noMatchingFrames, cullingShortcutsHint
+        case quickCullBtn, exitQuickCullBtn, autoAdvanceLabel, compareBtn, exitCompareBtn, addToCompareBtn, undoCullBtn
+        case focusCullingHint, compareModeHint, cullingDoneTitle, cullingDoneSubtitle, openPickedInDarkroom, backToLightTable
         case stageEmulsion, stageDevelop, stageTone, stageEasel
         case filmStock, naturalRAW, naturalRAWDesc, importLUT, developerStrength, inputSpace
         case darkroomBuiltInBadge, stockTagNeutral, stockTagPrint, stockTagSlide
@@ -96,13 +98,14 @@ enum L10n {
         .zoomOut: ("缩小", "Zoom Out"),
         .zoomReset: ("重置缩放", "Reset Zoom"),
 
-        .emptyTitle: ("欢迎来到 darkroom 暗房", "Welcome to darkroom"),
+        .emptyTitle: ("放入一卷底片，开始暗房冲洗", "Load a Roll. Enter the Darkroom."),
         .emptySubtitle: (
-            "拖入 RAW 文件夹或单张照片即可开始冲洗。\n支持 NEF、ARW、CR2/CR3、RAF、DNG 等主流相机原片（仅支持 RAW 格式）。",
-            "Drop a RAW folder or single photo to start developing.\nSupports NEF, ARW, CR2/CR3, RAF, DNG and other camera RAW files."
+            "拖入相机 RAW 文件夹或单张原片即可开始。",
+            "Drop a folder of camera RAWs or a single frame to begin."
         ),
-        .openFolderBtn: ("打开照片文件夹（批量选片）", "Open RAW Folder (Browse & Pick)"),
-        .openSingleRAWBtn: ("打开单张 RAW 照片", "Open Single RAW"),
+        .emptyDropActiveTitle: ("松开即刻上卷", "Release to Load Roll"),
+        .openFolderBtn: ("导入底片文件夹", "Open RAW Folder"),
+        .openSingleRAWBtn: ("打开单张原片", "Open Single RAW"),
 
         .filterAll: ("全部", "All"),
         .filterPicked: ("精选", "Picked"),
@@ -120,9 +123,28 @@ enum L10n {
         .printedBadge: ("已冲印", "Printed"),
         .noMatchingFrames: ("当前筛选条件下没有照片", "No photos match the current filter"),
         .cullingShortcutsHint: (
-            "快捷键：←/→ 切换  •  P 精选  •  X 废片  •  U 清除  •  1-5 星级  •  回车进入暗房",
-            "Shortcuts: ←/→ Navigate  •  P Pick  •  X Reject  •  U Unflag  •  1-5 Stars  •  Return Develop"
+            "快捷键：←/→ 切换  •  P 精选  •  X 废片  •  U 清除  •  1-5 星级  •  C 并排对比  •  F 快速选片",
+            "Shortcuts: ←/→ Navigate  •  P Pick  •  X Reject  •  U Unflag  •  1-5 Stars  •  C Compare  •  F Quick Cull"
         ),
+        .quickCullBtn: ("快速选片", "Quick Cull"),
+        .exitQuickCullBtn: ("退出选片", "Exit Cull"),
+        .autoAdvanceLabel: ("自动过片", "Auto-Advance"),
+        .compareBtn: ("并排对比", "Compare"),
+        .exitCompareBtn: ("退出对比", "Done Compare"),
+        .addToCompareBtn: ("加入下一张", "Add Next"),
+        .undoCullBtn: ("撤销", "Undo"),
+        .focusCullingHint: (
+            "P / ↑ 精选并过片  •  X / ↓ 废片并过片  •  → 跳过  •  C 连拍并排对比  •  Z 观片镜  •  Esc 退出",
+            "P / ↑ Pick & Next  •  X / ↓ Reject & Next  •  → Skip  •  C Compare Burst  •  Z Loupe  •  Esc Exit"
+        ),
+        .compareModeHint: (
+            "1-4 选中底片  •  X 淘汰废片  •  P 收入精选  •  Z 同步观片镜  •  + 加入下一张  •  C / Esc 返回",
+            "1-4 Select  •  X Eliminate  •  P Pick  •  Z Synced Loupe  •  + Add Next  •  C / Esc Exit"
+        ),
+        .cullingDoneTitle: ("本轮过片完成", "Culling Pass Complete"),
+        .cullingDoneSubtitle: ("你可以直接复核清理废片，或进入暗房冲洗精选底片。", "Review and trash rejects, or jump straight into the darkroom with your picks."),
+        .openPickedInDarkroom: ("冲洗精选底片", "Develop Picks"),
+        .backToLightTable: ("返回观片台", "Back to Light Table"),
 
         .stageEmulsion: ("胶片", "Film"),
         .stageDevelop: ("显影", "Develop"),

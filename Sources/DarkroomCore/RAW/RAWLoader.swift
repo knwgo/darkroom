@@ -148,6 +148,29 @@ public final class RAWLoader: Sendable {
         return String(format: "%04d.%02d.%02d", year, month, day)
     }
 
+    /// Reads the strict EXIF capture timestamp (`DateTimeOriginal`, falling back to `DateTimeDigitized`)
+    /// at 1-second precision for burst-group detection during Light Table culling.
+    public func loadCaptureTimestamp(from url: URL) -> Date? {
+        let srcOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, srcOptions as CFDictionary),
+              let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let exif = props[kCGImagePropertyExifDictionary] as? [CFString: Any] else {
+            return nil
+        }
+
+        let rawDate = (exif[kCGImagePropertyExifDateTimeOriginal] as? String)
+            ?? (exif[kCGImagePropertyExifDateTimeDigitized] as? String)
+        guard let dateStr = rawDate?.trimmingCharacters(in: .whitespacesAndNewlines),
+              dateStr.count >= 19 else {
+            return nil
+        }
+
+        let fmt = DateFormatter()
+        fmt.locale = Locale(identifier: "en_US_POSIX")
+        fmt.dateFormat = "yyyy:MM:dd HH:mm:ss"
+        return fmt.date(from: String(dateStr.prefix(19)))
+    }
+
     /// Decodes a RAW file into a 16-bit half-float linear sRGB Metal texture.
     /// Top-left of the photo corresponds to Metal texture (0, 0).
     /// Pass `commandQueue` (matching `ciContext`'s backing queue) whenever the returned texture will be
@@ -179,9 +202,17 @@ public final class RAWLoader: Sendable {
             rawFilter.scaleFactor = 1.0
         }
 
-        // Keep highlight detail and neutral linear rendering
+        // True scene-referred linear RAW decode:
+        // Disable Apple's consumer per-channel auto-boost (`boostAmount`, `boostShadowAmount`), which
+        // over-lifts midtones, flattens shadow depth, and desaturates warm highlights (e.g. washing
+        // golden sunsets into milky yellow-white). Keep `extendedDynamicRangeAmount = 2.0` so sensor
+        // highlights > 1.0 remain unclipped, and apply pure linear +0.66 EV normalization so camera
+        // 18% middle gray lands cleanly on 0.18 linear before our H&D Filmic Base Curve.
         rawFilter.isDraftModeEnabled = false
+        rawFilter.boostAmount = 0.0
+        rawFilter.boostShadowAmount = 0.0
         rawFilter.extendedDynamicRangeAmount = 2.0
+        rawFilter.exposure = 0.66
 
         guard var outputImage = rawFilter.outputImage else {
             throw RAWLoaderError.rawDecodeFailed(url)

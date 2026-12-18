@@ -5,6 +5,10 @@ struct FilmstripView: View {
     @ObservedObject var viewModel: EditorViewModel
     @ObservedObject var settings: AppSettings
 
+    private var displayedItems: [FilmFrame] {
+        viewModel.workspaceMode == .darkroom ? viewModel.darkroomItems : viewModel.filteredItems
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             FilmSprocketStrip(holeWidth: 8, holeHeight: 4.5, spacing: 11)
@@ -14,13 +18,14 @@ struct FilmstripView: View {
             ScrollViewReader { proxy in
                 ScrollView(.horizontal, showsIndicators: false) {
                     LazyHStack(spacing: 8) {
-                        ForEach(viewModel.filteredItems) { item in
+                        ForEach(displayedItems) { item in
                             filmFrame(item)
                                 .id(item.url)
                         }
                     }
                     .padding(.horizontal, 10)
                     .padding(.vertical, 4)
+                    .animation(.easeInOut(duration: 0.2), value: displayedItems.map(\.url))
                 }
                 .onChange(of: viewModel.selectedItemURL) { _, newURL in
                     if let url = newURL {

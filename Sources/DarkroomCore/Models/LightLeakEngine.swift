@@ -172,10 +172,7 @@ public struct LightLeakRecipe: Sendable {
 
     public func summaryLabel(isChinese: Bool) -> String? {
         guard let primary = primaryKind else { return nil }
-        if isMultiPath {
-            return isChinese ? "复合自然漏光" : "multi-path light leak"
-        }
-        let base: String
+        var base: String
         switch primary {
         case .sealGap: base = isChinese ? "后盖密封条漏光" : "door seal leak"
         case .pinhole: base = isChinese ? "针孔漏光" : "pinhole leak"
@@ -183,7 +180,12 @@ public struct LightLeakRecipe: Sendable {
         case .perforation: base = isChinese ? "齿孔导轨漏光" : "sprocket rail leak"
         case .loadingFog: base = isChinese ? "卷首跑光" : "roll-end fog"
         }
-        if hasSmear { return base + (isChinese ? " · 过片拖影" : " · advance streak") }
+        if isMultiPath {
+            base += isChinese ? "（复合）" : " (multi-path)"
+        }
+        if hasSmear {
+            base += isChinese ? " · 过片拖影" : " · advance streak"
+        }
         return base
     }
 
@@ -278,7 +280,7 @@ public enum LightLeakEngine {
     static func cameraProfile(rollSeed: UInt64, allowStandaloneFog: Bool = false) -> CameraProfile {
         var rng = RNG(rollSeed ^ 0x5A17_C0DE_F11E_0001)
         let sign: Float = rng.chance(0.5) ? 1 : -1
-        let count = rng.pick([(1, Float(0.64)), (2, 0.28), (3, 0.08)])
+        let count = rng.pick([(1, Float(0.78)), (2, 0.18), (3, 0.04)])
         var defects: [Defect] = []
         for idx in 0..<count {
             let kind: LightLeakSourceKind

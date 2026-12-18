@@ -114,15 +114,10 @@ struct DarkroomApp: App {
                 .disabled(viewModel.libraryItems.isEmpty)
 
                 Button(settings.t(.darkroom)) {
-                    if let url = viewModel.selectedItemURL ?? viewModel.libraryItems.first?.url,
-                       viewModel.metadata?.fileURL != url {
-                        viewModel.openInDarkroom(url)
-                    } else {
-                        viewModel.workspaceMode = .darkroom
-                    }
+                    viewModel.enterDarkroom()
                 }
                 .keyboardShortcut("2", modifiers: .command)
-                .disabled(viewModel.libraryItems.isEmpty)
+                .disabled(viewModel.darkroomItems.isEmpty)
             }
 
             CommandMenu(settings.t(.menuDarkroom)) {
@@ -167,13 +162,13 @@ struct DarkroomApp: App {
                 Divider()
 
                 Button(settings.t(.pickAction)) {
-                    viewModel.setFlag(.picked)
+                    viewModel.handlePickShortcut()
                 }
                 .keyboardShortcut("p", modifiers: [])
                 .disabled(viewModel.selectedItemURL == nil)
 
                 Button(settings.t(.rejectAction)) {
-                    viewModel.setFlag(.rejected)
+                    viewModel.handleRejectShortcut()
                 }
                 .keyboardShortcut("x", modifiers: [])
                 .disabled(viewModel.selectedItemURL == nil)

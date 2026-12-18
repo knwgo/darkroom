@@ -330,15 +330,15 @@ struct VerifyRunner {
             try check(abs(gC - lumaBase) < 0.02, "Contrast anchors 0.18 gray (\(lumaBase) vs \(gC))")
             try check(dC < dBase - 0.03 && bC > bBase + 0.03 && bC < 0.90, "Contrast deepens shadows & lifts brights without clipping (dark \(dBase)->\(dC), bright \(bBase)->\(bC))")
 
-            // 8d. Split Toning guards pure black & pure white
+            // 8d. Split Toning guards pure black & pure paper white
             let blackTex = makeSolidTex(0.0, 0.0, 0.0)
-            let whiteTex = makeSolidTex(1.0, 1.0, 1.0)
+            let paperWhiteTex = makeSolidTex(6.5, 6.5, 6.5)
             var stParams = EditParameters()
             stParams.splitToning = SplitToning(shadowHue: 0.58, shadowSaturation: 1.0, highlightHue: 0.10, highlightSaturation: 1.0, balance: 0.0)
             let blk = try sampleCenter(try engine.render(source: blackTex, params: stParams, lut: nil))
-            let wht = try sampleCenter(try engine.render(source: whiteTex, params: stParams, lut: nil))
+            let wht = try sampleCenter(try engine.render(source: paperWhiteTex, params: stParams, lut: nil))
             try check(max(blk.0, max(blk.1, blk.2)) < 0.01, "Split Toning keeps pure black clean (\(blk))")
-            try check(min(wht.0, min(wht.1, wht.2)) > 0.90, "Split Toning keeps pure white clean (\(wht))")
+            try check(min(wht.0, min(wht.1, wht.2)) > 0.96, "Split Toning keeps pure paper white clean (\(wht))")
 
             // 8d-2. Split Toning Balance polarity: negative (left) favors Shadows; positive (right) favors Highlights
             var balNeg = EditParameters()
@@ -501,13 +501,13 @@ struct VerifyRunner {
                           "\(label) must not create edge halo (dark \(row[16]) vs \(row[60]), bright \(row[112]) vs \(row[68]))")
             }
 
-            // 8j. Clean Original RAW whites (<=0.92 untouched) & hue-preserving HDR shoulder
+            // 8j. Scene-referred H&D Filmic Base Curve: luminous diffuse white (+2.3 EV) with smooth headroom & vivid warm highlights
             let nearWhiteOut = try sampleCenter(try engine.render(source: makeSolidTex(0.90, 0.90, 0.90), params: EditParameters(), lut: nil)).0
-            try check(nearWhiteOut > 0.945, "Original RAW 0.90 linear stays crisp without dulling (\(nearWhiteOut))")
+            try check(nearWhiteOut > 0.87 && nearWhiteOut < 0.94, "Original RAW 0.90 linear (+2.3 EV) sits in luminous filmic highlight band with headroom (\(nearWhiteOut))")
             let hdrRedOut = try sampleCenter(try engine.render(source: makeSolidTex(1.50, 0.30, 0.10), params: EditParameters(), lut: nil))
             func srgbToLin(_ c: Float) -> Float { c <= 0.04045 ? c / 12.92 : pow((c + 0.055) / 1.055, 2.4) }
-            let linRatioGR = srgbToLin(hdrRedOut.1) / max(srgbToLin(hdrRedOut.0), 1e-5)
-            try check(abs(linRatioGR - 0.20) < 0.025, "HDR shoulder preserves hue ratio G/R (~0.20, got \(linRatioGR))")
+            try check(hdrRedOut.0 > 0.94 && srgbToLin(hdrRedOut.1) > 0.25 && srgbToLin(hdrRedOut.2) < 0.14,
+                      "Filmic hybrid highlight map rolls intense R without crushing G or washing B milky (got \(hdrRedOut))")
 
             // 8k. Diagonal-normalized Vignette consistency between 1:1 and 3:2 aspect ratios
             func vignetteCornerRatio(width vw: Int, height vh: Int) throws -> Float {
@@ -587,7 +587,7 @@ struct VerifyRunner {
                 try check(sem.wait(timeout: .now() + 5.0) == .success, "renderPreviewAsync completed within timeout (iter \(iter))")
                 let (tex, gpuHist) = try XCTUnwrapCompat(box.value).get()
                 try check(tex.width == edgeSize && tex.height == edgeSize, "renderPreviewAsync output dimensions match")
-                try check(gpuHist.luma.count == 64 && (gpuHist.luma.max() ?? 0) > 0.99, "GPU histogram normalized cleanly")
+                try check(gpuHist.luma.count == 128 && (gpuHist.luma.max() ?? 0) > 0.99, "GPU histogram normalized cleanly")
                 try check(gpuHist.shadowClipped == cpuHist.shadowClipped && gpuHist.highlightClipped == cpuHist.highlightClipped,
                           "GPU histogram clipping flags match CPU")
                 let cpuPeakBin = cpuHist.luma.enumerated().max(by: { $0.element < $1.element })?.offset ?? -1
@@ -779,7 +779,7 @@ struct VerifyRunner {
             let stdShadow = try grainStd(atLinear: 0.02)
             let stdMid = try grainStd(atLinear: 0.18)
             let stdLightMid = try grainStd(atLinear: 0.50)
-            let stdWhite = try grainStd(atLinear: 0.97)
+            let stdWhite = try grainStd(atLinear: 4.8)
             try check(stdLightMid > stdMid && stdMid > stdShadow, "Grain peaks in lighter midtones (shadow \(stdShadow) < mid \(stdMid) < light-mid \(stdLightMid))")
             try check(stdWhite < stdMid * 0.25, "Paper white stays clean (white \(stdWhite) vs mid \(stdMid))")
 
@@ -955,9 +955,29 @@ struct VerifyRunner {
             let straightHist = engine.computeHistogram(from: straightOut)
             try check(!straightHist.shadowClipped, "Straighten 12° must not trigger false shadowClipped warning")
 
-            let nearPeakWhite = try engine.render(source: makeSolidTex(2.2, 2.2, 2.2), params: EditParameters(), lut: nil)
+            let nearPeakWhite = try engine.render(source: makeSolidTex(4.8, 4.8, 4.8), params: EditParameters(), lut: nil)
             let peakHist = engine.computeHistogram(from: nearPeakWhite)
-            try check(peakHist.luma[63] > 0.99, "Equal-width histogram places 0.996 sRGB highlights into top bin 63 (got \(peakHist.luma[63]))")
+            try check(peakHist.luma[127] > 0.99, "Equal-width 128-bin histogram places near-white highlights into top bin 127 (got \(peakHist.luma[127]))")
+
+            // Spike-resistant histogram normalization: 80% pure black silhouette + 20% mid-gray must keep midtones legible!
+            let silDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: 128, height: 128, mipmapped: false)
+            silDesc.usage = [.shaderRead]
+            let silTex = try XCTUnwrapCompat(engine.device.makeTexture(descriptor: silDesc))
+            var silBytes = [UInt16](repeating: 0, count: 128 * 128 * 4)
+            let mid16 = Float16(0.22).bitPattern
+            for y in 0..<128 {
+                let v = (y < 26) ? mid16 : UInt16(0) // 20% midtone sky, 80% black silhouette
+                for x in 0..<128 {
+                    let i = (y * 128 + x) * 4
+                    silBytes[i] = v; silBytes[i + 1] = v; silBytes[i + 2] = v; silBytes[i + 3] = oneF16
+                }
+            }
+            silTex.replace(region: MTLRegionMake2D(0, 0, 128, 128), mipmapLevel: 0, withBytes: silBytes, bytesPerRow: 128 * 8)
+            let silRendered = try engine.render(source: silTex, params: EditParameters(), lut: nil)
+            let silHist = engine.computeHistogram(from: silRendered)
+            let silInteriorMax = silHist.luma[8..<120].max() ?? 0
+            try check(silHist.luma[0] > 0.99 && silInteriorMax > 0.85,
+                      "Histogram excludes edge silhouette spikes so midtones stay clearly readable (bin0=\(silHist.luma[0]), interiorMax=\(silInteriorMax))")
 
             let customA = LUT3D(title: "Custom LUT", size: 2, data: [
                 SIMD4(0,0,0,1), SIMD4(1,0,0,1), SIMD4(0,1,0,1), SIMD4(1,1,0,1),
@@ -1097,7 +1117,7 @@ struct VerifyRunner {
             let pLum090 = 0.2126 * pWhite090.0 + 0.7152 * pWhite090.1 + 0.0722 * pWhite090.2
             let pLum30 = 0.2126 * pEv30.0 + 0.7152 * pEv30.1 + 0.0722 * pEv30.2
             let pLum45 = 0.2126 * pEv45.0 + 0.7152 * pEv45.1 + 0.0722 * pEv45.2
-            try check(pLum090 > 0.90, "Portra 400 keeps 0.90 linear diffuse white crisp & bright (\(pLum090))")
+            try check(pLum090 > 0.85, "Portra 400 keeps 0.90 linear diffuse white luminous & airy (\(pLum090))")
             try check(pLum45 > pLum30 + 0.015, "Portra 400 retains multi-stop negative highlight latitude (+3.0 EV \(pLum30) -> +4.5 EV \(pLum45))")
 
             let pEv25 = try sampleCenter(try engine.render(source: makeSolidTex(1.02, 1.02, 1.02), params: portraParams, lut: portraLUT))
@@ -1254,10 +1274,85 @@ struct VerifyRunner {
             ektar100Params.filmLUT.intensity = 1.0
             let satYellowOut = try sampleCenter(try engine.render(source: makeSolidTex(0.95, 0.80, 0.05), params: ektar100Params, lut: ektarLUT))
             let satSkyOut = try sampleCenter(try engine.render(source: makeSolidTex(0.05, 0.35, 0.85), params: ektar100Params, lut: ektarLUT))
-            try check(satYellowOut.0 > 0.84 && satYellowOut.1 > 0.80,
-                      "Luma-driven shoulder preserves bright saturated yellow without maxRGB darkening (\(satYellowOut))")
+            try check(satYellowOut.0 > 0.75 && satYellowOut.1 > 0.74,
+                      "Filmic H&D curve keeps bright saturated yellow luminous without dulling (\(satYellowOut))")
             try check(satSkyOut.2 > 0.80,
                       "Luma-driven shoulder preserves bright sky blue without maxRGB darkening (\(satSkyOut))")
+
+            // 8aa. Saturated Sunset Highlight Ray Strict Monotonicity (prevents luminance-reversal halo rings)
+            //      Sweep a saturated sunset-orange ray t * (1.0, 0.62, 0.18) across t = 0.70..2.20 on
+            //      Original RAW, Color Negative (Portra 400), and Slide (Velvia 50) in a single GPU ramp texture.
+            let rampW = 31
+            let rampH = 4
+            let rampDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: rampW, height: rampH, mipmapped: false)
+            rampDesc.usage = [.shaderRead]
+            let sunsetRampTex = try XCTUnwrapCompat(engine.device.makeTexture(descriptor: rampDesc))
+            var rampBytes = [UInt16](repeating: 0, count: rampW * rampH * 4)
+            for ry in 0..<rampH {
+                for rx in 0..<rampW {
+                    let t = 0.70 + Float(rx) * 0.05 // 0.70 .. 2.20
+                    let idx = (ry * rampW + rx) * 4
+                    rampBytes[idx]     = Float16(t * 1.00).bitPattern
+                    rampBytes[idx + 1] = Float16(t * 0.62).bitPattern
+                    rampBytes[idx + 2] = Float16(t * 0.18).bitPattern
+                    rampBytes[idx + 3] = oneF16
+                }
+            }
+            sunsetRampTex.replace(region: MTLRegionMake2D(0, 0, rampW, rampH), mipmapLevel: 0, withBytes: rampBytes, bytesPerRow: rampW * 8)
+
+            let sunsetCases: [(String, EditParameters, LUT3D?)] = [
+                ("Original RAW", EditParameters(), nil),
+                ("Portra 400", portraParams, portraLUT),
+                ("Velvia 50", velviaParams, velviaLUT)
+            ]
+            for (label, sParams, sLUT) in sunsetCases {
+                let rendered = try engine.render(source: sunsetRampTex, params: sParams, lut: sLUT)
+                var outPx = [UInt16](repeating: 0, count: rampW * rampH * 4)
+                rendered.getBytes(&outPx, bytesPerRow: rampW * 8, from: MTLRegionMake2D(0, 0, rampW, rampH), mipmapLevel: 0)
+                let midRow = rampH / 2
+                var prevLum: Float = -1
+                var prevR: Float = -1
+                for rx in 0..<rampW {
+                    let idx = (midRow * rampW + rx) * 4
+                    let r = Float(Float16(bitPattern: outPx[idx]))
+                    let g = Float(Float16(bitPattern: outPx[idx + 1]))
+                    let b = Float(Float16(bitPattern: outPx[idx + 2]))
+                    let lum = 0.2126 * r + 0.7152 * g + 0.0722 * b
+                    if rx > 0 {
+                        let tVal = 0.70 + Float(rx) * 0.05
+                        try check(lum >= prevLum - 1e-4,
+                                  "\(label) sunset highlight ray must be strictly monotonic without reversal ring at t=\(tVal) (prev=\(prevLum), cur=\(lum))")
+                        if label == "Original RAW" {
+                            try check(r >= prevR - 1e-4,
+                                      "Original RAW sunset red channel must be monotonic at t=\(tVal) (prev=\(prevR), cur=\(r))")
+                        }
+                    }
+                    prevLum = lum
+                    prevR = r
+                }
+            }
+
+            // 8ab. Real-world varying-chroma sunset sky profile (measured from Nikon Z7 II _LXL0956.NEF):
+            //      As the sky approaches the sun/horizon, R climbs past 1.0 while G/R drops (higher chroma).
+            //      Per-channel D-logE must keep horizon brightness higher than the mid-sky without maxRGB halo dip!
+            let skySamples: [(Float, Float, Float)] = [
+                (0.769, 0.676, 0.556),
+                (0.888, 0.762, 0.593),
+                (1.018, 0.853, 0.620), // where maxRGB scaling created a false bright halo ring!
+                (1.188, 0.959, 0.648),
+                (1.386, 1.064, 0.654),
+                (1.577, 1.138, 0.617)
+            ]
+            var prevSkyLum: Float = -1
+            for (sIdx, (sr, sg, sb)) in skySamples.enumerated() {
+                let sOut = try sampleCenter(try engine.render(source: makeSolidTex(sr, sg, sb), params: EditParameters(), lut: nil))
+                let sLum = 0.2126 * sOut.0 + 0.7152 * sOut.1 + 0.0722 * sOut.2
+                if sIdx > 0 {
+                    try check(sLum >= prevSkyLum - 1e-3,
+                              "Real sunset varying-chroma sky must increase monotonically toward sun without bright halo ring (step \(sIdx): \(prevSkyLum) -> \(sLum))")
+                }
+                prevSkyLum = sLum
+            }
 
             for st in CuratedFilmCatalog.allStocks {
                 var sp = EditParameters()
@@ -1271,9 +1366,9 @@ struct VerifyRunner {
                 if st.id == "agfaAPX100" {
                     try check(abs(evShift) < 0.15, "Agfa APX 100 middle-gray normalized within +-0.15 EV (got \(evShift) EV)")
                 }
-                let wOut = try sampleCenter(try engine.render(source: whiteTex, params: sp, lut: stLUT))
+                let wOut = try sampleCenter(try engine.render(source: paperWhiteTex, params: sp, lut: stLUT))
                 let wLum = 0.2126 * wOut.0 + 0.7152 * wOut.1 + 0.0722 * wOut.2
-                try check(wLum > 0.90, "Stock \(st.id) keeps 1.0 linear white crisp > 0.90 (got \(wLum))")
+                try check(wLum > 0.94, "Stock \(st.id) keeps paper white crisp > 0.94 (got \(wLum))")
             }
 
             // Dye-cloud chroma grain anti-aliasing & softness vs luma silver crystals
@@ -1404,8 +1499,8 @@ struct VerifyRunner {
                     unevenFreq: 2.6,
                     unevenAngle: 0.8
                 )
-                let wBase = try sampleCenter(try engine.render(source: whiteTex, params: EditParameters(), lut: nil)).0
-                let wUneven = try engine.render(source: whiteTex, params: EditParameters(), lut: nil, blindRecipe: uRecipe)
+                let wBase = try sampleCenter(try engine.render(source: paperWhiteTex, params: EditParameters(), lut: nil)).0
+                let wUneven = try engine.render(source: paperWhiteTex, params: EditParameters(), lut: nil, blindRecipe: uRecipe)
                 var wuPx = [UInt16](repeating: 0, count: w * h * 4)
                 wUneven.getBytes(&wuPx, bytesPerRow: w * 8, from: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0)
                 var minWhite: Float = 2.0
@@ -1741,7 +1836,7 @@ struct VerifyRunner {
             try check(halationRendered.width > 1000, "Curated + Halation render succeeded")
 
             let hist = engine.computeHistogram(from: halationRendered)
-            try check(hist.luma.count == 64 && (hist.luma.max() ?? 0) > 0.5, "Histogram computed cleanly")
+            try check(hist.luma.count == 128 && (hist.luma.max() ?? 0) > 0.5, "Histogram computed cleanly")
             print("[PASS] 9. HaldCLUT identity, Curated 12-stock Catalog, GPU Halation & Histogram")
 
             // 10. Full-Resolution Native RAW Decode + .private GPU Render

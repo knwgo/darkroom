@@ -65,3 +65,12 @@ PLIST
 codesign --force --deep --sign - "$APP_DIR" >/dev/null 2>&1 || true
 touch "$APP_DIR"
 echo "Packaged $APP_DIR successfully."
+
+# On local macOS machines (outside CI), also install release builds directly into /Applications
+if [[ -z "${CI:-}" && "$CONFIG" == "release" && -w "/Applications" ]]; then
+    INSTALL_DIR="/Applications/darkroom.app"
+    rm -rf "$INSTALL_DIR"
+    cp -R "$APP_DIR" "$INSTALL_DIR"
+    touch "$INSTALL_DIR"
+    echo "Installed $INSTALL_DIR successfully."
+fi

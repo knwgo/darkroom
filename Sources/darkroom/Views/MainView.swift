@@ -5,7 +5,9 @@ import DarkroomCore
 struct MainView: View {
     @ObservedObject var viewModel: EditorViewModel
     @ObservedObject var settings: AppSettings
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isDropTargeted = false
+    @State private var welcomeEntered = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -77,10 +79,8 @@ struct MainView: View {
         Binding(
             get: { viewModel.workspaceMode },
             set: { newMode in
-                if newMode == .darkroom,
-                   let url = viewModel.selectedItemURL ?? viewModel.libraryItems.first?.url,
-                   viewModel.metadata?.fileURL != url {
-                    viewModel.openInDarkroom(url)
+                if newMode == .darkroom {
+                    viewModel.enterDarkroom()
                 } else {
                     viewModel.workspaceMode = newMode
                 }
@@ -190,7 +190,12 @@ struct MainView: View {
         .padding(.leading, 78)
         .padding(.trailing, 14)
         .frame(height: 38)
-        .background(DarkroomTheme.panelBg)
+        .background(
+            ZStack {
+                DarkroomTheme.panelBg
+                WindowTitlebarInteractionView()
+            }
+        )
     }
 
     // MARK: - Darkroom Workspace
@@ -258,7 +263,7 @@ struct MainView: View {
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
 
-                    if settings.showFilmstrip && viewModel.libraryItems.count > 1 {
+                    if settings.showFilmstrip && viewModel.darkroomItems.count > 1 {
                         Rectangle().fill(DarkroomTheme.hairline).frame(height: 1)
                         FilmstripView(viewModel: viewModel, settings: settings)
                     }
@@ -366,84 +371,208 @@ struct MainView: View {
         }
     }
 
-    // MARK: - Empty State (Minimal Gallery)
+    // MARK: - Empty State (Apple-Style Full-Bleed Darkroom Stage)
 
     private var emptyStateView: some View {
         ZStack {
-            DarkroomTheme.obsidianBg
+            // Pure obsidian studio backdrop (no boxy container)
+            LinearGradient(
+                colors: [
+                    Color(red: 0.045, green: 0.044, blue: 0.046),
+                    Color(red: 0.028, green: 0.028, blue: 0.030),
+                    Color(red: 0.022, green: 0.022, blue: 0.024)
+                ],
+                startPoint: .top,
+                endPoint: .bottom
+            )
 
-            // Soft safelight ambient glow
+            // Broad, cinema-grade safelight ambient falloff
             RadialGradient(
                 colors: [
-                    DarkroomTheme.safelightAmber.opacity(isDropTargeted ? 0.14 : 0.06),
-                    DarkroomTheme.obsidianBg.opacity(0)
+                    DarkroomTheme.safelightAmber.opacity(isDropTargeted ? 0.16 : 0.068),
+                    Color(red: 0.58, green: 0.18, blue: 0.08).opacity(isDropTargeted ? 0.07 : 0.024),
+                    Color.clear
                 ],
-                center: .center,
+                center: UnitPoint(x: 0.5, y: 0.40),
                 startRadius: 20,
-                endRadius: 340
+                endRadius: 560
             )
-            .animation(.easeOut(duration: 0.2), value: isDropTargeted)
+            .animation(.easeOut(duration: 0.35), value: isDropTargeted)
+            .allowsHitTesting(false)
 
-            VStack(spacing: 18) {
+            // Whisper-quiet optical viewfinder corner ticks
+            viewfinderCornerTicks
+                .padding(34)
+                .allowsHitTesting(false)
+
+            // Subtle drop-active perimeter glow
+            if isDropTargeted {
+                RoundedRectangle(cornerRadius: 16)
+                    .stroke(DarkroomTheme.safelightAmber.opacity(0.45), lineWidth: 1.5)
+                    .padding(20)
+                    .transition(.opacity)
+                    .allowsHitTesting(false)
+            }
+
+            VStack(spacing: 0) {
+                Spacer(minLength: 40)
+
+                VStack(spacing: 28) {
+                    // Animated Darkroom Safelight Logo Emblem
+                    darkroomAnimatedEmblem
+
+                    // Apple-style metallic gradient display typography
+                    VStack(spacing: 14) {
+                        Text(isDropTargeted ? settings.t(.emptyDropActiveTitle) : settings.t(.emptyTitle))
+                            .font(.system(size: 38, weight: .semibold, design: .default))
+                            .tracking(-0.6)
+                            .foregroundStyle(
+                                isDropTargeted
+                                    ? LinearGradient(
+                                        colors: [
+                                            Color(red: 1.0, green: 0.86, blue: 0.62),
+                                            DarkroomTheme.safelightAmber
+                                        ],
+                                        startPoint: .top,
+                                        endPoint: .bottom
+                                    )
+                                    : LinearGradient(
+                                        colors: [
+                                            Color(red: 0.99, green: 0.98, blue: 0.96),
+                                            Color(red: 0.78, green: 0.75, blue: 0.71)
+                                        ],
+                                        startPoint: .top,
+                                        endPoint: .bottom
+                                    )
+                            )
+                            .multilineTextAlignment(.center)
+                            .contentTransition(.opacity)
+
+                        Text(settings.t(.emptySubtitle))
+                            .font(.system(size: 15, weight: .regular))
+                            .foregroundStyle(Color(red: 0.62, green: 0.60, blue: 0.58))
+                            .multilineTextAlignment(.center)
+                            .lineSpacing(3)
+                            .frame(maxWidth: 460)
+                    }
+
+                    // Apple-style refined hero pill CTAs
+                    HStack(spacing: 14) {
+                        WelcomeHeroButton(
+                            title: settings.t(.openFolderBtn),
+                            icon: "folder.badge.plus",
+                            isPrimary: true
+                        ) {
+                            DarkroomFeedback.shared.play(.loupeClick)
+                            viewModel.openFolderDialog()
+                        }
+
+                        WelcomeHeroButton(
+                            title: settings.t(.openSingleRAWBtn),
+                            icon: "photo",
+                            isPrimary: false
+                        ) {
+                            DarkroomFeedback.shared.play(.loupeClick)
+                            viewModel.openRAWFilesDialog()
+                        }
+                    }
+                    .padding(.top, 6)
+                }
+                .opacity(welcomeEntered ? 1.0 : 0.0)
+                .offset(y: welcomeEntered ? 0 : 10)
+                .animation(.easeOut(duration: 0.55), value: welcomeEntered)
+
+                Spacer(minLength: 40)
+
+                Text("DARKROOM LAB")
+                    .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                    .tracking(3.0)
+                    .foregroundStyle(DarkroomTheme.warmStone.opacity(0.28))
+                    .padding(.bottom, 20)
+            }
+            .padding(.horizontal, 40)
+        }
+        .onAppear {
+            welcomeEntered = true
+        }
+    }
+
+    private var darkroomAnimatedEmblem: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0, paused: reduceMotion)) { context in
+            let t = reduceMotion ? 0.0 : context.date.timeIntervalSinceReferenceDate
+            // Ultra-subtle 8.5s tungsten safelight breathing — felt more than seen
+            let breath = 0.5 + 0.5 * sin(t * (2.0 * .pi / 8.5))
+            let glowOpacity: Double = isDropTargeted ? 0.24 : (0.085 + 0.045 * breath)
+
+            ZStack {
+                // Single soft, diffused ambient safelight glow behind the emblem (no rings, no sweeps)
+                Circle()
+                    .fill(
+                        RadialGradient(
+                            colors: [
+                                DarkroomTheme.safelightAmber.opacity(glowOpacity),
+                                DarkroomTheme.safelightAmber.opacity(glowOpacity * 0.25),
+                                Color.clear
+                            ],
+                            center: .center,
+                            startRadius: 10,
+                            endRadius: 92
+                        )
+                    )
+                    .frame(width: 184, height: 184)
+
                 if let icon = Self.appIconImage {
                     Image(nsImage: icon)
                         .resizable()
                         .aspectRatio(contentMode: .fit)
                         .frame(width: 92, height: 92)
-                        .shadow(color: .black.opacity(0.65), radius: 18, y: 8)
-                        .scaleEffect(isDropTargeted ? 1.06 : 1.0)
-                        .animation(.easeOut(duration: 0.18), value: isDropTargeted)
+                        .shadow(
+                            color: DarkroomTheme.safelightAmber.opacity(isDropTargeted ? 0.22 : (0.06 + 0.04 * breath)),
+                            radius: 26,
+                            y: 2
+                        )
+                        .shadow(color: .black.opacity(0.75), radius: 22, y: 12)
+                        .scaleEffect(isDropTargeted ? 1.05 : 1.0)
+                        .animation(.spring(response: 0.30, dampingFraction: 0.75), value: isDropTargeted)
                 } else {
-                    ZStack {
-                        Circle()
-                            .fill(DarkroomTheme.safelightAmber.opacity(0.12))
-                            .frame(width: 84, height: 84)
-                        Image(systemName: "film.stack")
-                            .font(.system(size: 36))
-                            .foregroundStyle(isDropTargeted ? DarkroomTheme.safelightAmber : DarkroomTheme.paperIvory)
-                    }
+                    Image(systemName: "film.stack")
+                        .font(.system(size: 40))
+                        .foregroundStyle(isDropTargeted ? DarkroomTheme.safelightAmber : DarkroomTheme.paperIvory)
                 }
-
-                VStack(spacing: 8) {
-                    Text(settings.t(.emptyTitle))
-                        .font(.system(size: 25, weight: .semibold, design: .serif))
-                        .foregroundStyle(DarkroomTheme.paperIvory)
-
-                    Text(settings.t(.emptySubtitle))
-                        .font(.system(size: 13))
-                        .foregroundStyle(DarkroomTheme.warmStone)
-                        .multilineTextAlignment(.center)
-                        .lineSpacing(4)
-                }
-
-                HStack(spacing: 10) {
-                    DarkroomPillButton(
-                        settings.t(.openFolderBtn),
-                        icon: "folder.badge.plus",
-                        style: .prominent
-                    ) {
-                        viewModel.openFolderDialog()
-                    }
-
-                    DarkroomPillButton(
-                        settings.t(.openSingleRAWBtn),
-                        icon: "photo",
-                        style: .subtle
-                    ) {
-                        viewModel.openRAWFilesDialog()
-                    }
-                }
-                .padding(.top, 6)
             }
-            .padding(48)
-            .overlay {
-                if isDropTargeted {
-                    RoundedRectangle(cornerRadius: 20)
-                        .stroke(DarkroomTheme.safelightAmber.opacity(0.55), lineWidth: 1.5)
-                        .padding(24)
-                }
+            .frame(width: 140, height: 128)
+        }
+    }
+
+    private var viewfinderCornerTicks: some View {
+        let tickLen: CGFloat = 16
+        let strokeColor = isDropTargeted
+            ? DarkroomTheme.safelightAmber.opacity(0.32)
+            : Color.white.opacity(0.08)
+        return VStack {
+            HStack {
+                cornerTick(flipX: false, flipY: false, length: tickLen, color: strokeColor)
+                Spacer()
+                cornerTick(flipX: true, flipY: false, length: tickLen, color: strokeColor)
+            }
+            Spacer()
+            HStack {
+                cornerTick(flipX: false, flipY: true, length: tickLen, color: strokeColor)
+                Spacer()
+                cornerTick(flipX: true, flipY: true, length: tickLen, color: strokeColor)
             }
         }
+    }
+
+    private func cornerTick(flipX: Bool, flipY: Bool, length: CGFloat, color: Color) -> some View {
+        Path { p in
+            p.move(to: CGPoint(x: 0, y: length))
+            p.addLine(to: CGPoint(x: 0, y: 0))
+            p.addLine(to: CGPoint(x: length, y: 0))
+        }
+        .stroke(color, lineWidth: 1)
+        .frame(width: length, height: length)
+        .scaleEffect(x: flipX ? -1 : 1, y: flipY ? -1 : 1)
     }
 
     private var inlineZoomControls: some View {
@@ -525,6 +654,112 @@ struct MainView: View {
             .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12))
             .background(DarkroomTheme.cardBg.opacity(0.7), in: RoundedRectangle(cornerRadius: 12))
             .overlay(RoundedRectangle(cornerRadius: 12).stroke(Color.white.opacity(0.08), lineWidth: 0.75))
+        }
+    }
+}
+
+// MARK: - Native macOS Titlebar Drag & Double-Click Zoom/Minimize
+
+private struct WindowTitlebarInteractionView: NSViewRepresentable {
+    func makeNSView(context: Context) -> TitlebarHitView {
+        TitlebarHitView()
+    }
+
+    func updateNSView(_ nsView: TitlebarHitView, context: Context) {}
+
+    final class TitlebarHitView: NSView {
+        override var mouseDownCanMoveWindow: Bool { true }
+
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            guard let window = self.window else { return }
+            if window.toolbar == nil {
+                let toolbar = NSToolbar(identifier: "darkroom.unifiedCompactToolbar")
+                toolbar.showsBaselineSeparator = false
+                window.toolbar = toolbar
+                window.toolbarStyle = .unifiedCompact
+                window.titleVisibility = .hidden
+                window.titlebarAppearsTransparent = true
+            }
+        }
+
+        override func mouseDown(with event: NSEvent) {
+            guard let window = self.window else {
+                super.mouseDown(with: event)
+                return
+            }
+            if event.clickCount == 2 {
+                let action = UserDefaults.standard.string(forKey: "AppleActionOnDoubleClick") ?? "Maximize"
+                switch action {
+                case "Minimize":
+                    window.performMiniaturize(nil)
+                case "None":
+                    break
+                default:
+                    window.performZoom(nil)
+                }
+            } else {
+                window.performDrag(with: event)
+            }
+        }
+    }
+}
+
+// MARK: - Apple-Style Refined Hero Pill CTA
+
+private struct WelcomeHeroButton: View {
+    let title: String
+    let icon: String
+    let isPrimary: Bool
+    let action: () -> Void
+
+    @State private var isHovered = false
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                Image(systemName: icon)
+                    .font(.system(size: 13, weight: .medium))
+                Text(title)
+                    .font(.system(size: 13.5, weight: .medium))
+            }
+            .foregroundStyle(isPrimary ? Color(red: 0.08, green: 0.06, blue: 0.04) : DarkroomTheme.paperIvory.opacity(isHovered ? 1.0 : 0.90))
+            .padding(.horizontal, 22)
+            .frame(height: 40)
+            .background {
+                if isPrimary {
+                    Capsule()
+                        .fill(
+                            LinearGradient(
+                                colors: [
+                                    Color(red: 0.96, green: 0.69, blue: 0.36).opacity(isHovered ? 1.0 : 0.95),
+                                    DarkroomTheme.safelightAmber.opacity(isHovered ? 1.0 : 0.92)
+                                ],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        )
+                        .shadow(color: DarkroomTheme.safelightAmber.opacity(isHovered ? 0.32 : 0.18), radius: 14, y: 4)
+                } else {
+                    Capsule()
+                        .fill(Color.white.opacity(isHovered ? 0.11 : 0.06))
+                }
+            }
+            .overlay(
+                Capsule()
+                    .stroke(
+                        isPrimary
+                            ? Color.white.opacity(0.28)
+                            : Color.white.opacity(isHovered ? 0.24 : 0.14),
+                        lineWidth: 0.75
+                    )
+            )
+        }
+        .buttonStyle(.plain)
+        .onHover { hovering in
+            withAnimation(.easeOut(duration: 0.15)) {
+                isHovered = hovering
+            }
         }
     }
 }

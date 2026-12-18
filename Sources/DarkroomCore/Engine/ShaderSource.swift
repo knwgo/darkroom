@@ -116,6 +116,94 @@ public enum ShaderSource {
         return clamp(val, 0.0f, 1.0f);
     }
 
+    // Closed-form Generalized Photographic H&D Filmic Curve:
+    //   f(x) = scale * x^p / (x^(p*q) + k)^(1/q)
+    // Exact analytic invariants for any p > 1, q > 0, W > 1:
+    //   f(0) == 0.0, f(0.18) == 0.18 (exact 18% gray anchor), f(W) == 1.0 (exact finite white),
+    //   C^infinity smooth & strictly increasing everywhere on (0, W] (zero Mach-band creases).
+    inline float hdFilmicChannel(float x, float p, float q, float W, float k, float scale) {
+        if (x <= 1e-7f) return 0.0f;
+        float xc = clamp(x, 1e-7f, W);
+        float xp = pow(xc, p);
+        float denom = pow(pow(xp, q) + k, 1.0f / q);
+        return (scale * xp) / max(denom, 1e-6f);
+    }
+
+    // Hybrid Capture-One-style Filmic Base Tone Map:
+    //   - Shadows / toe: per-channel H&D curve for rich contrast & deep twilight blues
+    //   - Midtones / highlights: smoothly blends (0.14..0.44 luma) to luminance-preserving H&D scaling
+    //     so saturated warm highlights (sunsets, golden skin, lamps) keep pure rich chroma with zero
+    //     milky washout and zero luminance-reversal halo rings
+    //   - Single-channel excursions > capKnee: exact C2-continuous finite-white D-logE safety shoulder
+    //     (S'(k+) == 1.0, S''(k+) == 0.0) rolling only the exceeding channel without crushing G/B
+    //   - Preserves negative wide-gamut Display P3 / Adobe RGB linear excursions
+    inline float3 applyFilmicToneMap(
+        float3 rgb,
+        float p,
+        float q,
+        float W,
+        float capKnee
+    ) {
+        float3 gamutFloor = min(rgb, float3(0.0f));
+        float3 pos = max(rgb, float3(0.0f));
+
+        float pq = p * q;
+        float u0q = pow(0.18f, pq);
+        float uWq = pow(W, pq);
+        float m0q = pow(0.18f, q);
+        float k = (1.0f - m0q) / max(m0q / u0q - 1.0f / uWq, 1e-5f);
+        float scale = pow(1.0f + k / uWq, 1.0f / q);
+
+        float3 pc = float3(
+            hdFilmicChannel(pos.r, p, q, W, k, scale),
+            hdFilmicChannel(pos.g, p, q, W, k, scale),
+            hdFilmicChannel(pos.b, p, q, W, k, scale)
+        );
+
+        float luma = dot(pos, float3(0.2126f, 0.7152f, 0.0722f));
+        float lMapped = hdFilmicChannel(luma, p, q, W, k, scale);
+        float lScale = (luma > 1e-6f) ? (lMapped / luma) : 0.0f;
+        float3 lu = pos * lScale;
+
+        // Per-channel C2-continuous finite-white safety shoulder applied ONLY to the luminance-scaled branch
+        // so single-channel chromatic excursions (e.g. intense sunset Red > 1.0) roll off cleanly without
+        // crushing G/B, while neutral whites converging to pc at luma -> W still reach exact 1.0 paper white!
+        float maxLu = max(lu.r, max(lu.g, lu.b));
+        if (maxLu > capKnee) {
+            float capSpan = max(1.0f - capKnee, 0.02f);
+            float hdrSpan = 2.5f;
+            float a = 8.0f / capSpan;
+            for (int it = 0; it < 6; it++) {
+                float poly = 1.0f + a * hdrSpan + 0.5f * a * a * hdrSpan * hdrSpan;
+                float fVal = capSpan * a - log(poly);
+                float dfVal = capSpan - (hdrSpan + a * hdrSpan * hdrSpan) / poly;
+                a = max(a - fVal / max(dfVal, 1e-4f), 0.1f);
+            }
+            float invLogNorm = 1.0f / log(1.0f + a * hdrSpan + 0.5f * a * a * hdrSpan * hdrSpan);
+            if (lu.r > capKnee) {
+                float ex = min(lu.r - capKnee, hdrSpan);
+                lu.r = capKnee + capSpan * log(1.0f + a * ex + 0.5f * a * a * ex * ex) * invLogNorm;
+            }
+            if (lu.g > capKnee) {
+                float ex = min(lu.g - capKnee, hdrSpan);
+                lu.g = capKnee + capSpan * log(1.0f + a * ex + 0.5f * a * a * ex * ex) * invLogNorm;
+            }
+            if (lu.b > capKnee) {
+                float ex = min(lu.b - capKnee, hdrSpan);
+                lu.b = capKnee + capSpan * log(1.0f + a * ex + 0.5f * a * a * ex * ex) * invLogNorm;
+            }
+        }
+
+        // Pure per-channel toe in shadows (rich twilight blue) -> 85% luminance-preserving across midtones
+        // and golden highlights (0.44..2.0) -> smoothly converges back to per-channel pc as luma -> W so
+        // extreme speculars & paper white naturally hit exact 1.000 white without dimming!
+        float wLuma = 0.85f * smoothstep(0.14f, 0.44f, luma) * (1.0f - smoothstep(2.0f, W, luma));
+        float3 mapped = mix(pc, lu, wLuma);
+
+        float gamutScale = lScale * (1.0f - smoothstep(0.85f, 2.5f, luma));
+        return mapped + gamutFloor * clamp(gamutScale, 0.0f, 1.5f);
+    }
+
     inline float3 hslToRGB(float h, float s, float l) {
         float c = (1.0f - abs(2.0f * l - 1.0f)) * s;
         float hp = fract(h) * 6.0f;
@@ -640,9 +728,67 @@ public enum ShaderSource {
             rgb = max(float3(newLuma) + (rgb - float3(newLuma)) * cSat, minAllowed);
         }
 
+        // Capture pre-filmic HDR linear peak energy for physically-scaled halation extraction
+        float3 hdrPos = max(rgb, float3(0.0f));
+        float hdrLuma = dot(hdrPos, float3(0.2126f, 0.7152f, 0.0722f));
+        float hdrMaxC = max(hdrPos.r, max(hdrPos.g, hdrPos.b));
+        float hdrPeak = min(max(hdrPos.r, max(hdrLuma, hdrMaxC * 0.90f)), 64.0f);
+
+        // Process-aware Generalized Photographic H&D Filmic Base Curve (scene-referred linear -> display linear):
+        // Replaces Apple's consumer boost with a Capture-One-grade Film Standard curve for Original RAW
+        // and process-calibrated latitude shoulders for Negatives / Slide / Instant while keeping exact
+        // 0.18 -> 0.18 middle-gray anchor and finite paper white W across all 5 processes.
+        // - Original RAW (0): p=1.38, q=1.45, W=5.5, capKnee=0.86 (Film Standard)
+        // - Color Negative (1): p=1.28, q=1.40, W=6.4, capKnee=0.82 (multi-stop negative latitude)
+        // - B&W Negative (2): p=1.26, q=1.36, W=6.2, capKnee=0.80 (silver-gelatin latitude)
+        // - Slide / Reversal (3): p=1.35, q=1.68, W=4.2, capKnee=0.90 (punchy backlit slide clarity)
+        // - Instant (4): p=1.30, q=1.44, W=5.0, capKnee=0.85
+        int filmProcess = int(round(u.film0.x));
+        float shoulderBlend = (u.lutMin.w > 0.5f) ? clamp(u.split1.y, 0.0f, 1.0f) : 0.0f;
+        float targetP = 1.38f;
+        float targetQ = 1.45f;
+        float targetW = 5.5f;
+        float targetCap = 0.86f;
+        if (filmProcess == 1) {
+            targetP = 1.28f;
+            targetQ = 1.40f;
+            targetW = 6.4f;
+            targetCap = 0.82f;
+        } else if (filmProcess == 2) {
+            targetP = 1.26f;
+            targetQ = 1.36f;
+            targetW = 6.2f;
+            targetCap = 0.80f;
+        } else if (filmProcess == 3) {
+            targetP = 1.35f;
+            targetQ = 1.68f;
+            targetW = 4.2f;
+            targetCap = 0.90f;
+        } else if (filmProcess == 4) {
+            targetP = 1.30f;
+            targetQ = 1.44f;
+            targetW = 5.0f;
+            targetCap = 0.85f;
+        }
+        float filmP = mix(1.38f, targetP, shoulderBlend);
+        float filmQ = mix(1.45f, targetQ, shoulderBlend);
+        float filmW = mix(5.5f, targetW, shoulderBlend);
+        float filmCap = mix(0.86f, targetCap, shoulderBlend);
+
+        float preFilmicMax = max(rgb.r, max(rgb.g, rgb.b));
+        rgb = applyFilmicToneMap(rgb, filmP, filmQ, filmW, filmCap);
+
+        // Gentle dye-layer highlight desaturation only for genuine >1.8 HDR overexposure on color film stocks
+        if (preFilmicMax > 1.8f && u.lutMin.w > 0.5f && u.lutMin.w < 1.5f) {
+            float desatMax = (filmProcess == 1) ? 0.22f : 0.12f;
+            float hiDesat = smoothstep(1.8f, 5.5f, preFilmicMax) * desatMax * shoulderBlend;
+            float rolledLuma = dot(rgb, float3(0.2126f, 0.7152f, 0.0722f));
+            rgb = mix(rgb, float3(rolledLuma), hiDesat);
+        }
+
         // Per-stock middle-gray (0.18) H&D exposure calibration (white-anchored Mobius rational curve):
-        // Shifts 0.18 middle gray by stockExposureEV while keeping black (0.0), paper white (1.0),
-        // and HDR headroom (>=1.15) strictly anchored so normalizing bright stocks never dims whites.
+        // Applied post-filmic so stockExposureEV shifts 0.18 middle gray by exact EV stops while keeping
+        // black (0.0) and paper white (1.0) strictly pinned across all 49 film stocks.
         float stockBiasEV = u.film0.w;
         if (abs(stockBiasEV) > 1e-4f) {
             float3 gamutFloorS = min(rgb, float3(0.0f));
@@ -652,61 +798,10 @@ public enum ShaderSource {
             float targetMid = clamp(0.18f * exp2(stockBiasEV), 0.04f, 0.55f);
             float aMid = (0.82f * targetMid) / max(0.18f * (1.0f - targetMid), 1e-4f);
             float anchorSig = (aMid > 1.0f) ? max(sLuma, maxChS) : mix(sLuma, maxChS, 0.65f);
-            float aEff = mix(aMid, 1.0f, smoothstep(0.68f, 1.12f, anchorSig));
+            float aEff = mix(aMid, 1.0f, smoothstep(0.68f, 1.0f, anchorSig));
             float mappedLuma = (aEff * sLuma) / max(1.0f + (aEff - 1.0f) * sLuma, 1e-4f);
             float scaleS = mappedLuma / sLuma;
             rgb = max(rgb * scaleS, min(gamutFloorS * scaleS, float3(0.0f)));
-        }
-
-        // Capture pre-shoulder HDR linear peak energy for physically-scaled halation extraction
-        float3 hdrPos = max(rgb, float3(0.0f));
-        float hdrLuma = dot(hdrPos, float3(0.2126f, 0.7152f, 0.0722f));
-        float hdrMaxC = max(hdrPos.r, max(hdrPos.g, hdrPos.b));
-        float hdrPeak = min(max(hdrPos.r, max(hdrLuma, hdrMaxC * 0.90f)), 64.0f);
-
-        // Process-aware D-logE highlight latitude shoulder (luma-driven below 0.88 to protect bright saturated colors,
-        // logarithmic per-EV roll-off reaching exact paper white 1.0 at finite HDR ceiling):
-        // - Original RAW (0): 0.93 knee, W = 5.5 (clean diffuse whites untouched, strict hue/chroma preservation)
-        // - Color / B&W Negative (1, 2): 0.82 / 0.82 knee, W = 6.4 (crisp SDR whites + multi-stop +3..4.5 EV latitude)
-        // - Slide / Reversal (3): 0.92 knee, W = 4.2 (punchy transparency shoulder)
-        // - Instant / Peel-Apart (4): 0.88 knee, W = 5.0 (print-paper shoulder)
-        int filmProcess = int(round(u.film0.x));
-        float shoulderBlend = (u.lutMin.w > 0.5f) ? clamp(u.split1.y, 0.0f, 1.0f) : 0.0f;
-        float targetKnee = 0.93f;
-        float targetWhite = 5.5f;
-        if (filmProcess == 1) {
-            targetKnee = 0.82f;
-            targetWhite = 6.4f;
-        } else if (filmProcess == 2) {
-            targetKnee = 0.80f;
-            targetWhite = 6.2f;
-        } else if (filmProcess == 3) {
-            targetKnee = 0.92f;
-            targetWhite = 4.2f;
-        } else if (filmProcess == 4) {
-            targetKnee = 0.88f;
-            targetWhite = 5.0f;
-        }
-        float shoulderKnee = mix(0.93f, targetKnee, shoulderBlend);
-        float whitePoint = mix(5.5f, targetWhite, shoulderBlend);
-        float shoulderSpan = max(1.0f - shoulderKnee, 0.02f);
-        float hdrSpan = max(whitePoint - shoulderKnee, shoulderSpan + 0.5f);
-
-        float maxRGB = max(rgb.r, max(rgb.g, rgb.b));
-        float shLuma = dot(max(rgb, float3(0.0f)), float3(0.2126f, 0.7152f, 0.0722f));
-        float drive = mix(shLuma, maxRGB, smoothstep(0.88f, 1.08f, maxRGB));
-        if (drive > shoulderKnee) {
-            float excess = min(drive - shoulderKnee, hdrSpan);
-            float logRate = 4.8f / shoulderSpan;
-            float rolled = shoulderKnee + shoulderSpan * (log(1.0f + logRate * excess) / log(1.0f + logRate * hdrSpan));
-            rgb *= (rolled / max(drive, 1e-5f));
-            // Natural dye-layer highlight desaturation only for genuine >1.0 HDR overexposure on color film stocks
-            if (maxRGB > 1.0f && u.lutMin.w > 0.5f && u.lutMin.w < 1.5f) {
-                float desatMax = (filmProcess == 1) ? 0.42f : 0.22f;
-                float hiDesat = smoothstep(1.0f, 4.5f, maxRGB) * desatMax * shoulderBlend;
-                float rolledLuma = dot(rgb, float3(0.2126f, 0.7152f, 0.0722f));
-                rgb = mix(rgb, float3(rolledLuma), hiDesat);
-            }
         }
 
         // Saturation in linear space (soft-shoulder gamut-aware, preserving true wide-gamut RAW colors)
@@ -756,10 +851,13 @@ public enum ShaderSource {
             float3 leakAdded = max(leakTex.sample(linearSampler, leakUV).rgb, float3(0.0f));
             float peakLeak = max(leakAdded.r, max(leakAdded.g, leakAdded.b));
             if (peakLeak > 1e-5f) {
-                // 1px optical micro-dither prevents 8-bit JPEG gradient banding
-                float lSeed = u.optics1.w;
-                float dither = 1.0f + (hash21(float2(gid) + float2(lSeed * 0.13f, lSeed * 0.29f)) - 0.5f) * 0.016f;
-                leakAdded = max(leakAdded * dither, float3(0.0f));
+                // Sub-LSB optical micro-dither only when Film Grain is off (grain already breaks 8-bit banding;
+                // avoids injecting redundant 1px high-frequency Cr noise that inflates 45MP 100%-quality JPEGs).
+                if (u.grain0.x <= 0.01f) {
+                    float lSeed = u.optics1.w;
+                    float dither = 1.0f + (hash21(float2(gid) + float2(lSeed * 0.13f, lSeed * 0.29f)) - 0.5f) * 0.0035f;
+                    leakAdded = max(leakAdded * dither, float3(0.0f));
+                }
 
                 // Three-layer emulsion exposure (E_total = S^-1(baseLin) + E_leak) + per-channel D-logE shoulder:
                 // Inverting the shoulder on baseLin first guarantees exact C^inf identity at leakAdded = 0
@@ -2186,7 +2284,7 @@ public enum ShaderSource {
         }
         float3 c = tex.sample(s, uv, gradient2d(ddx, ddy)).rgb;
         if (isLinear) {
-            c = linearToSRGB(c);
+            c = linearToSRGB(applyFilmicToneMap(c, 1.38f, 1.45f, 5.5f, 0.86f));
         }
         return clamp(c, 0.0f, 1.0f);
     }

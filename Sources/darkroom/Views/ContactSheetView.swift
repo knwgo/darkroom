@@ -9,10 +9,11 @@ struct ContactSheetView: View {
     @State private var hoveredItemURL: URL?
     @State private var lastGridTap: (url: URL, time: Date)?
     @State private var stripTransportOffset: CGFloat = 0
+    @State private var syncedCompareLoupeUV: CGPoint?
 
     var body: some View {
         HStack(spacing: 0) {
-            if viewModel.showRollsSidebar && !viewModel.rolls.isEmpty {
+            if !viewModel.isFocusCullingMode && viewModel.showRollsSidebar && !viewModel.rolls.isEmpty {
                 RollsSidebarView(viewModel: viewModel, settings: settings)
                 Rectangle()
                     .fill(DarkroomTheme.hairline)
@@ -20,7 +21,11 @@ struct ContactSheetView: View {
             }
 
             VStack(spacing: 0) {
-                cullingToolbar
+                if viewModel.isFocusCullingMode {
+                    focusCullingTopBar
+                } else {
+                    cullingToolbar
+                }
 
                 Rectangle()
                     .fill(DarkroomTheme.hairline)
@@ -28,9 +33,13 @@ struct ContactSheetView: View {
 
                 if let roll = viewModel.activeRoll, !roll.isAvailable {
                     offlineRollState(roll)
+                } else if viewModel.isCullingSummaryVisible {
+                    cullingSummaryView
+                } else if viewModel.isCompareMode {
+                    compareLightTableView
                 } else if viewModel.filteredItems.isEmpty {
                     emptyFilterState
-                } else if viewModel.isLoupeMode {
+                } else if viewModel.isLoupeMode || viewModel.isFocusCullingMode {
                     loupeLightTable
                 } else {
                     contactSheetGrid
@@ -50,41 +59,143 @@ struct ContactSheetView: View {
         .onAppear {
             isFocused = true
         }
+        .onKeyPress(.escape) {
+            if viewModel.isCompareMode {
+                viewModel.exitCompareMode()
+                return .handled
+            } else if viewModel.isCullingSummaryVisible {
+                viewModel.isCullingSummaryVisible = false
+                return .handled
+            } else if viewModel.isFocusCullingMode {
+                viewModel.exitFocusCulling()
+                return .handled
+            }
+            return .ignored
+        }
         .onKeyPress(.leftArrow) {
+            if viewModel.isCompareMode {
+                viewModel.compareFocusIndex = max(0, viewModel.compareFocusIndex - 1)
+                return .handled
+            }
+            viewModel.isCullingSummaryVisible = false
             viewModel.selectPreviousPhoto()
             return .handled
         }
         .onKeyPress(.rightArrow) {
+            if viewModel.isCompareMode {
+                viewModel.compareFocusIndex = min(max(0, viewModel.compareURLs.count - 1), viewModel.compareFocusIndex + 1)
+                return .handled
+            }
+            viewModel.isCullingSummaryVisible = false
             viewModel.selectNextPhoto()
             return .handled
         }
-        .onKeyPress(.return) {
-            if let url = viewModel.selectedItemURL {
-                viewModel.openInDarkroom(url)
+        .onKeyPress(.upArrow) {
+            if viewModel.isCompareMode {
+                viewModel.pickInCompare(at: viewModel.compareFocusIndex)
+                return .handled
+            } else if viewModel.isFocusCullingMode {
+                viewModel.cullCurrentPhoto(as: .picked)
+                return .handled
             }
-            return .handled
+            return .ignored
         }
-        .onKeyPress(characters: CharacterSet(charactersIn: "pPxXuUzZ012345")) { press in
+        .onKeyPress(.downArrow) {
+            if viewModel.isCompareMode {
+                viewModel.eliminateFromCompare(at: viewModel.compareFocusIndex)
+                return .handled
+            } else if viewModel.isFocusCullingMode {
+                viewModel.cullCurrentPhoto(as: .rejected)
+                return .handled
+            }
+            return .ignored
+        }
+        .onKeyPress(.delete) {
+            if viewModel.isFocusCullingMode && viewModel.canUndoCull {
+                viewModel.undoLastCull()
+                return .handled
+            }
+            return .ignored
+        }
+        .onKeyPress(.return) {
+            if viewModel.isCompareMode {
+                if viewModel.compareFocusIndex < viewModel.compareURLs.count {
+                    let target = viewModel.compareURLs[viewModel.compareFocusIndex]
+                    guard !viewModel.isRejected(target) else { return .handled }
+                    viewModel.exitCompareMode()
+                    viewModel.exitFocusCulling()
+                    viewModel.openInDarkroom(target)
+                    return .handled
+                }
+            } else if let url = viewModel.selectedItemURL {
+                guard !viewModel.isRejected(url) else { return .handled }
+                if viewModel.isFocusCullingMode {
+                    viewModel.exitFocusCulling()
+                }
+                viewModel.openInDarkroom(url)
+                return .handled
+            }
+            return .ignored
+        }
+        .onKeyPress(characters: CharacterSet(charactersIn: "pPxXuUzZfFcC+=012345")) { press in
             let ch = press.characters.lowercased()
             switch ch {
+            case "f":
+                if viewModel.isFocusCullingMode {
+                    viewModel.exitFocusCulling()
+                } else {
+                    viewModel.enterFocusCulling()
+                }
+                return .handled
+            case "c":
+                if viewModel.filteredItems.count >= 2 || viewModel.isCompareMode {
+                    viewModel.toggleCompareMode()
+                    return .handled
+                }
+            case "+", "=":
+                if viewModel.isCompareMode {
+                    viewModel.addNextToCompare()
+                    return .handled
+                }
             case "p":
-                viewModel.setFlag(.picked)
+                if viewModel.isCompareMode {
+                    viewModel.pickInCompare(at: viewModel.compareFocusIndex)
+                } else if viewModel.isFocusCullingMode {
+                    viewModel.cullCurrentPhoto(as: .picked)
+                } else {
+                    viewModel.setFlag(.picked)
+                }
                 return .handled
             case "x":
-                viewModel.setFlag(.rejected)
+                if viewModel.isCompareMode {
+                    viewModel.eliminateFromCompare(at: viewModel.compareFocusIndex)
+                } else if viewModel.isFocusCullingMode {
+                    viewModel.cullCurrentPhoto(as: .rejected)
+                } else {
+                    viewModel.setFlag(.rejected)
+                }
                 return .handled
             case "u":
-                viewModel.setFlag(.unflagged)
-                return .handled
+                if !viewModel.isCompareMode {
+                    viewModel.setFlag(.unflagged)
+                    return .handled
+                }
             case "z":
-                if viewModel.isLoupeMode {
+                if viewModel.isLoupeMode || viewModel.isFocusCullingMode || viewModel.isCompareMode {
                     viewModel.toggleOpticalLoupe()
                     return .handled
                 }
             case "0", "1", "2", "3", "4", "5":
                 if let val = Int(ch) {
-                    viewModel.setRating(val)
-                    return .handled
+                    if viewModel.isCompareMode && val >= 1 && val <= viewModel.compareURLs.count {
+                        viewModel.compareFocusIndex = val - 1
+                        viewModel.selectedItemURL = viewModel.compareURLs[val - 1]
+                        DarkroomFeedback.shared.play(.loupeClick)
+                        return .handled
+                    } else if !viewModel.isCompareMode {
+                        viewModel.setRating(val)
+                        return .handled
+                    }
                 }
             default:
                 break
@@ -193,6 +304,18 @@ struct ContactSheetView: View {
                         .frame(width: 74)
                 }
 
+                // Single calm entry point into Focus Culling (F)
+                if !viewModel.libraryItems.isEmpty {
+                    DarkroomPillButton(
+                        settings.t(.quickCullBtn),
+                        icon: "viewfinder",
+                        style: .subtle,
+                        compact: true
+                    ) {
+                        viewModel.enterFocusCulling()
+                    }
+                }
+
                 // Clean Rejected RAWs button (3-layer safe trash)
                 if counts.rejected > 0 {
                     DarkroomPillButton(
@@ -209,6 +332,336 @@ struct ContactSheetView: View {
             .padding(.vertical, 8)
         }
         .background(DarkroomTheme.panelBg)
+    }
+
+    // MARK: - Focus Culling Minimal Top Bar
+
+    private var focusCullingTopBar: some View {
+        let list = viewModel.filteredItems
+        let counts = viewModel.flagCounts
+        let currentIndex = list.firstIndex(where: { $0.url == viewModel.selectedItemURL }).map { $0 + 1 } ?? 0
+
+        return HStack(spacing: 12) {
+            HStack(spacing: 8) {
+                Text("\(currentIndex) / \(list.count)")
+                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                    .monospacedDigit()
+                    .foregroundStyle(DarkroomTheme.paperIvory)
+
+                Rectangle()
+                    .fill(DarkroomTheme.hairline)
+                    .frame(width: 1, height: 12)
+
+                HStack(spacing: 10) {
+                    Label("\(counts.picked)", systemImage: "flag.fill")
+                        .font(.system(size: 11, weight: .medium, design: .monospaced))
+                        .foregroundStyle(DarkroomTheme.pickEmerald)
+                    Label("\(counts.rejected)", systemImage: "xmark.circle.fill")
+                        .font(.system(size: 11, weight: .medium, design: .monospaced))
+                        .foregroundStyle(DarkroomTheme.safelightCrimson)
+                }
+            }
+
+            Spacer()
+
+            DarkroomPillButton(
+                settings.t(.autoAdvanceLabel),
+                icon: "forward.end",
+                style: .subtle,
+                isActive: viewModel.autoAdvanceOnFlag,
+                compact: true
+            ) {
+                viewModel.autoAdvanceOnFlag.toggle()
+                DarkroomFeedback.shared.play(.loupeClick)
+            }
+
+            if viewModel.canUndoCull {
+                DarkroomPillButton(
+                    settings.t(.undoCullBtn),
+                    icon: "arrow.uturn.backward",
+                    style: .ghost,
+                    compact: true
+                ) {
+                    viewModel.undoLastCull()
+                }
+            }
+
+            if viewModel.isCompareMode {
+                if viewModel.compareURLs.count < 4 {
+                    DarkroomPillButton(
+                        settings.t(.addToCompareBtn),
+                        icon: "plus",
+                        style: .subtle,
+                        compact: true
+                    ) {
+                        viewModel.addNextToCompare()
+                    }
+                }
+                DarkroomPillButton(
+                    settings.t(.exitCompareBtn),
+                    icon: "rectangle.split.2x1",
+                    style: .prominent,
+                    isActive: true,
+                    compact: true
+                ) {
+                    viewModel.exitCompareMode()
+                }
+            } else if list.count >= 2 {
+                DarkroomPillButton(
+                    settings.t(.compareBtn),
+                    icon: "rectangle.split.2x1",
+                    style: .subtle,
+                    compact: true
+                ) {
+                    viewModel.toggleCompareMode()
+                }
+            }
+
+            DarkroomPillButton(
+                viewModel.loupeMagnification.label,
+                icon: "magnifyingglass",
+                style: .subtle,
+                isActive: viewModel.isOpticalLoupeActive,
+                compact: true
+            ) {
+                viewModel.toggleOpticalLoupe()
+            }
+
+            DarkroomPillButton(
+                settings.t(.exitQuickCullBtn),
+                icon: "xmark",
+                style: .ghost,
+                compact: true
+            ) {
+                viewModel.exitFocusCulling()
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .background(DarkroomTheme.panelBg)
+    }
+
+    // MARK: - 2-4 Frame Light Table Compare & Knockout View
+
+    private var compareLightTableView: some View {
+        let urls = viewModel.compareURLs
+        let cols: [GridItem] = urls.count <= 2
+            ? Array(repeating: GridItem(.flexible(), spacing: 14), count: max(1, urls.count))
+            : [GridItem(.flexible(), spacing: 14), GridItem(.flexible(), spacing: 14)]
+
+        return ZStack {
+            lightTableSurface
+
+            GeometryReader { geo in
+                let rows = urls.count <= 2 ? 1 : 2
+                let cellHeight = max(200, (geo.size.height - 36 - CGFloat(rows - 1) * 14) / CGFloat(rows))
+
+                LazyVGrid(columns: cols, spacing: 14) {
+                    ForEach(Array(urls.enumerated()), id: \.element) { idx, url in
+                        let frameItem = viewModel.libraryItems.first(where: { $0.url == url })
+                        let isFocusedSlot = (idx == viewModel.compareFocusIndex)
+                        let img = viewModel.compareImages[url] ?? viewModel.thumbnails[url]
+
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 8)
+                                .fill(Color(red: 0.068, green: 0.068, blue: 0.076))
+                                .shadow(color: .black.opacity(0.42), radius: 12, y: 4)
+
+                            if let img {
+                                LightTableLoupeView(
+                                    image: img,
+                                    isRejected: frameItem?.flag == .rejected,
+                                    isLoupeActive: viewModel.isOpticalLoupeActive,
+                                    magnification: viewModel.loupeMagnification,
+                                    isLightTableLit: false,
+                                    syncedNormalizedPoint: $syncedCompareLoupeUV
+                                )
+                                .padding(8)
+                            } else {
+                                ProgressView()
+                            }
+
+                            // Top-left slot number + filename + pick badge
+                            VStack {
+                                HStack(spacing: 6) {
+                                    Text("\(idx + 1)")
+                                        .font(.system(size: 11, weight: .bold, design: .monospaced))
+                                        .foregroundStyle(isFocusedSlot ? DarkroomTheme.obsidianBg : DarkroomTheme.paperIvory)
+                                        .frame(width: 20, height: 20)
+                                        .background(
+                                            isFocusedSlot ? DarkroomTheme.safelightAmber : Color.black.opacity(0.65),
+                                            in: Circle()
+                                        )
+
+                                    if let code = frameItem?.frameCode {
+                                        Text(code)
+                                            .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                                            .foregroundStyle(DarkroomTheme.paperIvory.opacity(0.9))
+                                            .padding(.horizontal, 6)
+                                            .padding(.vertical, 2)
+                                            .background(Color.black.opacity(0.55), in: Capsule())
+                                    }
+
+                                    Spacer()
+
+                                    if frameItem?.flag == .picked {
+                                        Image(systemName: "flag.fill")
+                                            .font(.system(size: 11))
+                                            .foregroundStyle(DarkroomTheme.pickEmerald)
+                                            .padding(5)
+                                            .background(Color.black.opacity(0.6), in: Circle())
+                                    }
+                                }
+                                .padding(12)
+
+                                Spacer()
+
+                                // Minimalist knockout controls: Pick (✓) or Eliminate (×)
+                                HStack(spacing: 8) {
+                                    Spacer()
+                                    Button {
+                                        viewModel.eliminateFromCompare(at: idx)
+                                    } label: {
+                                        Image(systemName: "xmark")
+                                            .font(.system(size: 11, weight: .bold))
+                                            .foregroundStyle(DarkroomTheme.safelightCrimson)
+                                            .frame(width: 26, height: 26)
+                                            .background(Color.black.opacity(0.68), in: Circle())
+                                            .overlay(Circle().stroke(DarkroomTheme.safelightCrimson.opacity(0.45), lineWidth: 1))
+                                    }
+                                    .buttonStyle(.plain)
+                                    .help(settings.t(.rejectAction))
+
+                                    Button {
+                                        viewModel.pickInCompare(at: idx)
+                                    } label: {
+                                        Image(systemName: "flag.fill")
+                                            .font(.system(size: 10.5, weight: .bold))
+                                            .foregroundStyle(
+                                                frameItem?.flag == .picked
+                                                    ? DarkroomTheme.obsidianBg
+                                                    : DarkroomTheme.pickEmerald
+                                            )
+                                            .frame(width: 26, height: 26)
+                                            .background(
+                                                frameItem?.flag == .picked
+                                                    ? DarkroomTheme.pickEmerald
+                                                    : Color.black.opacity(0.68),
+                                                in: Circle()
+                                            )
+                                            .overlay(Circle().stroke(DarkroomTheme.pickEmerald.opacity(0.5), lineWidth: 1))
+                                    }
+                                    .buttonStyle(.plain)
+                                    .help(settings.t(.pickAction))
+                                }
+                                .padding(12)
+                            }
+                        }
+                        .frame(height: cellHeight)
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 8)
+                                .stroke(
+                                    isFocusedSlot
+                                        ? DarkroomTheme.safelightAmber.opacity(0.85)
+                                        : Color.white.opacity(0.10),
+                                    lineWidth: isFocusedSlot ? 2 : 1
+                                )
+                        )
+                        .onTapGesture {
+                            viewModel.compareFocusIndex = idx
+                            viewModel.selectedItemURL = url
+                        }
+                    }
+                }
+                .padding(18)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    // MARK: - Focus Culling Completion Summary
+
+    private var cullingSummaryView: some View {
+        let counts = viewModel.flagCounts
+        return ZStack {
+            lightTableSurface
+
+            VStack(spacing: 18) {
+                Image(systemName: "checkmark.seal.fill")
+                    .font(.system(size: 32))
+                    .foregroundStyle(DarkroomTheme.safelightAmber)
+
+                VStack(spacing: 6) {
+                    Text(settings.t(.cullingDoneTitle))
+                        .font(.system(size: 18, weight: .bold, design: .serif))
+                        .foregroundStyle(DarkroomTheme.paperIvory)
+                    Text(settings.t(.cullingDoneSubtitle))
+                        .font(.system(size: 12))
+                        .foregroundStyle(DarkroomTheme.warmStone)
+                        .multilineTextAlignment(.center)
+                }
+
+                HStack(spacing: 24) {
+                    summaryCounter(value: counts.picked, label: settings.t(.filterPicked), color: DarkroomTheme.pickEmerald)
+                    summaryCounter(value: counts.unflagged, label: settings.t(.filterUnflagged), color: DarkroomTheme.warmStone)
+                    summaryCounter(value: counts.rejected, label: settings.t(.filterRejected), color: DarkroomTheme.safelightCrimson)
+                }
+                .padding(.vertical, 6)
+
+                HStack(spacing: 10) {
+                    if counts.rejected > 0 {
+                        DarkroomPillButton(
+                            "\(settings.t(.cleanRejectedBtn)) (\(counts.rejected))",
+                            icon: "trash",
+                            style: .destructive
+                        ) {
+                            viewModel.showRejectReviewSheet = true
+                        }
+                    }
+
+                    if counts.picked > 0 {
+                        DarkroomPillButton(
+                            settings.t(.openPickedInDarkroom),
+                            icon: "camera.filters",
+                            style: .prominent
+                        ) {
+                            viewModel.filter.flagFilter = .picked
+                            viewModel.exitFocusCulling()
+                            if let firstPick = viewModel.filteredItems.first?.url {
+                                viewModel.openInDarkroom(firstPick)
+                            }
+                        }
+                    }
+
+                    DarkroomPillButton(
+                        settings.t(.backToLightTable),
+                        style: .subtle
+                    ) {
+                        viewModel.exitFocusCulling()
+                    }
+                }
+            }
+            .padding(28)
+            .frame(maxWidth: 460)
+            .background(DarkroomTheme.panelBg.opacity(0.95), in: RoundedRectangle(cornerRadius: 14))
+            .overlay(RoundedRectangle(cornerRadius: 14).stroke(DarkroomTheme.hairline, lineWidth: 1))
+            .shadow(color: .black.opacity(0.55), radius: 24, y: 10)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private func summaryCounter(value: Int, label: String, color: Color) -> some View {
+        VStack(spacing: 3) {
+            Text("\(value)")
+                .font(.system(size: 24, weight: .bold, design: .monospaced))
+                .monospacedDigit()
+                .foregroundStyle(color)
+            Text(label)
+                .font(.system(size: 11))
+                .foregroundStyle(DarkroomTheme.warmStone)
+        }
     }
 
     private func filterPill(title: String, filter: FlagFilter, accent: Color) -> some View {
@@ -425,7 +878,9 @@ struct ContactSheetView: View {
             }
         }
         .contextMenu {
-            Button(settings.t(.openInDarkroom)) { viewModel.openInDarkroom(item.url) }
+            if item.flag != .rejected {
+                Button(settings.t(.openInDarkroom)) { viewModel.openInDarkroom(item.url) }
+            }
             Divider()
             Button(settings.t(.pickAction)) { viewModel.setFlag(.picked, for: item.url) }
             Button(settings.t(.rejectAction)) { viewModel.setFlag(.rejected, for: item.url) }
@@ -553,7 +1008,9 @@ struct ContactSheetView: View {
             }
         }
         .contextMenu {
-            Button(settings.t(.openInDarkroom)) { viewModel.openInDarkroom(item.url) }
+            if item.flag != .rejected {
+                Button(settings.t(.openInDarkroom)) { viewModel.openInDarkroom(item.url) }
+            }
             Divider()
             Button(settings.t(.pickAction)) { viewModel.setFlag(.picked, for: item.url) }
             Button(settings.t(.rejectAction)) { viewModel.setFlag(.rejected, for: item.url) }
@@ -615,10 +1072,40 @@ struct ContactSheetView: View {
                     } else {
                         ProgressView()
                     }
+
+                    // Brief tactile flag stamp overlay during Focus Culling auto-advance
+                    if let feedbackFlag = viewModel.focusCullingFeedbackFlag, feedbackFlag != .unflagged {
+                        VStack {
+                            Spacer()
+                            HStack {
+                                Spacer()
+                                HStack(spacing: 6) {
+                                    Image(systemName: feedbackFlag == .picked ? "flag.fill" : "xmark.circle.fill")
+                                        .font(.system(size: 13, weight: .bold))
+                                    Text(feedbackFlag == .picked ? settings.t(.filterPicked) : settings.t(.filterRejected))
+                                        .font(.system(size: 12, weight: .semibold))
+                                }
+                                .foregroundStyle(feedbackFlag == .picked ? DarkroomTheme.pickEmerald : DarkroomTheme.safelightCrimson)
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 6)
+                                .background(DarkroomTheme.obsidianBg.opacity(0.84), in: Capsule())
+                                .overlay(
+                                    Capsule().stroke(
+                                        (feedbackFlag == .picked ? DarkroomTheme.pickEmerald : DarkroomTheme.safelightCrimson).opacity(0.5),
+                                        lineWidth: 1
+                                    )
+                                )
+                                .padding(20)
+                            }
+                        }
+                        .transition(.opacity)
+                        .allowsHitTesting(false)
+                    }
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
 
+            if !viewModel.isFocusCullingMode {
             if let item = viewModel.selectedLibraryItem {
                 HStack(spacing: 10) {
                     Text("\(item.frameCode)  •  \(item.fileName)")
@@ -725,6 +1212,8 @@ struct ContactSheetView: View {
                         ) {
                             viewModel.openInDarkroom(item.url)
                         }
+                        .disabled(item.flag == .rejected)
+                        .opacity(item.flag == .rejected ? 0.35 : 1.0)
                     }
                 }
                 .padding(.horizontal, 16)
@@ -737,6 +1226,7 @@ struct ContactSheetView: View {
                 .frame(height: 1)
 
             FilmstripView(viewModel: viewModel, settings: settings)
+            }
         }
     }
 
@@ -778,8 +1268,17 @@ struct ContactSheetView: View {
     }
 
     private var bottomHintBar: some View {
-        HStack {
-            Text(settings.t(.cullingShortcutsHint))
+        let hintText: String = {
+            if viewModel.isCompareMode {
+                return settings.t(.compareModeHint)
+            } else if viewModel.isFocusCullingMode {
+                return settings.t(.focusCullingHint)
+            } else {
+                return settings.t(.cullingShortcutsHint)
+            }
+        }()
+        return HStack {
+            Text(hintText)
                 .font(.system(size: 10, design: .monospaced))
                 .foregroundStyle(DarkroomTheme.warmStone.opacity(0.8))
             Spacer()
@@ -798,6 +1297,7 @@ private struct LightTableLoupeView: View {
     let isLoupeActive: Bool
     let magnification: LoupeMagnification
     let isLightTableLit: Bool
+    var syncedNormalizedPoint: Binding<CGPoint?>? = nil
 
     @State private var hoverPoint: CGPoint?
 
@@ -817,6 +1317,15 @@ private struct LightTableLoupeView: View {
                 y: (containerSize.height - fittedSize.height) * 0.5
             )
             let imageRect = CGRect(origin: imageOrigin, size: fittedSize)
+            let activePoint: CGPoint? = {
+                if let synced = syncedNormalizedPoint?.wrappedValue {
+                    return CGPoint(
+                        x: imageOrigin.x + synced.x * fittedSize.width,
+                        y: imageOrigin.y + synced.y * fittedSize.height
+                    )
+                }
+                return hoverPoint
+            }()
 
             ZStack {
                 Image(nsImage: image)
@@ -833,10 +1342,10 @@ private struct LightTableLoupeView: View {
                     )
                     .opacity(isRejected ? 0.45 : 1.0)
 
-                if isLoupeActive, let pt = hoverPoint, imageRect.contains(pt) {
+                if isLoupeActive, let pt = activePoint, imageRect.insetBy(dx: -1, dy: -1).contains(pt) {
                     let mag = magnification.factor
-                    let relX = pt.x - imageOrigin.x
-                    let relY = pt.y - imageOrigin.y
+                    let relX = max(0, min(fittedSize.width, pt.x - imageOrigin.x))
+                    let relY = max(0, min(fittedSize.height, pt.y - imageOrigin.y))
                     let zoomedW = fittedSize.width * mag
                     let zoomedH = fittedSize.height * mag
                     let lensSize = loupeDiameter - 12
@@ -906,8 +1415,19 @@ private struct LightTableLoupeView: View {
                 switch phase {
                 case .active(let location):
                     hoverPoint = location
+                    if let binding = syncedNormalizedPoint {
+                        if imageRect.contains(location) && fittedSize.width > 1 && fittedSize.height > 1 {
+                            binding.wrappedValue = CGPoint(
+                                x: (location.x - imageOrigin.x) / fittedSize.width,
+                                y: (location.y - imageOrigin.y) / fittedSize.height
+                            )
+                        } else {
+                            binding.wrappedValue = nil
+                        }
+                    }
                 case .ended:
                     hoverPoint = nil
+                    syncedNormalizedPoint?.wrappedValue = nil
                 }
             }
         }

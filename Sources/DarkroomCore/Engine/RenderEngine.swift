@@ -90,10 +90,10 @@ public struct HistogramData: Sendable {
     public let highlightClipped: Bool
 
     public static let empty = HistogramData(
-        red: [Float](repeating: 0, count: 64),
-        green: [Float](repeating: 0, count: 64),
-        blue: [Float](repeating: 0, count: 64),
-        luma: [Float](repeating: 0, count: 64),
+        red: [Float](repeating: 0, count: 128),
+        green: [Float](repeating: 0, count: 128),
+        blue: [Float](repeating: 0, count: 128),
+        luma: [Float](repeating: 0, count: 128),
         shadowClipped: false,
         highlightClipped: false
     )
@@ -142,8 +142,8 @@ public final class RenderEngine: @unchecked Sendable {
     private var previewMistB: MTLTexture?
     private var previewHaloA: MTLTexture?
     private var previewHaloB: MTLTexture?
-    private let histogramBins: Int = 64
-    private let histogramBufferLength: Int = (64 * 4 + 2) * MemoryLayout<UInt32>.stride
+    private let histogramBins: Int = 128
+    private let histogramBufferLength: Int = (128 * 4 + 2) * MemoryLayout<UInt32>.stride
 
     public init() throws {
         guard let device = MTLCreateSystemDefaultDevice(),
@@ -555,8 +555,8 @@ public final class RenderEngine: @unchecked Sendable {
                 throw error
             }
 
-            let gridW: UInt32 = 160
-            let gridH: UInt32 = 120
+            let gridW: UInt32 = 240
+            let gridH: UInt32 = 160
             let bins = UInt32(histogramBins)
             var gridInfo = SIMD4<UInt32>(gridW, gridH, bins, 0)
 
@@ -660,6 +660,57 @@ public final class RenderEngine: @unchecked Sendable {
         return tex
     }
 
+    private static func normalizeHistogram(
+        rBins: [Int],
+        gBins: [Int],
+        bBins: [Int],
+        lBins: [Int],
+        shadowClipCount: Int,
+        hiClipCount: Int,
+        sampledTotal: Int
+    ) -> HistogramData {
+        let bins = lBins.count
+        let fullPeak = max(1, max(rBins.max() ?? 1, gBins.max() ?? 1, bBins.max() ?? 1, lBins.max() ?? 1))
+
+        // Exclude outer ~4.5% shadow/highlight clipping walls from vertical auto-scale so dark silhouettes
+        // or bright specular walls never squash midtones & highlights flat to the bottom axis.
+        // Fall back to fullPeak when <5% of pixels fall inside the interior (e.g. uniform test frames).
+        let edge = min(max(2, bins / 20), max(0, (bins - 4) / 2))
+        var denom = Float(fullPeak)
+        if bins > edge * 2 + 4 {
+            var interiorLumaSum = 0
+            var interiorCounts: [Int] = []
+            interiorCounts.reserveCapacity((bins - edge * 2) * 4)
+            for i in edge..<(bins - edge) {
+                interiorLumaSum += lBins[i]
+                interiorCounts.append(rBins[i])
+                interiorCounts.append(gBins[i])
+                interiorCounts.append(bBins[i])
+                interiorCounts.append(lBins[i])
+            }
+            if interiorLumaSum >= max(1, sampledTotal / 20), !interiorCounts.isEmpty {
+                interiorCounts.sort()
+                let intMax = interiorCounts.last ?? 1
+                let p98 = interiorCounts[Int(Double(interiorCounts.count - 1) * 0.98)]
+                let robustPeak = min(Float(intMax), Float(max(p98, 1)) * 2.2)
+                denom = max(1.0, min(Float(fullPeak), max(robustPeak, Float(intMax) * 0.35)))
+            }
+        }
+
+        func norm(_ arr: [Int]) -> [Float] {
+            arr.map { min(1.0, Float($0) / denom) }
+        }
+
+        return HistogramData(
+            red: norm(rBins),
+            green: norm(gBins),
+            blue: norm(bBins),
+            luma: norm(lBins),
+            shadowClipped: Float(shadowClipCount) / Float(max(1, sampledTotal)) > 0.015,
+            highlightClipped: Float(hiClipCount) / Float(max(1, sampledTotal)) > 0.015
+        )
+    }
+
     private static func parseHistogramBuffer(_ buffer: MTLBuffer, bins: Int, sampledTotal: Int) -> HistogramData {
         let ptr = buffer.contents().bindMemory(to: UInt32.self, capacity: bins * 4 + 2)
         var rBins = [Int](repeating: 0, count: bins)
@@ -676,15 +727,14 @@ public final class RenderEngine: @unchecked Sendable {
         let shadowClipCount = Int(ptr[bins * 4])
         let hiClipCount = Int(ptr[bins * 4 + 1])
 
-        let peak = max(1, max(rBins.max() ?? 1, gBins.max() ?? 1, bBins.max() ?? 1, lBins.max() ?? 1))
-        let denom = Float(peak)
-        return HistogramData(
-            red: rBins.map { Float($0) / denom },
-            green: gBins.map { Float($0) / denom },
-            blue: bBins.map { Float($0) / denom },
-            luma: lBins.map { Float($0) / denom },
-            shadowClipped: Float(shadowClipCount) / Float(max(1, sampledTotal)) > 0.015,
-            highlightClipped: Float(hiClipCount) / Float(max(1, sampledTotal)) > 0.015
+        return normalizeHistogram(
+            rBins: rBins,
+            gBins: gBins,
+            bBins: bBins,
+            lBins: lBins,
+            shadowClipCount: shadowClipCount,
+            hiClipCount: hiClipCount,
+            sampledTotal: sampledTotal
         )
     }
 
@@ -1191,7 +1241,7 @@ public final class RenderEngine: @unchecked Sendable {
 
     // MARK: - Real-Time Histogram
 
-    public func computeHistogram(from texture: MTLTexture, bins: Int = 64) -> HistogramData {
+    public func computeHistogram(from texture: MTLTexture, bins: Int = 128) -> HistogramData {
         guard texture.storageMode == .shared, texture.pixelFormat == .rgba16Float else {
             return .empty
         }
@@ -1213,8 +1263,8 @@ public final class RenderEngine: @unchecked Sendable {
         var bBins = [Int](repeating: 0, count: bins)
         var lBins = [Int](repeating: 0, count: bins)
 
-        // Stride to sample ~25,000 pixels for instant UI responsiveness
-        let pixelStride = max(1, totalPixels / 25000)
+        // Stride to sample ~40,000 pixels for smooth 128-bin curves with instant responsiveness
+        let pixelStride = max(1, totalPixels / 40000)
         let maxIdx = bins - 1
         var sampled = 0
         var shadowClipCount = 0
@@ -1237,15 +1287,14 @@ public final class RenderEngine: @unchecked Sendable {
             sampled += 1
         }
 
-        let peak = max(1, max(rBins.max() ?? 1, gBins.max() ?? 1, bBins.max() ?? 1, lBins.max() ?? 1))
-        let denom = Float(peak)
-        return HistogramData(
-            red: rBins.map { Float($0) / denom },
-            green: gBins.map { Float($0) / denom },
-            blue: bBins.map { Float($0) / denom },
-            luma: lBins.map { Float($0) / denom },
-            shadowClipped: Float(shadowClipCount) / Float(max(1, sampled)) > 0.015,
-            highlightClipped: Float(hiClipCount) / Float(max(1, sampled)) > 0.015
+        return Self.normalizeHistogram(
+            rBins: rBins,
+            gBins: gBins,
+            bBins: bBins,
+            lBins: lBins,
+            shadowClipCount: shadowClipCount,
+            hiClipCount: hiClipCount,
+            sampledTotal: sampled
         )
     }
 }

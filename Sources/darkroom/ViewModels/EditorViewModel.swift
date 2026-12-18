@@ -243,6 +243,18 @@ final class EditorViewModel: ObservableObject {
     @Published var gridColumnSize: CGFloat = 210
     @Published var isLoupeMode = true
 
+    // Focus Culling & Light Table Compare state
+    @Published var isFocusCullingMode: Bool = false
+    @Published var autoAdvanceOnFlag: Bool = true
+    @Published var isCullingSummaryVisible: Bool = false
+    @Published var focusCullingFeedbackFlag: PickFlag?
+    @Published var compareURLs: [URL] = []
+    @Published var compareFocusIndex: Int = 0
+    @Published var compareImages: [URL: NSImage] = [:]
+
+    var isCompareMode: Bool { !compareURLs.isEmpty }
+    var canUndoCull: Bool { !cullingUndoStack.isEmpty }
+
     // Active Rolls Workbench & Safe Reject Trash
     @Published var rolls: [FilmRoll] = []
     @Published var activeRollID: UUID?
@@ -266,6 +278,14 @@ final class EditorViewModel: ObservableObject {
     private let proxyCache = ProxyTextureCache(maxProxyCount: 10)
     private var thumbnailTask: Task<Void, Never>?
     private var loupePreviewTask: Task<Void, Never>?
+    private var loupePrefetchTask: Task<Void, Never>?
+    private var compareLoadTask: Task<Void, Never>?
+    private var autoAdvanceTask: Task<Void, Never>?
+    private var loupeImageCache: [URL: NSImage] = [:]
+    private var loupeImageLRU: [URL] = []
+    private var captureTimestamps: [URL: Date] = [:]
+    private var cullingUndoStack: [(url: URL, previousFlag: PickFlag)] = []
+    private var savedSidebarBeforeFocus: Bool = true
     private var developedLoupeTask: Task<Void, Never>?
     private var developedLoupeCache: [URL: (edits: EditParameters, image: NSImage)] = [:]
     private var proxyDecodeTask: Task<Void, Never>?
@@ -284,6 +304,21 @@ final class EditorViewModel: ObservableObject {
 
     var filteredItems: [FilmFrame] {
         libraryItems.filter { filter.matches($0) }
+    }
+
+    /// Frames visible in the Darkroom workspace: always excludes rejected photos.
+    /// If the Light Table filter happens to be `.rejected`, falls back to all non-rejected frames in the roll.
+    var darkroomItems: [FilmFrame] {
+        if filter.flagFilter == .rejected {
+            var base = filter
+            base.flagFilter = .all
+            return libraryItems.filter { base.matches($0) && $0.flag != .rejected }
+        }
+        return filteredItems.filter { $0.flag != .rejected }
+    }
+
+    func isRejected(_ url: URL) -> Bool {
+        libraryItems.first(where: { $0.url == url })?.flag == .rejected
     }
 
     var rejectedItems: [FilmFrame] {
@@ -459,7 +494,8 @@ final class EditorViewModel: ObservableObject {
         self.selectedItemURL = targetURL
         loadThumbnails(for: newItems)
 
-        if openFirstInDarkroom, let target = targetURL {
+        if openFirstInDarkroom,
+           let target = (targetURL.flatMap { !isRejected($0) ? $0 : nil }) ?? darkroomItems.first?.url {
             openInDarkroom(target)
         } else {
             workspaceMode = .contactSheet
@@ -683,8 +719,28 @@ final class EditorViewModel: ObservableObject {
         return CuratedFilmCatalog.stock(for: presetID)
     }
 
+    private func cacheLoupeImage(_ image: NSImage, for url: URL) {
+        loupeImageCache[url] = image
+        loupeImageLRU.removeAll { $0 == url }
+        loupeImageLRU.append(url)
+        while loupeImageLRU.count > 14 {
+            let evicted = loupeImageLRU.removeFirst()
+            loupeImageCache.removeValue(forKey: evicted)
+        }
+    }
+
     func loadLoupePreview(for url: URL) {
         loupePreviewTask?.cancel()
+
+        // Instant hit from 3200px LRU prefetch cache (zero spinner, zero flash during rapid culling)
+        if let cached = loupeImageCache[url] {
+            loupeImage = cached
+            loupeImageURL = url
+            prefetchLoupePreviews(around: url)
+            loadDevelopedLoupeIfNeeded(for: url)
+            return
+        }
+
         if loupeImageURL != url {
             loupeImage = nil
             loupeImageURL = nil
@@ -692,28 +748,343 @@ final class EditorViewModel: ObservableObject {
 
         let loader = rawLoader
         let needsCaptureDate = captureDates[url] == nil
+        let needsTimestamp = captureTimestamps[url] == nil
         loupePreviewTask = Task.detached(priority: .userInitiated) {
             // Brief debounce so holding arrow keys skips intermediate 3200px decodes
-            try? await Task.sleep(nanoseconds: 35_000_000)
+            try? await Task.sleep(nanoseconds: 20_000_000)
             if Task.isCancelled { return }
 
             let cgImg = loader.loadThumbnail(from: url, maxPixelSize: 3200)
             if Task.isCancelled { return }
             let captureDate = needsCaptureDate ? loader.loadCaptureDateString(from: url) : nil
+            let captureTS = needsTimestamp ? loader.loadCaptureTimestamp(from: url) : nil
             if Task.isCancelled { return }
 
             await MainActor.run {
                 if let captureDate {
                     self.captureDates[url] = captureDate
                 }
-                if self.selectedItemURL == url, let cgImg {
+                if let captureTS {
+                    self.captureTimestamps[url] = captureTS
+                }
+                if let cgImg {
                     let nsImg = NSImage(cgImage: cgImg, size: NSSize(width: cgImg.width, height: cgImg.height))
-                    self.loupeImage = nsImg
-                    self.loupeImageURL = url
+                    self.cacheLoupeImage(nsImg, for: url)
+                    if self.selectedItemURL == url {
+                        self.loupeImage = nsImg
+                        self.loupeImageURL = url
+                    }
+                }
+                if self.selectedItemURL == url {
+                    self.prefetchLoupePreviews(around: url)
                 }
             }
         }
         loadDevelopedLoupeIfNeeded(for: url)
+    }
+
+    private func prefetchLoupePreviews(around url: URL) {
+        loupePrefetchTask?.cancel()
+        let list = filteredItems
+        guard let idx = list.firstIndex(where: { $0.url == url }) else { return }
+
+        // Prioritize +1, +2, +3 ahead (forward culling flow) and -1 behind (quick undo/step-back)
+        let offsets = [1, 2, 3, -1]
+        var targets: [URL] = []
+        for off in offsets {
+            let i = idx + off
+            if i >= 0 && i < list.count {
+                let candidate = list[i].url
+                if loupeImageCache[candidate] == nil {
+                    targets.append(candidate)
+                }
+            }
+        }
+        guard !targets.isEmpty else { return }
+
+        let loader = rawLoader
+        let missingDates = Set(targets.filter { captureDates[$0] == nil })
+        let missingTS = Set(targets.filter { captureTimestamps[$0] == nil })
+
+        loupePrefetchTask = Task.detached(priority: .utility) {
+            for targetURL in targets {
+                if Task.isCancelled { return }
+                let cgImg = loader.loadThumbnail(from: targetURL, maxPixelSize: 3200)
+                if Task.isCancelled { return }
+                let dateStr = missingDates.contains(targetURL) ? loader.loadCaptureDateString(from: targetURL) : nil
+                let ts = missingTS.contains(targetURL) ? loader.loadCaptureTimestamp(from: targetURL) : nil
+                if Task.isCancelled { return }
+
+                await MainActor.run {
+                    if let dateStr { self.captureDates[targetURL] = dateStr }
+                    if let ts { self.captureTimestamps[targetURL] = ts }
+                    if let cgImg {
+                        let nsImg = NSImage(cgImage: cgImg, size: NSSize(width: cgImg.width, height: cgImg.height))
+                        self.cacheLoupeImage(nsImg, for: targetURL)
+                        if self.compareURLs.contains(targetURL) {
+                            self.compareImages[targetURL] = nsImg
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - Focus Culling & Light Table Compare
+
+    func enterFocusCulling() {
+        guard !libraryItems.isEmpty else { return }
+        savedSidebarBeforeFocus = showRollsSidebar
+        showRollsSidebar = false
+        isLoupeMode = true
+        isCullingSummaryVisible = false
+        exitCompareMode()
+        if selectedItemURL == nil, let first = filteredItems.first?.url {
+            selectedItemURL = first
+        }
+        if let url = selectedItemURL {
+            loadLoupePreview(for: url)
+        }
+        withAnimation(.easeInOut(duration: 0.2)) {
+            isFocusCullingMode = true
+        }
+        DarkroomFeedback.shared.play(.lightSwitch)
+    }
+
+    func exitFocusCulling() {
+        autoAdvanceTask?.cancel()
+        autoAdvanceTask = nil
+        exitCompareMode()
+        isCullingSummaryVisible = false
+        focusCullingFeedbackFlag = nil
+        withAnimation(.easeInOut(duration: 0.2)) {
+            isFocusCullingMode = false
+            showRollsSidebar = savedSidebarBeforeFocus
+        }
+        DarkroomFeedback.shared.play(.lightSwitch)
+    }
+
+    func cullCurrentPhoto(as flag: PickFlag) {
+        guard let target = selectedItemURL else { return }
+        let listBefore = filteredItems
+        let currentIdx = listBefore.firstIndex(where: { $0.url == target })
+        let previousFlag = libraryItems.first(where: { $0.url == target })?.flag ?? .unflagged
+
+        cullingUndoStack.append((url: target, previousFlag: previousFlag))
+        if cullingUndoStack.count > 40 {
+            cullingUndoStack.removeFirst()
+        }
+
+        setFlag(flag, for: target)
+
+        guard isFocusCullingMode && autoAdvanceOnFlag else { return }
+
+        autoAdvanceTask?.cancel()
+        focusCullingFeedbackFlag = flag
+
+        // Determine next photo cleanly even if current filter hides the newly flagged item
+        let nextURL: URL? = {
+            let listAfter = filteredItems
+            if let idxAfter = listAfter.firstIndex(where: { $0.url == target }) {
+                return (idxAfter + 1 < listAfter.count) ? listAfter[idxAfter + 1].url : nil
+            } else if let oldIdx = currentIdx, !listAfter.isEmpty {
+                return listAfter[min(oldIdx, listAfter.count - 1)].url
+            }
+            return nil
+        }()
+
+        autoAdvanceTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 145_000_000)
+            guard !Task.isCancelled else { return }
+            self.focusCullingFeedbackFlag = nil
+            if let next = nextURL {
+                DarkroomFeedback.shared.play(.filmAdvance)
+                self.selectItem(next)
+            } else {
+                withAnimation(.easeInOut(duration: 0.22)) {
+                    self.isCullingSummaryVisible = true
+                }
+                DarkroomFeedback.shared.play(.editionStamp)
+            }
+        }
+    }
+
+    func undoLastCull() {
+        guard let last = cullingUndoStack.popLast() else { return }
+        autoAdvanceTask?.cancel()
+        focusCullingFeedbackFlag = nil
+        isCullingSummaryVisible = false
+        setFlag(last.previousFlag, for: last.url)
+        if filteredItems.contains(where: { $0.url == last.url }) {
+            selectItem(last.url)
+        } else {
+            filter.flagFilter = .all
+            selectItem(last.url)
+        }
+    }
+
+    func toggleCompareMode() {
+        if isCompareMode {
+            exitCompareMode()
+            return
+        }
+        let list = filteredItems
+        guard list.count >= 2, let current = selectedItemURL,
+              let idx = list.firstIndex(where: { $0.url == current }) else {
+            return
+        }
+
+        // Detect burst group via EXIF timestamps (<= 8s interval between adjacent frames, up to 4 frames)
+        let loader = rawLoader
+        func timestamp(at i: Int) -> Date? {
+            let u = list[i].url
+            if let cached = captureTimestamps[u] { return cached }
+            if let loaded = loader.loadCaptureTimestamp(from: u) {
+                captureTimestamps[u] = loaded
+                return loaded
+            }
+            return nil
+        }
+
+        var groupIndices: [Int] = [idx]
+        if let centerTS = timestamp(at: idx) {
+            var lastTS = centerTS
+            var r = idx + 1
+            while r < list.count && groupIndices.count < 4 {
+                if let ts = timestamp(at: r), abs(ts.timeIntervalSince(lastTS)) <= 8.0 {
+                    groupIndices.append(r)
+                    lastTS = ts
+                    r += 1
+                } else {
+                    break
+                }
+            }
+            var firstTS = centerTS
+            var l = idx - 1
+            while l >= 0 && groupIndices.count < 4 {
+                if let ts = timestamp(at: l), abs(firstTS.timeIntervalSince(ts)) <= 8.0 {
+                    groupIndices.insert(l, at: 0)
+                    firstTS = ts
+                    l -= 1
+                } else {
+                    break
+                }
+            }
+        }
+
+        // Fallback when not a burst: pair current frame with its immediate neighbor
+        if groupIndices.count == 1 {
+            if idx + 1 < list.count {
+                groupIndices.append(idx + 1)
+            } else if idx - 1 >= 0 {
+                groupIndices.insert(idx - 1, at: 0)
+            }
+        }
+
+        let urls = groupIndices.map { list[$0].url }
+        compareURLs = urls
+        compareFocusIndex = urls.firstIndex(of: current) ?? 0
+        isCullingSummaryVisible = false
+        loadCompareImages(for: urls)
+        DarkroomFeedback.shared.play(.loupeClick)
+    }
+
+    func addNextToCompare() {
+        guard isCompareMode, compareURLs.count < 4, let lastURL = compareURLs.last else { return }
+        let list = filteredItems
+        guard let idx = list.firstIndex(where: { $0.url == lastURL }), idx + 1 < list.count else { return }
+        let nextURL = list[idx + 1].url
+        guard !compareURLs.contains(nextURL) else { return }
+        compareURLs.append(nextURL)
+        loadCompareImages(for: [nextURL])
+        DarkroomFeedback.shared.play(.filmAdvance)
+    }
+
+    func exitCompareMode() {
+        compareLoadTask?.cancel()
+        compareLoadTask = nil
+        guard !compareURLs.isEmpty else { return }
+        if compareFocusIndex < compareURLs.count {
+            let active = compareURLs[compareFocusIndex]
+            if selectedItemURL != active {
+                selectItem(active)
+            }
+        }
+        compareURLs = []
+        compareFocusIndex = 0
+    }
+
+    func eliminateFromCompare(at index: Int) {
+        guard index >= 0 && index < compareURLs.count else { return }
+        let removedURL = compareURLs[index]
+        let prevFlag = libraryItems.first(where: { $0.url == removedURL })?.flag ?? .unflagged
+        cullingUndoStack.append((url: removedURL, previousFlag: prevFlag))
+        setFlag(.rejected, for: removedURL)
+
+        withAnimation(.easeInOut(duration: 0.18)) {
+            compareURLs.remove(at: index)
+            if compareURLs.isEmpty {
+                compareFocusIndex = 0
+            } else {
+                compareFocusIndex = min(compareFocusIndex, compareURLs.count - 1)
+                selectedItemURL = compareURLs[compareFocusIndex]
+            }
+        }
+    }
+
+    func pickInCompare(at index: Int) {
+        guard index >= 0 && index < compareURLs.count else { return }
+        let targetURL = compareURLs[index]
+        let prevFlag = libraryItems.first(where: { $0.url == targetURL })?.flag ?? .unflagged
+        cullingUndoStack.append((url: targetURL, previousFlag: prevFlag))
+        setFlag(.picked, for: targetURL)
+        selectedItemURL = targetURL
+
+        // If this was the sole surviving winner in Focus Culling, advance smoothly to the next unviewed photo
+        if compareURLs.count == 1 && isFocusCullingMode && autoAdvanceOnFlag {
+            let list = filteredItems
+            let nextURL: URL? = {
+                guard let idx = list.firstIndex(where: { $0.url == targetURL }), idx + 1 < list.count else { return nil }
+                return list[idx + 1].url
+            }()
+            exitCompareMode()
+            if let next = nextURL {
+                selectItem(next)
+            } else {
+                isCullingSummaryVisible = true
+            }
+        }
+    }
+
+    private func loadCompareImages(for urls: [URL]) {
+        var missing: [URL] = []
+        for u in urls {
+            if let cached = loupeImageCache[u] {
+                compareImages[u] = cached
+            } else if let thumb = thumbnails[u], compareImages[u] == nil {
+                compareImages[u] = thumb
+                missing.append(u)
+            } else if compareImages[u] == nil {
+                missing.append(u)
+            }
+        }
+        guard !missing.isEmpty else { return }
+
+        let loader = rawLoader
+        compareLoadTask?.cancel()
+        compareLoadTask = Task.detached(priority: .userInitiated) {
+            for targetURL in missing {
+                if Task.isCancelled { return }
+                if let cgImg = loader.loadThumbnail(from: targetURL, maxPixelSize: 3200) {
+                    let size = NSSize(width: cgImg.width, height: cgImg.height)
+                    await MainActor.run {
+                        let nsImg = NSImage(cgImage: cgImg, size: size)
+                        self.cacheLoupeImage(nsImg, for: targetURL)
+                        self.compareImages[targetURL] = nsImg
+                    }
+                }
+            }
+        }
     }
 
     func loadDevelopedLoupeIfNeeded(for url: URL) {
@@ -842,8 +1213,28 @@ final class EditorViewModel: ObservableObject {
         }
     }
 
+    func handlePickShortcut() {
+        if workspaceMode == .contactSheet && isCompareMode {
+            pickInCompare(at: compareFocusIndex)
+        } else if workspaceMode == .contactSheet && isFocusCullingMode {
+            cullCurrentPhoto(as: .picked)
+        } else {
+            setFlag(.picked)
+        }
+    }
+
+    func handleRejectShortcut() {
+        if workspaceMode == .contactSheet && isCompareMode {
+            eliminateFromCompare(at: compareFocusIndex)
+        } else if workspaceMode == .contactSheet && isFocusCullingMode {
+            cullCurrentPhoto(as: .rejected)
+        } else {
+            setFlag(.rejected)
+        }
+    }
+
     func selectNextPhoto() {
-        let list = filteredItems
+        let list = (workspaceMode == .darkroom) ? darkroomItems : filteredItems
         guard !list.isEmpty else { return }
         guard let current = selectedItemURL,
               let idx = list.firstIndex(where: { $0.url == current }) else {
@@ -855,8 +1246,16 @@ final class EditorViewModel: ObservableObject {
             }
             return
         }
-        let nextIdx = min(list.count - 1, idx + 1)
-        let nextURL = list[nextIdx].url
+        if idx + 1 >= list.count {
+            if workspaceMode == .contactSheet && isFocusCullingMode && !isCompareMode {
+                withAnimation(.easeInOut(duration: 0.22)) {
+                    isCullingSummaryVisible = true
+                }
+                DarkroomFeedback.shared.play(.editionStamp)
+            }
+            return
+        }
+        let nextURL = list[idx + 1].url
         guard nextURL != current else { return }
         DarkroomFeedback.shared.play(.filmAdvance)
         if workspaceMode == .darkroom {
@@ -867,7 +1266,7 @@ final class EditorViewModel: ObservableObject {
     }
 
     func selectPreviousPhoto() {
-        let list = filteredItems
+        let list = (workspaceMode == .darkroom) ? darkroomItems : filteredItems
         guard !list.isEmpty else { return }
         guard let current = selectedItemURL,
               let idx = list.firstIndex(where: { $0.url == current }) else {
@@ -892,6 +1291,11 @@ final class EditorViewModel: ObservableObject {
 
     func setFlag(_ flag: PickFlag, for url: URL? = nil) {
         guard let target = url ?? selectedItemURL else { return }
+        let removingFromDarkroom = (workspaceMode == .darkroom && flag == .rejected)
+        let prevDarkroomIdx = removingFromDarkroom
+            ? darkroomItems.firstIndex(where: { $0.url == target })
+            : nil
+
         catalogStore.update(url: target, flag: flag)
         catalogStore.save()
         if let idx = libraryItems.firstIndex(where: { $0.url == target }) {
@@ -899,6 +1303,35 @@ final class EditorViewModel: ObservableObject {
         }
         updateStats(for: activeRollID, items: libraryItems)
         DarkroomFeedback.shared.play(.stampMark)
+
+        // Dynamically remove rejected frames from the Darkroom workspace & advance smoothly
+        if removingFromDarkroom && (target == currentActiveURL || target == selectedItemURL) {
+            let remaining = darkroomItems
+            if !remaining.isEmpty {
+                let nextIdx = min(prevDarkroomIdx ?? 0, remaining.count - 1)
+                navigationDirection = (prevDarkroomIdx ?? 0) < remaining.count ? 1 : -1
+                frameTransitionToken &+= 1
+                openInDarkroom(remaining[nextIdx].url)
+            } else {
+                flushPendingSaveIfNeeded()
+                proxyDecodeTask?.cancel()
+                loadingIndicatorTask?.cancel()
+                prefetchProxyTask?.cancel()
+                fullResDecodeTask?.cancel()
+                fullResRenderTask?.cancel()
+                currentActiveURL = nil
+                metadata = nil
+                proxyTexture = nil
+                outputTexture = nil
+                fullResTexture = nil
+                fullResOutputTexture = nil
+                histogram = nil
+                isLoading = false
+                isFullResReady = false
+                isUpgradingFullRes = false
+                workspaceMode = .contactSheet
+            }
+        }
     }
 
     func setRating(_ rating: Int, for url: URL? = nil) {
@@ -920,11 +1353,31 @@ final class EditorViewModel: ObservableObject {
         loadLoupePreview(for: url)
     }
 
+    func enterDarkroom() {
+        let items = darkroomItems
+        guard !items.isEmpty else { return }
+        let target: URL
+        if let selected = selectedItemURL, items.contains(where: { $0.url == selected }) {
+            target = selected
+        } else if let active = currentActiveURL, items.contains(where: { $0.url == active }) {
+            target = active
+        } else {
+            target = items[0].url
+        }
+        if metadata?.fileURL != target || proxyTexture == nil {
+            openInDarkroom(target)
+        } else {
+            selectedItemURL = target
+            workspaceMode = .darkroom
+        }
+    }
+
     func openInDarkroom(_ url: URL) {
+        guard !isRejected(url) else { return }
         loupePreviewTask?.cancel()
         developedLoupeTask?.cancel()
         if let oldURL = selectedItemURL, oldURL != url {
-            let list = filteredItems
+            let list = darkroomItems
             if let oldIdx = list.firstIndex(where: { $0.url == oldURL }),
                let newIdx = list.firstIndex(where: { $0.url == url }) {
                 navigationDirection = newIdx >= oldIdx ? 1 : -1
@@ -1077,7 +1530,7 @@ final class EditorViewModel: ObservableObject {
         guard let engine = renderEngine else { return }
         prefetchProxyTask?.cancel()
 
-        let list = filteredItems
+        let list = darkroomItems
         guard list.count > 1, let idx = list.firstIndex(where: { $0.url == url }) else { return }
 
         let primaryStep = navigationDirection >= 0 ? 1 : -1
@@ -1433,6 +1886,11 @@ final class EditorViewModel: ObservableObject {
         proxyCache.clear()
         developedLoupeCache.removeAll()
         developedLoupeImage = nil
+        loupeImageCache.removeAll()
+        loupeImageLRU.removeAll()
+        compareImages.removeAll()
+        cullingUndoStack.removeAll()
+        exitCompareMode()
         for i in libraryItems.indices {
             libraryItems[i].flag = .unflagged
             libraryItems[i].rating = 0
