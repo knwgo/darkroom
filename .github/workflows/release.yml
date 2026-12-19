@@ -61,8 +61,18 @@ jobs:
             exit 0
           fi
           git fetch --force origin +refs/heads/main:refs/remotes/origin/main --tags
-          git push "https://cnb:${CNB_TOKEN}@cnb.cool/kaynw/darkroom.git" refs/remotes/origin/main:refs/heads/main --force
-          git push "https://cnb:${CNB_TOKEN}@cnb.cool/kaynw/darkroom.git" "refs/tags/${TAG_NAME}" --force
+          push_cnb() {
+            for attempt in 1 2 3; do
+              if git push "https://cnb:${CNB_TOKEN}@cnb.cool/kaynw/darkroom.git" "$@" --force; then
+                return 0
+              fi
+              echo "CNB push failed (attempt ${attempt}/3), retrying in 3s..."
+              sleep 3
+            done
+            return 1
+          }
+          push_cnb refs/remotes/origin/main:refs/heads/main
+          push_cnb "refs/tags/${TAG_NAME}"
 
           gh release view "$TAG_NAME" --json body -q .body > release_notes.md || true
           python3 scripts/publish-cnb-release.py \
