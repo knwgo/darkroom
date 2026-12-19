@@ -5,9 +5,10 @@ import QuartzCore
 import DarkroomCore
 
 /// Real-time 60fps Metal view simulating physical darkroom chemical development in optical-density space.
-/// Supports 4 distinct physical film processes:
+/// Supports 5 distinct physical film processes:
 /// - B&W Silver Gelatin (blank fiber paper -> deepest blacks emerge first via H&D induction -> red safelight -> 5000K viewing lamp)
 /// - C-41 / RA-4 Color Negative (staggered C/M/Y dye couplers + metallic silver veil -> Bleach-Fix clearing -> 5000K lamp)
+/// - ECN-2 Cinema Negative (alkaline pre-bath dissolving matte carbon Remjet backing -> CD-3 cinema color dev -> Bleach-Fix -> 5000K lamp)
 /// - E-6 Slide Reversal (true inverted B&W negative first developer -> Reversal Flash -> positive dye emergence -> 5000K light table)
 /// - Instant Diffusion (roller-spread teal-grey opacifier paste -> staggered cyan-first dye diffusion -> haze clearing)
 struct DevelopingTrayMetalView: NSViewRepresentable {
@@ -156,6 +157,7 @@ struct DevelopingTrayMetalView: NSViewRepresentable {
             case .bwNegative: processCode = 2
             case .slide: processCode = 3
             case .instant: processCode = 4
+            case .cinemaNegative: processCode = 5
             }
 
             var uniforms = TrayUniforms(
@@ -187,7 +189,7 @@ struct DevelopingTrayMetalView: NSViewRepresentable {
         struct TrayUniforms {
             float elapsed;
             float duration;
-            int processCode;   // 1 = C-41/RA-4, 2 = B&W Silver, 3 = E-6 Slide, 4 = Instant
+            int processCode;   // 1 = C-41/RA-4, 2 = B&W Silver, 3 = E-6 Slide, 4 = Instant, 5 = ECN-2 Cinema
             int isCompleted;
             float2 viewSize;
             float2 imageSize;
@@ -306,6 +308,8 @@ struct DevelopingTrayMetalView: NSViewRepresentable {
                 lampOn = (u.isCompleted != 0) ? 1.0 : safeSmooth(30.0, 32.8, t);
             } else if (u.processCode == 1) {
                 lampOn = (u.isCompleted != 0) ? 1.0 : safeSmooth(34.0, 36.8, t);
+            } else if (u.processCode == 5) {
+                lampOn = (u.isCompleted != 0) ? 1.0 : safeSmooth(37.0, 39.8, t);
             } else if (u.processCode == 3) {
                 lampOn = (u.isCompleted != 0) ? 1.0 : safeSmooth(34.0, 36.8, t);
             } else {
@@ -412,6 +416,21 @@ struct DevelopingTrayMetalView: NSViewRepresentable {
                                 + float3(0.08, 0.078, 0.074) * rimHighlight * (1.0 - in.uv.y * 0.35)
                                 + float3(0.03, 0.029, 0.027) * trayRibs;
                 trayBg = mix(darkBasin, litBasin, lampOn) + fineTrayGrain;
+            } else if (u.processCode == 5) {
+                // ECN-2 Cinema Lab: Cool graphite-teal alkaline pre-bath -> warm amber CD-3 cinema tank -> 5000K inspection surface
+                float cd3Shift = (u.isCompleted != 0) ? 1.0 : safeSmooth(9.5, 13.5, t);
+                float3 preBathGlow = float3(0.018, 0.032, 0.040) * radial;
+                float3 devGlow = float3(0.056, 0.022, 0.008) * radial;
+                float3 darkBasin = obsidianBase + mix(preBathGlow, devGlow, cd3Shift);
+                float3 rimTint = mix(float3(0.028, 0.040, 0.046), float3(0.048, 0.025, 0.013), cd3Shift);
+                darkBasin = darkBasin * innerWallShade
+                          + rimTint * rimHighlight * (1.0 - in.uv.y * 0.40)
+                          + mix(float3(0.012, 0.018, 0.022), float3(0.024, 0.011, 0.006), cd3Shift) * trayRibs;
+
+                float3 litBasin = lit5000KSurface * mix(0.88, 1.0, innerWallShade)
+                                + float3(0.08, 0.078, 0.074) * rimHighlight * (1.0 - in.uv.y * 0.35)
+                                + float3(0.03, 0.029, 0.027) * trayRibs;
+                trayBg = mix(darkBasin, litBasin, lampOn) + fineTrayGrain;
             } else if (u.processCode == 3) {
                 // E-6: Sleek obsidian glass table -> luminous 5000K frosted light table
                 float3 darkTable = (obsidianBase + float3(0.038, 0.016, 0.008) * radial) * innerWallShade
@@ -447,16 +466,23 @@ struct DevelopingTrayMetalView: NSViewRepresentable {
                 float paperRefl = dot(purePaper, float3(0.25, 0.65, 0.10));
                 float3 safePaper = float3(paperRefl * 0.52, paperRefl * 0.052, paperRefl * 0.022);
                 carrierLinear = mix(safePaper, purePaper + bevelHighlight, lampOn);
-            } else if (u.processCode == 1) {
-                // C-41: Exact same paper & amber bath math as unexposed image area -> ZERO premature inner box!
+            } else if (u.processCode == 1 || u.processCode == 5) {
+                // C-41 / ECN-2 frameless print sheet
                 float3 purePaper = float3(0.91, 0.87, 0.81) + paperFiber;
                 float3 amberPaper = float3(
                     purePaper.r * 0.72 + purePaper.g * 0.14,
                     purePaper.g * 0.36 + purePaper.r * 0.08,
                     purePaper.b * 0.12
                 );
-                float bleachPeek = (u.isCompleted != 0) ? 0.0 : safeSmooth(22.0, 33.5, t) * 0.28;
+                float bleachPeek = (u.isCompleted != 0)
+                    ? 0.0
+                    : ((u.processCode == 5) ? safeSmooth(25.0, 36.5, t) * 0.28 : safeSmooth(22.0, 33.5, t) * 0.28);
                 float3 bathPaper = mix(amberPaper, purePaper * float3(0.94, 0.86, 0.74), bleachPeek);
+                if (u.processCode == 5 && u.isCompleted == 0) {
+                    // Match matte carbon Remjet edge during pre-bath so zero amber hairline peeks around black carbon
+                    float remjetRim = 1.0 - safeSmooth(5.5, 10.8, t);
+                    bathPaper = mix(bathPaper, float3(0.016, 0.019, 0.023), remjetRim);
+                }
                 float3 finalPaper = float3(0.935, 0.915, 0.885) + paperFiber + bevelHighlight;
                 carrierLinear = mix(bathPaper, finalPaper, lampOn);
             } else if (u.processCode == 3) {
@@ -593,6 +619,103 @@ struct DevelopingTrayMetalView: NSViewRepresentable {
                     wave += exp(-diag * diag * 24.0) * env * 0.055;
                 }
                 bathView += float3(0.95, 0.48, 0.16) * wave * (1.0 - lampOn);
+
+                resultLinear = mix(bathView, truePrint, lampOn);
+
+            } else if (u.processCode == 5) {
+                // =================================================================
+                // 2b. ECN-2 CINEMA NEGATIVE (45.0s)
+                // Phase 1 (0..11s): Alkaline Pre-Bath dissolves matte carbon Remjet backing in swirling ink plumes
+                // Phase 2 (11..24.5s): CD-3 Cinema Color Developer staggered optical-density emergence
+                // Phase 3 (24.5..37s): Bleach-Fix clears metallic silver veil so cinema tones bloom
+                // Phase 4 (37..45s): 5000K Cinema Inspection Lamp turns on
+                // =================================================================
+                float blurPx = 12.5 * (1.0 - safeSmooth(11.0, 33.0, t));
+                float3 targetLin = sampleBlurredLinear(photoTex, linSamp, photoUV, blurPx, invImg);
+                float3 clampedRGB = clamp(targetLin, 0.003, 1.0);
+                float3 dCMY = -log10(clampedRGB);
+                float dMean = dot(dCMY, float3(0.30, 0.55, 0.15));
+
+                // CD-3 color development begins after alkaline pre-bath clears Remjet (~11s)
+                float flowOffset = (chemFlow - 0.5) * 4.2;
+                float baseInd = 11.2 + 8.6 * exp(-dMean * 1.08) + flowOffset;
+                // Subtle cyan-first stagger characteristic of cinema emulsion layers
+                float3 dt = max(float3(0.0), float3(t - baseInd, t - (baseInd + 0.50), t - (baseInd + 1.05)));
+                float3 dyeGrowth = 1.0 - exp(-0.072 * dt);
+                float fixLock = safeSmooth(28.0, 36.8, t);
+                float3 dCur = dCMY * mix(dyeGrowth, float3(1.0), fixLock);
+
+                // Unbleached metallic silver veil builds during CD-3 dev, then clears visibly during Bleach-Fix (24.5..36.8s)
+                float silverBuild = safeSmooth(11.5, 24.0, t);
+                float bleachFront = safeSmooth(24.5 + (chemFlow - 0.5) * 4.0, 36.6 + (chemFlow - 0.5) * 4.0, t);
+                float residualSilver = silverBuild * (1.0 - bleachFront);
+
+                float3 paperBase = float3(0.90, 0.86, 0.80) + finePaper;
+                float3 dyeTrans = pow(float3(10.0), -dCur);
+                float3 colorDev = paperBase * dyeTrans;
+
+                float devLuma = dot(colorDev, float3(0.2126, 0.7152, 0.0722));
+                // Cinema CD-3 metallic veil carries a faint slate-silver depth before bleach-fix clears
+                float3 silverVeiled = mix(colorDev, float3(devLuma * 0.68, devLuma * 0.66, devLuma * 0.62), residualSilver * 0.70);
+                silverVeiled *= mix(0.83, 1.0, 1.0 - residualSilver * 0.55);
+
+                float exactBlend = safeSmooth(36.2, 40.2, t);
+                float3 truePrint = mix(silverVeiled, targetLin, exactBlend);
+
+                // Amber darkroom bath view opening subtly during Bleach-Fix
+                float bleachPeek = safeSmooth(25.0, 36.5, t) * 0.28;
+                float3 amberLit = float3(
+                    truePrint.r * 0.70 + truePrint.g * 0.14,
+                    truePrint.g * 0.36 + truePrint.r * 0.08,
+                    truePrint.b * 0.13
+                );
+                float3 cd3View = mix(amberLit, truePrint * float3(0.94, 0.87, 0.76), bleachPeek);
+
+                // Phase 1: Matte Carbon-Black Remjet Backing Dissolution (0..11.2s)
+                // Domain-warped alkaline bath plumes peel carbon soot diagonally off the cinema strip
+                float2 warpUV = photoUV * float2(imgAspect, 1.0) * 3.1 + float2(u.seed * 1.13, u.seed * 0.47);
+                float2 swirl = float2(
+                    fbm3(warpUV + float2(t * 0.065, -t * 0.035)),
+                    fbm3(warpUV + float2(-t * 0.042, t * 0.058) + float2(5.2, 1.9))
+                );
+                float carbonField = fbm3(warpUV * 1.35 + (swirl - 0.5) * 1.65);
+                float sootMicro = (vnoise(photoUV * 340.0 + u.seed * 2.1) - 0.5) * 0.008;
+                // Gentle diagonal wash sweep across the frame + swirling fluid breakup
+                float diagBias = (photoUV.x * 0.52 + (1.0 - photoUV.y) * 0.32) * 0.24;
+                float washProgress = safeSmooth(1.4, 10.8, t);
+                float dissolveThreshold = mix(-0.18, 1.22, washProgress);
+                float remjetDensity = safeSmooth(dissolveThreshold - 0.24, dissolveThreshold + 0.18, carbonField * 0.78 + diagBias);
+                // Keep 100% solid carbon sheet right at immersion (t < 1.2s), fully washed clean by t = 11.4s
+                remjetDensity = mix(1.0, remjetDensity, safeSmooth(0.8, 2.2, t)) * (1.0 - safeSmooth(10.6, 11.6, t));
+
+                // Wispy suspended black-ink slurry halo right along the dissolving frontier
+                float inkMist = sin(remjetDensity * 3.14159265) * (1.0 - safeSmooth(10.2, 11.8, t)) * 0.52;
+                float3 carbonMatte = float3(0.014, 0.016, 0.019) + sootMicro;
+                // Subtle cool-alkaline surface sheen on wet carbon backing
+                carbonMatte += float3(0.010, 0.017, 0.022) * (0.4 + 0.6 * swirl.x);
+
+                // Alkaline bath liquid wave reflections during pre-bath + CD-3 agitation waves later
+                float preWave = 0.0;
+                for (int w = 0; w < 2; w++) {
+                    float wt0 = 1.6 + float(w) * 4.4;
+                    float wp = safeSmooth(wt0, wt0 + 4.8, t);
+                    float env = sin(wp * 3.14159265);
+                    float diag = (photoUV.x * 0.78 + photoUV.y * 0.44) - (wp * 1.50 - 0.25);
+                    preWave += exp(-diag * diag * 22.0) * env * 0.045;
+                }
+                float devWave = 0.0;
+                for (int w = 0; w < 3; w++) {
+                    float wt0 = 11.5 + float(w) * 8.2;
+                    float wp = safeSmooth(wt0, wt0 + 6.0, t);
+                    float env = sin(wp * 3.14159265);
+                    float diag = (photoUV.x * 0.80 + photoUV.y * 0.48) - (wp * 1.55 - 0.25);
+                    devWave += exp(-diag * diag * 24.0) * env * 0.052;
+                }
+
+                float3 bathView = mix(cd3View, carbonMatte, clamp(remjetDensity, 0.0, 1.0));
+                bathView = mix(bathView, float3(0.028, 0.032, 0.034), inkMist);
+                bathView += float3(0.32, 0.54, 0.62) * preWave * (1.0 - safeSmooth(10.0, 12.0, t));
+                bathView += float3(0.95, 0.48, 0.16) * devWave * (1.0 - lampOn);
 
                 resultLinear = mix(bathView, truePrint, lampOn);
 

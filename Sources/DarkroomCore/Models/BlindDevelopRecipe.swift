@@ -31,6 +31,12 @@ public struct BlindDevelopRecipe: Sendable {
     public let scratchCount: Int      // 0 = none, else 1...3
     public let scratchIntensity: Float // 0.34...0.84 (peak snag pressure; intermittent average is much lower)
     public let scratchHorizontal: Bool
+    public let isCinemaGateScratch: Bool
+
+    // 6. ECN-2 Cinema Film Edge Remjet Carbon Residue (rare, cinemaNegative only)
+    public let remjetStrength: Float  // 0 = none, else 0.22...0.48 (ultra-restrained outer-edge carbon slurry)
+    public let remjetEdge: Int        // 0=left, 1=right, 2=top, 3=bottom
+    public let remjetSpan: Float      // 0.22...0.52 localized fraction along the chosen edge
 
     public init(
         editionNumber: Int,
@@ -51,7 +57,11 @@ public struct BlindDevelopRecipe: Sendable {
         unevenAngle: Float = 0,
         scratchCount: Int = 0,
         scratchIntensity: Float = 0,
-        scratchHorizontal: Bool = false
+        scratchHorizontal: Bool = false,
+        isCinemaGateScratch: Bool = false,
+        remjetStrength: Float = 0,
+        remjetEdge: Int = 2,
+        remjetSpan: Float = 0.32
     ) {
         self.editionNumber = editionNumber
         self.seed = seed
@@ -72,6 +82,10 @@ public struct BlindDevelopRecipe: Sendable {
         self.scratchCount = scratchCount
         self.scratchIntensity = scratchIntensity
         self.scratchHorizontal = scratchHorizontal
+        self.isCinemaGateScratch = isCinemaGateScratch
+        self.remjetStrength = remjetStrength
+        self.remjetEdge = remjetEdge
+        self.remjetSpan = remjetSpan
     }
 
     public var isCleanBath: Bool {
@@ -79,7 +93,8 @@ public struct BlindDevelopRecipe: Sendable {
         dustCount == 0 &&
         fiberCount == 0 &&
         unevenStrength <= 0.001 &&
-        scratchCount == 0
+        scratchCount == 0 &&
+        remjetStrength <= 0.001
     }
 
     public var formattedEdition: String {
@@ -122,7 +137,15 @@ public struct BlindDevelopRecipe: Sendable {
         }
 
         if scratchCount > 0 {
-            parts.append(isChinese ? "物理微划痕" : "physical micro-scratch")
+            if isCinemaGateScratch {
+                parts.append(isChinese ? "电影片门过片划痕" : "cinema gate scratch")
+            } else {
+                parts.append(isChinese ? "物理微划痕" : "physical micro-scratch")
+            }
+        }
+
+        if remjetStrength > 0.001 {
+            parts.append(isChinese ? "边缘碳粉残迹" : "edge remjet residue")
         }
 
         return parts.joined(separator: " · ")
@@ -163,7 +186,11 @@ public struct BlindDevelopRecipe: Sendable {
         }
 
         if scratchCount > 0 {
-            items.append("Transport Scratch (\(scratchCount))")
+            items.append(isCinemaGateScratch ? "Cinema Gate Scratch (\(scratchCount))" : "Transport Scratch (\(scratchCount))")
+        }
+
+        if remjetStrength > 0.001 {
+            items.append("Edge Remjet Residue")
         }
 
         return items.joined(separator: ", ")
@@ -211,7 +238,8 @@ public struct BlindDevelopRecipe: Sendable {
         editionNumber: Int,
         seed: UInt32 = UInt32.random(in: 1...UInt32.max),
         developedAt: Date = Date(),
-        roll: LightLeakRollContext? = nil
+        roll: LightLeakRollContext? = nil,
+        process: FilmProcess = .colorNegative
     ) -> BlindDevelopRecipe {
         var state = UInt64(seed) &* 0x9E3779B97F4A7C15 &+ 0xBF58476D1CE4E5B9
 
@@ -258,11 +286,20 @@ public struct BlindDevelopRecipe: Sendable {
         let unevenFreq = nextFloat(1.4, 3.8)
         let unevenAngle = nextFloat(0, Float.pi * 2.0)
 
-        // 5. Physical Transport & Handling Micro-Scratches (orthogonal, p = 0.18)
-        let hasScratch = nextFloat() < 0.18
+        // 5. Physical Transport & Handling Micro-Scratches (orthogonal, p = 0.18; slightly higher 0.22 gate bias on ECN-2)
+        let isCinema = (process == .cinemaNegative)
+        let hasScratch = nextFloat() < (isCinema ? 0.22 : 0.18)
         let scratchCount = hasScratch ? (1 + Int(pow(nextFloat(), 1.5) * 2.4)) : 0
-        let scratchIntensity = hasScratch ? nextFloat(0.36, 0.82) : 0
-        let scratchHorizontal = nextFloat() < 0.72
+        let scratchIntensity = hasScratch ? nextFloat(isCinema ? 0.30 : 0.36, isCinema ? 0.72 : 0.82) : 0
+        let scratchHorizontal = nextFloat() < (isCinema ? 0.88 : 0.72)
+
+        // 6. ECN-2 Cinema Edge Remjet Carbon Residue (rare, ultra-restrained: p = 0.14 on cinemaNegative only)
+        let hasRemjet = isCinema && (nextFloat() < 0.14)
+        let remjetStrength: Float = hasRemjet ? nextFloat(0.24, 0.48) : 0
+        // Prefer long sprocket-adjacent edges (top/bottom = 2/3, 75%) vs short edges (left/right = 0/1, 25%)
+        let edgeRoll = nextFloat()
+        let remjetEdge: Int = (edgeRoll < 0.38) ? 2 : ((edgeRoll < 0.75) ? 3 : ((edgeRoll < 0.88) ? 0 : 1))
+        let remjetSpan: Float = hasRemjet ? nextFloat(0.24, 0.50) : 0.32
 
         return BlindDevelopRecipe(
             editionNumber: editionNumber,
@@ -283,7 +320,11 @@ public struct BlindDevelopRecipe: Sendable {
             unevenAngle: unevenAngle,
             scratchCount: scratchCount,
             scratchIntensity: scratchIntensity,
-            scratchHorizontal: scratchHorizontal
+            scratchHorizontal: scratchHorizontal,
+            isCinemaGateScratch: isCinema && hasScratch,
+            remjetStrength: remjetStrength,
+            remjetEdge: remjetEdge,
+            remjetSpan: remjetSpan
         )
     }
 }

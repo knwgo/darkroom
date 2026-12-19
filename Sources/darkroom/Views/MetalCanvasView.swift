@@ -20,6 +20,7 @@ final class InteractiveMTKView: MTKView {
     private var lastDragPoint: NSPoint?
     private var trackingArea: NSTrackingArea?
     private var scrollAccum: CGFloat = 0
+    private var magnifyAccum: CGFloat = 0
 
     override var acceptsFirstResponder: Bool { true }
 
@@ -75,27 +76,62 @@ final class InteractiveMTKView: MTKView {
 
     override func magnify(with event: NSEvent) {
         guard isInteractive else { return }
+        if isLoupeActive {
+            if event.phase == .began {
+                magnifyAccum = 0
+            }
+            magnifyAccum += event.magnification
+            let threshold: CGFloat = 0.14
+            if magnifyAccum >= threshold {
+                magnifyAccum = 0
+                onLoupeMagnificationStep?(true)
+            } else if magnifyAccum <= -threshold {
+                magnifyAccum = 0
+                onLoupeMagnificationStep?(false)
+            }
+            if event.phase == .ended || event.phase == .cancelled {
+                magnifyAccum = 0
+            }
+            return
+        }
         onMagnify?(1.0 + event.magnification)
     }
 
     override func scrollWheel(with event: NSEvent) {
         guard isInteractive else { return }
+        if isLoupeActive {
+            if !event.hasPreciseScrollingDeltas {
+                let delta = event.scrollingDeltaY
+                if delta > 0.1 {
+                    onLoupeMagnificationStep?(true)
+                } else if delta < -0.1 {
+                    onLoupeMagnificationStep?(false)
+                }
+            } else {
+                guard event.momentumPhase.isEmpty else { return }
+                if event.phase == .began || event.phase == .ended || event.phase == .cancelled {
+                    scrollAccum = 0
+                }
+                if abs(event.scrollingDeltaY) >= abs(event.scrollingDeltaX) {
+                    scrollAccum += event.scrollingDeltaY
+                    let threshold: CGFloat = 18.0
+                    if scrollAccum >= threshold {
+                        scrollAccum = 0
+                        onLoupeMagnificationStep?(true)
+                    } else if scrollAccum <= -threshold {
+                        scrollAccum = 0
+                        onLoupeMagnificationStep?(false)
+                    }
+                }
+            }
+            return
+        }
         let mods = event.modifierFlags
         if mods.contains(.command) || mods.contains(.option) {
             let delta = event.scrollingDeltaY
             if abs(delta) > 0.01 {
                 let factor = 1.0 + (delta * 0.015)
                 onScrollZoom?(max(0.5, min(1.5, factor)))
-            }
-        } else if isLoupeActive && currentZoomScale <= 1.01 {
-            scrollAccum += event.scrollingDeltaY
-            let threshold: CGFloat = 14.0
-            if scrollAccum >= threshold {
-                scrollAccum = 0
-                onLoupeMagnificationStep?(true)
-            } else if scrollAccum <= -threshold {
-                scrollAccum = 0
-                onLoupeMagnificationStep?(false)
             }
         } else if currentZoomScale > 1.01 {
             onPanDelta?(CGSize(width: event.scrollingDeltaX, height: event.scrollingDeltaY))

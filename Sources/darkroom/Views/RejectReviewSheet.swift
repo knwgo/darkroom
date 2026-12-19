@@ -117,7 +117,7 @@ struct RejectReviewSheet: View {
         VStack(spacing: 6) {
             ZStack(alignment: .topTrailing) {
                 Group {
-                    if let thumb = viewModel.thumbnails[item.url] {
+                    if let thumb = viewModel.displayThumbnail(for: item.url) {
                         Image(nsImage: thumb)
                             .resizable()
                             .aspectRatio(contentMode: .fill)

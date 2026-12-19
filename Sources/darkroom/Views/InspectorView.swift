@@ -34,6 +34,7 @@ struct InspectorView: View {
     @ObservedObject var settings: AppSettings
 
     @State private var activeStage: DarkroomStage = .emulsion
+    @State private var showAspectRatioPopover = false
 
     var body: some View {
         VStack(spacing: 0) {
@@ -526,27 +527,23 @@ struct InspectorView: View {
                         .font(.system(size: 11.5, weight: .medium))
                         .foregroundStyle(DarkroomTheme.warmStone)
                     Spacer()
-                    Menu {
-                        ForEach(CropAspectRatio.allCases) { r in
-                            Button {
-                                viewModel.applyAspectRatio(r)
-                            } label: {
-                                if viewModel.params.geometry.aspectRatio == r {
-                                    Label(formatLabel(r), systemImage: "checkmark")
-                                } else {
-                                    Text(formatLabel(r))
-                                }
-                            }
-                        }
+                    Button {
+                        showAspectRatioPopover.toggle()
                     } label: {
                         DarkroomMenuLabel(
                             title: formatLabel(viewModel.params.geometry.aspectRatio),
                             isActive: viewModel.params.geometry.aspectRatio != .original
                         )
                     }
-                    .menuStyle(.borderlessButton)
-                    .menuIndicator(.hidden)
-                    .fixedSize()
+                    .buttonStyle(.plain)
+                    .popover(isPresented: $showAspectRatioPopover, arrowEdge: .bottom) {
+                        AspectRatioPopoverView(
+                            viewModel: viewModel,
+                            settings: settings,
+                            formatLabel: formatLabel,
+                            onDismiss: { showAspectRatioPopover = false }
+                        )
+                    }
                 }
 
                 HStack(spacing: 8) {
@@ -557,8 +554,13 @@ struct InspectorView: View {
                         isActive: viewModel.isCropping,
                         compact: true
                     ) {
-                        viewModel.isCropping.toggle()
+                        if viewModel.isCropping {
+                            viewModel.commitCrop()
+                        } else {
+                            viewModel.isCropping = true
+                        }
                     }
+                    .help(viewModel.isCropping ? settings.t(.doneCropHint) : settings.t(.cropFrame))
 
                     Spacer()
 
@@ -582,7 +584,8 @@ struct InspectorView: View {
         case "darkroomNeutral100": return settings.t(.stockTagNeutral)
         case "darkroomPrint200": return settings.t(.stockTagPrint)
         case "darkroomSlide50": return settings.t(.stockTagSlide)
-        default: return nil
+        default:
+            return stock.process == .cinemaNegative ? "CINE" : nil
         }
     }
 
@@ -605,6 +608,362 @@ struct InspectorView: View {
         case .ratio1x1: return settings.t(.aspect1x1)
         case .ratio4x5: return settings.t(.aspect4x5)
         case .ratio16x9: return settings.t(.aspect16x9)
+        case .custom(let custom): return custom.displayLabel
+        }
+    }
+}
+
+// MARK: - Aspect Ratio Popover (Built-in + Add/Delete Custom Ratios)
+
+private struct AspectRatioPopoverView: View {
+    @ObservedObject var viewModel: EditorViewModel
+    @ObservedObject var settings: AppSettings
+    let formatLabel: (CropAspectRatio) -> String
+    let onDismiss: () -> Void
+
+    @State private var isAddingCustom = false
+    @State private var widthText = ""
+    @State private var heightText = ""
+    @State private var errorMessage: String?
+    @State private var isHoveringAddRow = false
+    @FocusState private var focusedField: AddField?
+
+    private enum AddField: Hashable {
+        case width
+        case height
+    }
+
+    private let modeRatios: [CropAspectRatio] = [.original, .free]
+    private let standardRatios: [CropAspectRatio] = [.ratio3x2, .ratio4x3, .ratio1x1, .ratio16x9, .ratio4x5]
+
+    private var canAttemptSubmit: Bool {
+        !widthText.trimmingCharacters(in: .whitespaces).isEmpty
+            && !heightText.trimmingCharacters(in: .whitespaces).isEmpty
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            ForEach(modeRatios) { ratio in
+                AspectRatioOptionRow(
+                    title: formatLabel(ratio),
+                    isSelected: viewModel.params.geometry.aspectRatio == ratio,
+                    isMonospaced: false,
+                    onSelect: {
+                        viewModel.applyAspectRatio(ratio)
+                        DarkroomFeedback.shared.play(.loupeClick)
+                        onDismiss()
+                    }
+                )
+            }
+
+            popoverDivider
+
+            ForEach(standardRatios) { ratio in
+                AspectRatioOptionRow(
+                    title: formatLabel(ratio),
+                    isSelected: viewModel.params.geometry.aspectRatio == ratio,
+                    isMonospaced: false,
+                    onSelect: {
+                        viewModel.applyAspectRatio(ratio)
+                        DarkroomFeedback.shared.play(.loupeClick)
+                        onDismiss()
+                    }
+                )
+            }
+
+            if !settings.customAspectRatios.isEmpty {
+                popoverDivider
+
+                Text(settings.t(.customAspectSection))
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(DarkroomTheme.warmStone.opacity(0.75))
+                    .padding(.horizontal, 8)
+                    .padding(.top, 2)
+                    .padding(.bottom, 2)
+
+                if settings.customAspectRatios.count > 6 {
+                    ScrollView {
+                        customRatiosList
+                    }
+                    .frame(maxHeight: 168)
+                } else {
+                    customRatiosList
+                }
+            }
+
+            popoverDivider
+
+            if isAddingCustom {
+                addCustomForm
+            } else {
+                Button {
+                    withAnimation(.easeOut(duration: 0.14)) {
+                        isAddingCustom = true
+                        errorMessage = nil
+                    }
+                    DispatchQueue.main.async {
+                        focusedField = .width
+                    }
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "plus")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(DarkroomTheme.safelightAmber)
+                        Text(settings.t(.addCustomAspect))
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(isHoveringAddRow ? DarkroomTheme.paperIvory : DarkroomTheme.paperIvory.opacity(0.88))
+                        Spacer()
+                    }
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 6)
+                    .background(
+                        isHoveringAddRow ? DarkroomTheme.hoverFill : Color.clear,
+                        in: RoundedRectangle(cornerRadius: 6)
+                    )
+                    .contentShape(RoundedRectangle(cornerRadius: 6))
+                }
+                .buttonStyle(.plain)
+                .onHover { hovering in
+                    withAnimation(.easeOut(duration: 0.10)) {
+                        isHoveringAddRow = hovering
+                    }
+                }
+            }
+        }
+        .padding(8)
+        .frame(width: 232)
+        .background(DarkroomTheme.panelBg)
+        .preferredColorScheme(.dark)
+    }
+
+    private var customRatiosList: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            ForEach(settings.customAspectRatios) { custom in
+                let ratio = CropAspectRatio.custom(custom)
+                AspectRatioOptionRow(
+                    title: custom.displayLabel,
+                    isSelected: viewModel.params.geometry.aspectRatio == ratio,
+                    isMonospaced: true,
+                    deleteHelp: settings.t(.deleteCustomAspectHelp),
+                    onSelect: {
+                        viewModel.applyAspectRatio(ratio)
+                        DarkroomFeedback.shared.play(.loupeClick)
+                        onDismiss()
+                    },
+                    onDelete: {
+                        withAnimation(.easeOut(duration: 0.15)) {
+                            settings.removeCustomAspectRatio(custom)
+                        }
+                        DarkroomFeedback.shared.play(.loupeClick)
+                    }
+                )
+            }
+        }
+    }
+
+    private var addCustomForm: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 5) {
+                ratioNumberField(
+                    placeholder: settings.t(.aspectWidthPlaceholder),
+                    text: $widthText,
+                    field: .width
+                )
+                .onSubmit {
+                    if heightText.trimmingCharacters(in: .whitespaces).isEmpty {
+                        focusedField = .height
+                    } else {
+                        submitCustomRatio()
+                    }
+                }
+                .onChange(of: widthText) { _, newValue in
+                    errorMessage = nil
+                    splitCombinedInputIfNeeded(newValue)
+                }
+
+                Text(":")
+                    .font(.system(size: 12, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(DarkroomTheme.warmStone)
+
+                ratioNumberField(
+                    placeholder: settings.t(.aspectHeightPlaceholder),
+                    text: $heightText,
+                    field: .height
+                )
+                .onSubmit {
+                    submitCustomRatio()
+                }
+                .onChange(of: heightText) { _, _ in
+                    errorMessage = nil
+                }
+
+                DarkroomPillButton(
+                    settings.t(.addAction),
+                    style: .prominent,
+                    isDisabled: !canAttemptSubmit,
+                    compact: true
+                ) {
+                    submitCustomRatio()
+                }
+            }
+
+            if let errorMessage {
+                Text(errorMessage)
+                    .font(.system(size: 10, weight: .medium))
+                    .foregroundStyle(DarkroomTheme.safelightCrimson)
+                    .padding(.horizontal, 2)
+            }
+        }
+        .padding(.horizontal, 4)
+        .padding(.vertical, 4)
+    }
+
+    private func ratioNumberField(placeholder: String, text: Binding<String>, field: AddField) -> some View {
+        let isFocused = focusedField == field
+        return TextField(placeholder, text: text)
+            .textFieldStyle(.plain)
+            .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+            .multilineTextAlignment(.center)
+            .foregroundStyle(DarkroomTheme.paperIvory)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 5)
+            .frame(maxWidth: .infinity)
+            .background(DarkroomTheme.recessBg, in: RoundedRectangle(cornerRadius: 6))
+            .overlay(
+                RoundedRectangle(cornerRadius: 6)
+                    .stroke(
+                        isFocused ? DarkroomTheme.safelightAmber.opacity(0.55) : DarkroomTheme.subtleBorder,
+                        lineWidth: 0.75
+                    )
+            )
+            .focused($focusedField, equals: field)
+    }
+
+    private var popoverDivider: some View {
+        Rectangle()
+            .fill(DarkroomTheme.hairline)
+            .frame(height: 1)
+            .padding(.vertical, 4)
+    }
+
+    private func parsePositiveNumber(_ raw: String) -> Double? {
+        let normalized = raw
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .replacingOccurrences(of: "。", with: ".")
+            .replacingOccurrences(of: ",", with: ".")
+        return Double(normalized)
+    }
+
+    private func splitCombinedInputIfNeeded(_ input: String) {
+        let separators = CharacterSet(charactersIn: ":：/xX×")
+        let parts = input.components(separatedBy: separators)
+        guard parts.count == 2 else { return }
+        let left = parts[0].trimmingCharacters(in: .whitespaces)
+        let right = parts[1].trimmingCharacters(in: .whitespaces)
+        guard !left.isEmpty else { return }
+        widthText = left
+        if !right.isEmpty {
+            heightText = right
+        }
+        focusedField = .height
+    }
+
+    private func submitCustomRatio() {
+        guard let w = parsePositiveNumber(widthText),
+              let h = parsePositiveNumber(heightText) else {
+            errorMessage = settings.t(.customAspectInvalid)
+            return
+        }
+        switch settings.addCustomAspectRatio(width: w, height: h) {
+        case .added(let custom):
+            widthText = ""
+            heightText = ""
+            errorMessage = nil
+            isAddingCustom = false
+            viewModel.applyAspectRatio(.custom(custom))
+            DarkroomFeedback.shared.play(.loupeClick)
+            onDismiss()
+        case .invalidInput:
+            errorMessage = settings.t(.customAspectInvalid)
+        case .outOfRange:
+            errorMessage = settings.t(.customAspectOutOfRange)
+        case .alreadyExists:
+            errorMessage = settings.t(.customAspectDuplicate)
+        }
+    }
+}
+
+private struct AspectRatioOptionRow: View {
+    let title: String
+    let isSelected: Bool
+    let isMonospaced: Bool
+    var deleteHelp: String = ""
+    let onSelect: () -> Void
+    var onDelete: (() -> Void)? = nil
+
+    @State private var isRowHovered = false
+    @State private var isDeleteHovered = false
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Button(action: onSelect) {
+                HStack(spacing: 6) {
+                    Text(title)
+                        .font(.system(size: 11.5, weight: isSelected ? .semibold : .medium, design: isMonospaced ? .monospaced : .default))
+                        .foregroundStyle(isSelected ? DarkroomTheme.safelightAmber : DarkroomTheme.paperIvory.opacity(0.92))
+                        .lineLimit(1)
+
+                    Spacer(minLength: 4)
+
+                    if isSelected {
+                        Image(systemName: "checkmark")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(DarkroomTheme.safelightAmber)
+                    }
+                }
+                .padding(.leading, 8)
+                .padding(.trailing, onDelete == nil ? 8 : 4)
+                .padding(.vertical, 5.5)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+
+            if let onDelete {
+                Button(action: onDelete) {
+                    Image(systemName: "xmark")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(
+                            isDeleteHovered
+                                ? DarkroomTheme.safelightCrimson
+                                : DarkroomTheme.warmStone.opacity(isRowHovered ? 0.85 : 0.42)
+                        )
+                        .frame(width: 20, height: 20)
+                        .background(
+                            isDeleteHovered ? DarkroomTheme.safelightCrimson.opacity(0.16) : Color.clear,
+                            in: RoundedRectangle(cornerRadius: 5)
+                        )
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(deleteHelp)
+                .padding(.trailing, 4)
+                .onHover { hovering in
+                    withAnimation(.easeOut(duration: 0.10)) {
+                        isDeleteHovered = hovering
+                    }
+                }
+            }
+        }
+        .background(
+            isSelected
+                ? DarkroomTheme.safelightAmber.opacity(isRowHovered ? 0.16 : 0.11)
+                : (isRowHovered ? DarkroomTheme.hoverFill : Color.clear),
+            in: RoundedRectangle(cornerRadius: 6)
+        )
+        .onHover { hovering in
+            withAnimation(.easeOut(duration: 0.10)) {
+                isRowHovered = hovering
+            }
         }
     }
 }

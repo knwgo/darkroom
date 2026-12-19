@@ -22,14 +22,17 @@ enum L10n {
         case opticsSection, clarity, sharpness, blackMist, vignette, filmFade, colorBalanceSection
         case colorBalanceModeCMY, colorBalanceModeTempTint, filterC, filterM, filterY
         case toneCurves, curveHint, splitToning, shadowTint, highlightTint, hue, balance
-        case rotateCCW, rotateCW, straighten, filmFormat, cropFrame, doneCrop
+        case rotateCCW, rotateCW, straighten, filmFormat, cropFrame, doneCrop, doneCropHint
+        case customAspectSection, addCustomAspect, addAction, aspectWidthPlaceholder, aspectHeightPlaceholder
+        case customAspectInvalid, customAspectOutOfRange, customAspectDuplicate, deleteCustomAspectHelp
         case printOrderTitle, resolution, outputDimensions, colorSpace, jpegQuality
         case preserveEXIF, stripGPS, cancel, exportAction, exportingProgress, done
         case oneOfOneToggle, oneOfOneSubtitle, bathDeveloping, bathStop, bathFixing, bathReady, showInFinder, editionStamp, abortPrint
         case enableDevelopingTrayAnimationLabel
-        case processBadgeBW, processBadgeC41, processBadgeE6, processBadgeInstant
+        case processBadgeBW, processBadgeC41, processBadgeECN2, processBadgeE6, processBadgeInstant
         case bwPhase1, bwPhase2, bwPhase3, bwPhase4
         case c41Phase1, c41Phase2, c41Phase3, c41Phase4
+        case ecn2Phase1, ecn2Phase2, ecn2Phase3, ecn2Phase4
         case e6Phase1, e6Phase2, e6Phase3, e6Phase4
         case instantPhase1, instantPhase2, instantPhase3, instantPhase4
         case grainPhysicsSection, physicsNPS, physicsCrowded, physicsMTF, physicsPush
@@ -219,6 +222,16 @@ enum L10n {
         .filmFormat: ("画幅比例", "Aspect Ratio"),
         .cropFrame: ("裁剪画面", "Crop"),
         .doneCrop: ("完成裁剪", "Done"),
+        .doneCropHint: ("按回车完成裁剪 · Esc 取消", "Press Return to apply crop · Esc to cancel"),
+        .customAspectSection: ("自定义比例", "Custom"),
+        .addCustomAspect: ("添加自定义比例", "Add Custom Ratio"),
+        .addAction: ("添加", "Add"),
+        .aspectWidthPlaceholder: ("宽", "W"),
+        .aspectHeightPlaceholder: ("高", "H"),
+        .customAspectInvalid: ("请输入有效的正数宽高", "Enter valid positive numbers"),
+        .customAspectOutOfRange: ("比例需在 1:10 至 10:1 之间", "Ratio must be between 1:10 and 10:1"),
+        .customAspectDuplicate: ("该画幅比例已存在", "This aspect ratio already exists"),
+        .deleteCustomAspectHelp: ("删除此自定义比例", "Remove custom ratio"),
         .aspectOriginal: ("原图比例", "Original"),
         .aspectFree: ("自由裁剪", "Free"),
         .aspect3x2: ("3:2 · 经典胶片", "3:2 · 35mm"),
@@ -253,6 +266,7 @@ enum L10n {
         .enableDevelopingTrayAnimationLabel: ("暗房显影盘浮现动效", "Developing Tray Reveal Animation"),
         .processBadgeBW: ("B&W · 银盐放相", "B&W · SILVER GELATIN"),
         .processBadgeC41: ("C-41 · 彩色暗房", "C-41 · RA-4 COLOR"),
+        .processBadgeECN2: ("ECN-2 · 电影暗房", "ECN-2 · CINEMA LAB"),
         .processBadgeE6: ("E-6 · 反转冲印", "E-6 · REVERSAL"),
         .processBadgeInstant: ("INSTANT · 乳剂显影", "INSTANT · DIFFUSION"),
         .bwPhase1: ("浸入银盐显影液...", "Immersing in Silver Developer..."),
@@ -263,6 +277,10 @@ enum L10n {
         .c41Phase2: ("三层乳剂发色 · 染料偶合中...", "Coupler Dye Development..."),
         .c41Phase3: ("漂白除银与定影（Bleach-Fix）...", "Bleach-Fix Clearing Silver..."),
         .c41Phase4: ("水洗稳定 · 5000K 审片灯亮起", "Stabilized · 5000K Viewing Light"),
+        .ecn2Phase1: ("ECN-2 碱性预浴 · 溶解防光晕碳层（Remjet）...", "ECN-2 Pre-Bath · Dissolving Remjet Backing..."),
+        .ecn2Phase2: ("CD-3 电影显影 · 三层染料偶合中...", "CD-3 Cinema Developer · Coupler Dyes..."),
+        .ecn2Phase3: ("停显与漂白定影（Bleach-Fix）...", "Stop Bath & Bleach-Fix Clearing..."),
+        .ecn2Phase4: ("水洗稳定 · 5000K 电影审片灯亮起", "Stabilized · 5000K Cinema Light On"),
         .e6Phase1: ("E-6 首次显影（黑白负像）...", "E-6 First Developer (B&W)..."),
         .e6Phase2: ("化学反转曝光（Reversal）...", "Chemical Reversal Exposure..."),
         .e6Phase3: ("E-6 彩色显影与漂白定影...", "Color Developer & Bleach-Fix..."),

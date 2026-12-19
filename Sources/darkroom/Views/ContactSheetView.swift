@@ -452,6 +452,10 @@ struct ContactSheetView: View {
         return ZStack {
             lightTableSurface
 
+            LoupeZoomGestureOverlay(isActive: viewModel.isOpticalLoupeActive) { up in
+                viewModel.stepLoupeMagnification(up: up)
+            }
+
             GeometryReader { geo in
                 let rows = urls.count <= 2 ? 1 : 2
                 let cellHeight = max(200, (geo.size.height - 36 - CGFloat(rows - 1) * 14) / CGFloat(rows))
@@ -772,7 +776,7 @@ struct ContactSheetView: View {
     private func filmStripCell(_ item: FilmFrame) -> some View {
         let isSelected = viewModel.selectedItemURL == item.url
         let isHovered = hoveredItemURL == item.url
-        let thumb = viewModel.thumbnails[item.url]
+        let thumb = viewModel.displayThumbnail(for: item.url)
 
         return VStack(alignment: .leading, spacing: 4) {
             // Top film rebate: amber frame code + badges
@@ -891,7 +895,7 @@ struct ContactSheetView: View {
     private func contactSheetCard(_ item: FilmFrame) -> some View {
         let isSelected = viewModel.selectedItemURL == item.url
         let isHovered = hoveredItemURL == item.url
-        let thumb = viewModel.thumbnails[item.url]
+        let thumb = viewModel.displayThumbnail(for: item.url)
 
         return VStack(alignment: .leading, spacing: 7) {
             // 35mm Slide Mount Header
@@ -1041,12 +1045,17 @@ struct ContactSheetView: View {
             ZStack {
                 lightTableSurface
 
+                LoupeZoomGestureOverlay(isActive: viewModel.isOpticalLoupeActive) { up in
+                    viewModel.stepLoupeMagnification(up: up)
+                }
+
                 if let item = viewModel.selectedLibraryItem {
                     let devImg = (viewModel.isLightTableShowDeveloped && viewModel.developedLoupeImageURL == item.url)
                         ? viewModel.developedLoupeImage
                         : nil
                     let hiImg = (viewModel.loupeImageURL == item.url) ? viewModel.loupeImage : nil
-                    let displayImg = devImg ?? hiImg ?? viewModel.thumbnails[item.url]
+                    let devFallback = viewModel.isLightTableShowDeveloped ? viewModel.developedThumbnails[item.url] : nil
+                    let displayImg = devImg ?? hiImg ?? devFallback ?? viewModel.thumbnails[item.url]
                     if viewModel.isLightTableLit {
                         let appliedStock = viewModel.isLightTableShowDeveloped ? viewModel.appliedFilmStock(for: item.url) : nil
                         SingleSlideLightTableView(
@@ -1439,6 +1448,145 @@ private struct LightTableLoupeView: View {
         }
         let scale = min(container.width / imgSize.width, container.height / imgSize.height)
         return CGSize(width: imgSize.width * scale, height: imgSize.height * scale)
+    }
+}
+
+/// Transparent pass-through overlay that captures trackpad pinch (`magnify`) and mouse wheel / vertical
+/// trackpad scroll events over the Light Table canvas to step Optical Loupe magnification without
+/// blocking SwiftUI hover tracking, clicks, or bottom filmstrip scrolling.
+private struct LoupeZoomGestureOverlay: NSViewRepresentable {
+    let isActive: Bool
+    let onStep: (Bool) -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(isActive: isActive, onStep: onStep)
+    }
+
+    func makeNSView(context: Context) -> PassThroughNSView {
+        let view = PassThroughNSView()
+        context.coordinator.hostView = view
+        context.coordinator.update(isActive: isActive, onStep: onStep)
+        return view
+    }
+
+    func updateNSView(_ nsView: PassThroughNSView, context: Context) {
+        context.coordinator.hostView = nsView
+        context.coordinator.update(isActive: isActive, onStep: onStep)
+    }
+
+    static func dismantleNSView(_ nsView: PassThroughNSView, coordinator: Coordinator) {
+        coordinator.teardown()
+    }
+
+    final class PassThroughNSView: NSView {
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    }
+
+    @MainActor
+    final class Coordinator {
+        weak var hostView: NSView?
+        var isActive: Bool
+        var onStep: (Bool) -> Void
+        private var monitor: Any?
+        private var magnifyAccum: CGFloat = 0
+        private var scrollAccum: CGFloat = 0
+
+        init(isActive: Bool, onStep: @escaping (Bool) -> Void) {
+            self.isActive = isActive
+            self.onStep = onStep
+        }
+
+        func update(isActive: Bool, onStep: @escaping (Bool) -> Void) {
+            self.isActive = isActive
+            self.onStep = onStep
+            if isActive {
+                installIfNeeded()
+            } else {
+                teardown()
+            }
+        }
+
+        private func installIfNeeded() {
+            guard monitor == nil else { return }
+            monitor = NSEvent.addLocalMonitorForEvents(matching: [.magnify, .scrollWheel]) { [weak self] event in
+                guard let self, self.isActive,
+                      let view = self.hostView,
+                      let win = view.window,
+                      event.window === win else {
+                    return event
+                }
+                let pt = view.convert(event.locationInWindow, from: nil)
+                guard view.bounds.contains(pt) else { return event }
+
+                switch event.type {
+                case .magnify:
+                    if event.phase == .began {
+                        self.magnifyAccum = 0
+                    }
+                    self.magnifyAccum += event.magnification
+                    let threshold: CGFloat = 0.14
+                    if self.magnifyAccum >= threshold {
+                        self.magnifyAccum = 0
+                        self.onStep(true)
+                    } else if self.magnifyAccum <= -threshold {
+                        self.magnifyAccum = 0
+                        self.onStep(false)
+                    }
+                    if event.phase == .ended || event.phase == .cancelled {
+                        self.magnifyAccum = 0
+                    }
+                    return nil
+
+                case .scrollWheel:
+                    if !event.hasPreciseScrollingDeltas {
+                        let delta = event.scrollingDeltaY
+                        if delta > 0.1 {
+                            self.onStep(true)
+                            return nil
+                        } else if delta < -0.1 {
+                            self.onStep(false)
+                            return nil
+                        }
+                    } else {
+                        guard event.momentumPhase.isEmpty else { return nil }
+                        if event.phase == .began || event.phase == .ended || event.phase == .cancelled {
+                            self.scrollAccum = 0
+                        }
+                        if abs(event.scrollingDeltaY) >= abs(event.scrollingDeltaX) {
+                            self.scrollAccum += event.scrollingDeltaY
+                            let threshold: CGFloat = 18.0
+                            if self.scrollAccum >= threshold {
+                                self.scrollAccum = 0
+                                self.onStep(true)
+                            } else if self.scrollAccum <= -threshold {
+                                self.scrollAccum = 0
+                                self.onStep(false)
+                            }
+                            return nil
+                        }
+                    }
+                    return event
+
+                default:
+                    return event
+                }
+            }
+        }
+
+        func teardown() {
+            if let monitor {
+                NSEvent.removeMonitor(monitor)
+                self.monitor = nil
+            }
+            magnifyAccum = 0
+            scrollAccum = 0
+        }
+
+        deinit {
+            if let monitor {
+                NSEvent.removeMonitor(monitor)
+            }
+        }
     }
 }
 

@@ -19,7 +19,7 @@ public enum ShaderSource {
         float4 grainPhysics; // multiLayerNPS, crowdedEmulsions, emulsionMTF, exposureCoupling
         float4 optics0;     // fade, vignette, inlineGrain (0/1), leakKnee
         float4 optics1;     // sharpness, hasLeak (0/1), leakMargin, leakSeed
-        float4 film0;       // processCode (0=none, 1=colorNeg, 2=bwNeg, 3=slide, 4=instant), grainSeed, storeHDRAlpha (0/1), stockExposureEV
+        float4 film0;       // processCode (0=none, 1=colorNeg, 2=bwNeg, 3=slide, 4=instant, 5=cinemaNeg/ECN-2), grainSeed, storeHDRAlpha (0/1), stockExposureEV
     };
 
     struct DisplayUniforms {
@@ -35,13 +35,13 @@ public enum ShaderSource {
 
     struct BlindUniforms {
         float4 meta;       // seedFloat, outW, outH, isBW
-        float4 leak0;      // leakIntensity, 0, 0, 0
+        float4 leak0;      // leakIntensity, remjetStrength, remjetEdge (0..3), remjetSpan
         float4 leak1;      // 0, 0, dustScale, dustOpacity
         float4 leakColor;  // 0, 0, 0, unevenStrength
         float4 leakColor2; // 0, 0, 0, dustBrightRatio
         float4 uneven0;    // unevenStyle, unevenFreq, unevenAngle, fiberLengthScale
         float4 misc;       // dustCount, fiberCount, fiberOpacity, scratchCount
-        float4 scratch0;   // scratchIntensity, scratchHorizontal, processCode (0..4), 0
+        float4 scratch0;   // scratchIntensity, scratchHorizontal, processCode (0..5), isCinemaGateScratch (0/1)
     };
 
     struct LightLeakSourceGPU {
@@ -749,7 +749,7 @@ public enum ShaderSource {
         float targetQ = 1.45f;
         float targetW = 5.5f;
         float targetCap = 0.86f;
-        if (filmProcess == 1) {
+        if (filmProcess == 1 || filmProcess == 5) {
             targetP = 1.28f;
             targetQ = 1.40f;
             targetW = 6.4f;
@@ -780,7 +780,7 @@ public enum ShaderSource {
 
         // Gentle dye-layer highlight desaturation only for genuine >1.8 HDR overexposure on color film stocks
         if (preFilmicMax > 1.8f && u.lutMin.w > 0.5f && u.lutMin.w < 1.5f) {
-            float desatMax = (filmProcess == 1) ? 0.22f : 0.12f;
+            float desatMax = (filmProcess == 1 || filmProcess == 5) ? 0.22f : 0.12f;
             float hiDesat = smoothstep(1.8f, 5.5f, preFilmicMax) * desatMax * shoulderBlend;
             float rolledLuma = dot(rgb, float3(0.2126f, 0.7152f, 0.0722f));
             rgb = mix(rgb, float3(rolledLuma), hiDesat);
@@ -1648,9 +1648,10 @@ public enum ShaderSource {
         float pxSize = 1.0f / shortEdge;
         float seed = b.meta.x;
         bool isBW = b.meta.w > 0.5f;
-        int filmProcess = int(round(b.scratch0.z)); // 0=default/neg, 1=colorNeg, 2=bwNeg, 3=slide, 4=instant
+        int filmProcess = int(round(b.scratch0.z)); // 0=default/neg, 1=colorNeg, 2=bwNeg, 3=slide, 4=instant, 5=cinemaNeg/ECN-2
         bool isSlide = (filmProcess == 3);
         bool isInstant = (filmProcess == 4);
+        bool isCinema = (filmProcess == 5) || (b.scratch0.w > 0.5f);
 
         // 1. Multi-Variant Uneven Development
         float unevenStrength = b.leakColor.w;
@@ -1882,9 +1883,15 @@ public enum ShaderSource {
 
             float morphRoll = scratchRand(sSeed, 1u);
             // Instant / peel-apart film has no 35mm transport rail -> handling slips & surface scuffs only
-            int morph = isInstant
-                ? ((morphRoll < 0.55f) ? 1 : 2)
-                : ((morphRoll < 0.38f) ? 0 : ((morphRoll < 0.78f) ? 1 : 2));
+            // Cinema ECN-2 motion-picture film runs through precision metal gates & rollers -> favors transport gate tracks (68%)
+            int morph;
+            if (isInstant) {
+                morph = (morphRoll < 0.55f) ? 1 : 2;
+            } else if (isCinema) {
+                morph = (morphRoll < 0.68f) ? 0 : ((morphRoll < 0.88f) ? 1 : 2);
+            } else {
+                morph = (morphRoll < 0.38f) ? 0 : ((morphRoll < 0.78f) ? 1 : 2);
+            }
 
             float2 pStart;
             float2 dirVec;
@@ -1902,28 +1909,50 @@ public enum ShaderSource {
             int pressureMode; // 0=skip-catch chatter, 1=dig-in & flick, 2=mid-wipe swell, 3=double-snag
 
             if (morph == 0) {
-                // Morphology 0: Intermittent 35mm Film-Transport Grit Track (manual lever wind cadence)
+                // Morphology 0: Intermittent 35mm Film-Transport Grit Track (or precision cinema metal gate rail track)
                 bool alongX = preferTransportAxis ? (w >= h) : (w < h);
                 float baseAng = alongX ? 0.0f : 1.5707963f;
-                // Guide-rail clearance drift (±0.4°..2.4°) so it never aligns with a digital pixel row/column
+                // Guide-rail clearance drift (tighter precision gate alignment on cinema ECN-2 than manual 35mm lever)
                 float driftSign = (scratchRand(sSeed, 17u) < 0.5f) ? -1.0f : 1.0f;
-                float drift = driftSign * mix(0.007f, 0.042f, scratchRand(sSeed, 2u));
+                float drift = driftSign * (isCinema
+                    ? mix(0.0026f, 0.013f, scratchRand(sSeed, 2u))
+                    : mix(0.007f, 0.042f, scratchRand(sSeed, 2u)));
                 float ang = baseAng + drift;
                 dirVec = float2(cos(ang), sin(ang));
 
                 float axisSpan = alongX ? scaleVec.x : scaleVec.y;
                 float crossSpan = alongX ? scaleVec.y : scaleVec.x;
-                len = axisSpan * mix(0.30f, 0.94f, scratchRand(sSeed, 3u));
+                len = axisSpan * (isCinema
+                    ? mix(0.42f, 0.98f, scratchRand(sSeed, 3u))
+                    : mix(0.30f, 0.94f, scratchRand(sSeed, 3u)));
                 float startAlong = mix(-0.03f * axisSpan, max(0.02f, axisSpan - len + 0.03f * axisSpan), scratchRand(sSeed, 4u));
-                float crossPos = crossSpan * mix(0.08f, 0.92f, scratchRand(sSeed, 5u));
+                float crossRoll = scratchRand(sSeed, 5u);
+                float crossFrac;
+                if (isCinema && scratchRand(sSeed, 24u) < 0.70f) {
+                    // Cinema gate pressure plate / roller flange contact favors outer rail zones (leaving frame center clean)
+                    crossFrac = (crossRoll < 0.5f)
+                        ? mix(0.035f, 0.22f, crossRoll * 2.0f)
+                        : mix(0.78f, 0.965f, (crossRoll - 0.5f) * 2.0f);
+                } else {
+                    crossFrac = mix(0.08f, 0.92f, crossRoll);
+                }
+                float crossPos = crossSpan * crossFrac;
                 pStart = alongX ? float2(startAlong, crossPos) : float2(crossPos, startAlong);
 
-                arcBend = len * mix(-0.014f, 0.014f, scratchRand(sSeed, 6u));
-                sInflect = len * mix(-0.007f, 0.007f, scratchRand(sSeed, 7u));
-                // Lateral micro-jog when trapped grit hits a snag and pivots inside the cassette felt
-                snagJog = mix(-0.0022f, 0.0022f, scratchRand(sSeed, 18u));
-                tremorAmp = 0.0016f;
-                baseWidth = mix(0.00036f, 0.00070f, scratchRand(sSeed, 8u));
+                arcBend = len * (isCinema
+                    ? mix(-0.0045f, 0.0045f, scratchRand(sSeed, 6u))
+                    : mix(-0.014f, 0.014f, scratchRand(sSeed, 6u)));
+                sInflect = len * (isCinema
+                    ? mix(-0.0025f, 0.0025f, scratchRand(sSeed, 7u))
+                    : mix(-0.007f, 0.007f, scratchRand(sSeed, 7u)));
+                // Lateral micro-jog when trapped grit hits a snag and pivots inside the gate/cassette felt
+                snagJog = isCinema
+                    ? mix(-0.0009f, 0.0009f, scratchRand(sSeed, 18u))
+                    : mix(-0.0022f, 0.0022f, scratchRand(sSeed, 18u));
+                tremorAmp = isCinema ? 0.00075f : 0.0016f;
+                baseWidth = isCinema
+                    ? mix(0.00024f, 0.00048f, scratchRand(sSeed, 8u))
+                    : mix(0.00036f, 0.00070f, scratchRand(sSeed, 8u));
                 float strandRoll0 = scratchRand(sSeed, 9u);
                 strandCount = (strandRoll0 < 0.46f) ? 2 : ((strandRoll0 < 0.64f) ? 3 : 1);
                 pressureMode = 0;
@@ -2190,6 +2219,123 @@ public enum ShaderSource {
                         rgb *= darkTint;
                         float3 rimTint = isBW ? float3(0.93f) : float3(0.95f, 0.92f, 0.87f);
                         rgb += (1.0f - clamp(rgb, 0.0f, 1.0f)) * rimTint * (shadowLip * (isInstant ? 0.14f : 0.22f));
+                    }
+                }
+            }
+        }
+
+        // 6. ECN-2 Cinema Film Edge Remjet Carbon Residue (rare, ultra-restrained outer-border wash wake)
+        //    Physical optics: unwashed carbon backing slurry on the rear of an ECN-2 negative partially blocks
+        //    scanner/enlarger light -> after negative inversion, appears strictly along one outer margin as
+        //    delicate directional pale-ash / warm-chalk wipe streaks + scattered microscopic carbon specks.
+        float remjetStrength = b.leak0.y;
+        if (remjetStrength > 1e-4f) {
+            uint rSeed = pcg32(uint(max(seed, 1.0f)) * 2246822519u + 3266489917u);
+            int rEdge = int(round(b.leak0.z)) & 3; // 0=left, 1=right, 2=top, 3=bottom
+            float rSpan = clamp(b.leak0.w, 0.18f, 0.58f);
+
+            // Remap onto canonical (alongEdge in [0..edgeLen], inwardDist >= 0 in short-edge units)
+            float alongCoord;
+            float alongLen;
+            float inwardDist;
+            if (rEdge == 0) {
+                alongCoord = pAspect.y;
+                alongLen = scaleVec.y;
+                inwardDist = pAspect.x;
+            } else if (rEdge == 1) {
+                alongCoord = pAspect.y;
+                alongLen = scaleVec.y;
+                inwardDist = scaleVec.x - pAspect.x;
+            } else if (rEdge == 2) {
+                alongCoord = pAspect.x;
+                alongLen = scaleVec.x;
+                inwardDist = pAspect.y;
+            } else {
+                alongCoord = pAspect.x;
+                alongLen = scaleVec.x;
+                inwardDist = scaleVec.y - pAspect.y;
+            }
+
+            // Tight outer-edge early exit (never penetrates beyond ~11.5% of short edge; center stays 100% clean)
+            if (inwardDist < 0.115f) {
+                float alongNorm = alongCoord / max(alongLen, 1e-4f);
+                float segCenter = mix(0.18f, 0.82f, scratchRand(rSeed, 1u));
+                float segHalf = rSpan * 0.5f;
+                float segDist = abs(alongNorm - segCenter) / max(segHalf, 0.05f);
+
+                if (segDist < 1.38f) {
+                    // Organic asymmetric lengthwise taper with squeegee-dragged wispy tail
+                    float asymWarp = (scratchRand(rSeed, 2u) < 0.5f ? 1.0f : -1.0f) * 0.22f * (alongNorm - segCenter);
+                    float alongEnv = 1.0f - smoothstep(0.24f, 1.20f, segDist + asymWarp);
+
+                    // Anisotropic noise stretched ~5.5:1 along the film-transport squeegee wipe axis
+                    float2 wipeUV = float2(alongCoord * 7.5f, inwardDist * 42.0f)
+                                  + float2(scratchRand(rSeed, 3u) * 19.0f, scratchRand(rSeed, 4u) * 11.0f);
+                    float nMacro = clamp(0.5f + 0.62f * gradNoise2D(wipeUV * 0.42f, rSeed + 17u), 0.0f, 1.0f);
+                    float nStreak = clamp(0.5f + 0.72f * gradNoise2D(float2(wipeUV.x * 0.65f, wipeUV.y * 2.1f), rSeed + 41u), 0.0f, 1.0f);
+                    float nFine = clamp(0.5f + 0.65f * gradNoise2D(wipeUV * 3.4f, rSeed + 73u), 0.0f, 1.0f);
+
+                    // Organic wavy inward edge reach: outer 3.4%..9.8% of short edge
+                    float maxReach = mix(0.036f, 0.096f, nMacro) * mix(0.58f, 1.06f, alongEnv);
+                    float edgeFalloff = 1.0f - smoothstep(maxReach * 0.10f, maxReach, inwardDist);
+                    float streakRibbons = pow(clamp(nStreak * 0.70f + nFine * 0.30f, 0.0f, 1.0f), 1.15f);
+
+                    // Layer 1: Translucent wiped carbon slurry & water-stain haze along the film-transport edge
+                    float veilMask = alongEnv * edgeFalloff * (0.28f + 0.72f * streakRibbons);
+                    float veilAlpha = clamp(veilMask * remjetStrength * 0.88f, 0.0f, 0.38f);
+
+                    // Layer 2: Scattered microscopic redeposited carbon specks & elongated slurry flecks in the wake
+                    float speckMask = 0.0f;
+                    float darkFlakeMask = 0.0f;
+                    float speckAAFloor = pxSize * 0.72f;
+                    int speckCount = 20 + int(floor(scratchRand(rSeed, 5u) * 14.0f));
+                    for (int sp = 0; sp < speckCount; sp++) {
+                        uint spSalt = uint(sp) * 19u + 100u;
+                        float sAlong = (segCenter + (scratchRand(rSeed, spSalt + 1u) - 0.5f) * rSpan * 1.18f) * alongLen;
+                        float sInward = pow(max(scratchRand(rSeed, spSalt + 2u), 1e-4f), 1.45f) * 0.082f;
+                        float2 spDelta = float2(alongCoord - sAlong, inwardDist - sInward);
+                        float elong = mix(1.5f, 4.2f, scratchRand(rSeed, spSalt + 3u));
+                        float sRad = mix(0.00055f, 0.0022f, pow(max(scratchRand(rSeed, spSalt + 4u), 1e-4f), 1.35f));
+                        float sDist = length(float2(spDelta.x / elong, spDelta.y));
+                        float effRad = max(sRad, speckAAFloor);
+                        if (sDist < effRad * 2.4f) {
+                            float eScale = pow(clamp(sRad / max(effRad, 1e-6f), 0.35f, 1.0f), 1.10f);
+                            float pDot = (1.0f - smoothstep(effRad * 0.20f, effRad * 1.18f, sDist)) * eScale;
+                            float pOp = mix(0.45f, 0.96f, scratchRand(rSeed, spSalt + 5u));
+                            // ~72% inverted negative-blocked bright chalky specks, ~28% tiny dark-ash wetting flecks
+                            if (scratchRand(rSeed, spSalt + 6u) < 0.72f) {
+                                speckMask = max(speckMask, pDot * pOp);
+                            } else {
+                                darkFlakeMask = max(darkFlakeMask, pDot * pOp);
+                            }
+                        }
+                    }
+                    float speckAlpha = clamp(speckMask * remjetStrength * 1.45f, 0.0f, 0.62f);
+                    float darkFlakeAlpha = clamp(darkFlakeMask * remjetStrength * 0.95f, 0.0f, 0.36f);
+
+                    if (veilAlpha > 0.002f || speckAlpha > 0.002f || darkFlakeAlpha > 0.002f) {
+                        float3 clampedR = clamp(rgb, 0.0f, 1.0f);
+                        float3 gamutDeltaR = rgb - clampedR;
+                        float rLuma = dot(clampedR, float3(0.2126f, 0.7152f, 0.0722f));
+
+                        // On dark shadows/midtones: negative-blocked carbon slurry lifts toward smoky pale-ash ivory;
+                        // on bright overcast skies/snow (>0.62): dried alkaline/carbon wash water leaves a whisper-subtle
+                        // cool-slate/warm-ash meniscus patina so it remains naturally perceptible without ever looking harsh.
+                        float brightScene = smoothstep(0.56f, 0.86f, rLuma);
+                        float3 darkShadowVeil = isBW ? float3(0.76f) : float3(0.78f, 0.76f, 0.72f);
+                        float3 brightSkyStain = isBW ? float3(0.54f) : float3(0.56f, 0.54f, 0.50f);
+                        float3 veilTarget = mix(darkShadowVeil, brightSkyStain, brightScene);
+                        float effVeil = veilAlpha * mix(1.0f, 0.58f, brightScene);
+
+                        float3 outR = mix(clampedR, veilTarget, effVeil);
+                        // Bright inverted carbon specks (negative light block)
+                        float3 chalkSpeck = isBW ? float3(0.93f) : float3(0.94f, 0.92f, 0.88f);
+                        outR = mix(outR, chalkSpeck, speckAlpha * mix(1.0f, 0.45f, brightScene));
+                        // Sparse dark particulate soot flecks
+                        float3 sootTint = isBW ? float3(0.18f) : float3(0.20f, 0.19f, 0.18f);
+                        outR = mix(outR, sootTint, darkFlakeAlpha * mix(0.45f, 1.0f, brightScene));
+
+                        rgb = outR + gamutDeltaR;
                     }
                 }
             }

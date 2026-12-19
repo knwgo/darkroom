@@ -186,14 +186,88 @@ public struct GrainPhysicsOptions: Codable, Equatable, Sendable {
 
 // MARK: - Geometry (Crop & Rotate)
 
-public enum CropAspectRatio: String, Codable, CaseIterable, Identifiable, Sendable {
-    case original = "Original"
-    case free = "Free"
-    case ratio3x2 = "3:2"
-    case ratio4x3 = "4:3"
-    case ratio1x1 = "1:1"
-    case ratio16x9 = "16:9"
-    case ratio4x5 = "4:5"
+public struct CustomAspectRatio: Codable, Hashable, Identifiable, Sendable {
+    public var width: Double
+    public var height: Double
+
+    public static let minNumericRatio: Double = 0.1
+    public static let maxNumericRatio: Double = 10.0
+
+    public init(width: Double, height: Double) {
+        self.width = Self.normalizeComponent(width)
+        self.height = Self.normalizeComponent(height)
+    }
+
+    public var id: String { displayLabel }
+
+    public var displayLabel: String {
+        "\(Self.formatComponent(width)):\(Self.formatComponent(height))"
+    }
+
+    public var numericRatio: Double {
+        max(Self.minNumericRatio, min(Self.maxNumericRatio, width / max(0.01, height)))
+    }
+
+    public static func isValid(width: Double, height: Double) -> Bool {
+        guard width.isFinite, height.isFinite, width > 0, height > 0 else { return false }
+        let ratio = width / height
+        return ratio >= minNumericRatio - 1e-6 && ratio <= maxNumericRatio + 1e-6
+    }
+
+    private static func normalizeComponent(_ value: Double) -> Double {
+        let clamped = max(0.01, min(9999.0, value.isFinite ? value : 1.0))
+        return (clamped * 100.0).rounded() / 100.0
+    }
+
+    public static func formatComponent(_ value: Double) -> String {
+        let roundedInt = value.rounded()
+        if abs(value - roundedInt) < 1e-4 {
+            return String(Int(roundedInt))
+        }
+        var s = String(format: "%.2f", value)
+        if s.contains(".") {
+            while s.last == "0" { s.removeLast() }
+            if s.last == "." { s.removeLast() }
+        }
+        return s
+    }
+}
+
+public enum CropAspectRatio: Codable, Hashable, Identifiable, Sendable {
+    case original
+    case free
+    case ratio3x2
+    case ratio4x3
+    case ratio1x1
+    case ratio16x9
+    case ratio4x5
+    case custom(CustomAspectRatio)
+
+    public static let builtInCases: [CropAspectRatio] = [
+        .original,
+        .free,
+        .ratio3x2,
+        .ratio4x3,
+        .ratio1x1,
+        .ratio16x9,
+        .ratio4x5
+    ]
+
+    /// Standard fixed built-in ratio labels (used to detect duplicates against built-in presets).
+    public static let builtInFixedLabels: Set<String> = ["3:2", "4:3", "1:1", "16:9", "4:5"]
+
+    public var rawValue: String {
+        switch self {
+        case .original: return "Original"
+        case .free: return "Free"
+        case .ratio3x2: return "3:2"
+        case .ratio4x3: return "4:3"
+        case .ratio1x1: return "1:1"
+        case .ratio16x9: return "16:9"
+        case .ratio4x5: return "4:5"
+        case .custom(let c): return "custom:\(c.id)"
+        }
+    }
 
     public var id: String { rawValue }
 
@@ -206,7 +280,42 @@ public enum CropAspectRatio: String, Codable, CaseIterable, Identifiable, Sendab
         case .ratio1x1: return 1.0
         case .ratio16x9: return 16.0 / 9.0
         case .ratio4x5: return 4.0 / 5.0
+        case .custom(let c): return c.numericRatio
         }
+    }
+
+    public var isSquare: Bool {
+        guard let r = fixedRatio else { return false }
+        return abs(r - 1.0) < 1e-4
+    }
+
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = try container.decode(String.self)
+        switch raw {
+        case "Original": self = .original
+        case "Free": self = .free
+        case "3:2": self = .ratio3x2
+        case "4:3": self = .ratio4x3
+        case "1:1": self = .ratio1x1
+        case "16:9": self = .ratio16x9
+        case "4:5": self = .ratio4x5
+        default:
+            let payload = raw.hasPrefix("custom:") ? String(raw.dropFirst("custom:".count)) : raw
+            let parts = payload.split(separator: ":")
+            if parts.count == 2,
+               let w = Double(parts[0]), let h = Double(parts[1]),
+               CustomAspectRatio.isValid(width: w, height: h) {
+                self = .custom(CustomAspectRatio(width: w, height: h))
+            } else {
+                self = .original
+            }
+        }
+    }
+
+    public func encode(to encoder: Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(rawValue)
     }
 }
 
@@ -262,7 +371,7 @@ public struct GeometrySettings: Codable, Equatable, Sendable {
             }
             cropWidth = oldH
             cropHeight = oldW
-            if aspectRatio != .original && aspectRatio != .free && aspectRatio != .ratio1x1 {
+            if aspectRatio != .original && aspectRatio != .free && !aspectRatio.isSquare {
                 aspectRatio = .free
             }
         }

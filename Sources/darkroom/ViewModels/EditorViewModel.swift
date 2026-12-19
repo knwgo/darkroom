@@ -145,10 +145,14 @@ final class EditorViewModel: ObservableObject {
             }
         }
     }
+    private var preCropGeometry: GeometrySettings?
+    private var isCancelingCrop = false
+
     @Published var isCropping = false {
         didSet {
             guard isCropping != oldValue else { return }
             if isCropping {
+                preCropGeometry = params.geometry
                 isOpticalLoupeActive = false
                 resetZoom()
                 draftCrop = CGRect(
@@ -159,6 +163,8 @@ final class EditorViewModel: ObservableObject {
                 )
                 reprocess()
             } else {
+                preCropGeometry = nil
+                guard !isCancelingCrop else { return }
                 var next = params
                 next.geometry.cropX = Float(draftCrop.origin.x)
                 next.geometry.cropY = Float(draftCrop.origin.y)
@@ -206,6 +212,7 @@ final class EditorViewModel: ObservableObject {
     @Published var libraryItems: [FilmFrame] = []
     @Published var selectedItemURL: URL?
     @Published var thumbnails: [URL: NSImage] = [:]
+    @Published var developedThumbnails: [URL: NSImage] = [:]
     @Published var loupeImage: NSImage?
     @Published var loupeImageURL: URL?
     @Published var developedLoupeImage: NSImage?
@@ -277,6 +284,8 @@ final class EditorViewModel: ObservableObject {
     private var currentActiveURL: URL?
     private let proxyCache = ProxyTextureCache(maxProxyCount: 10)
     private var thumbnailTask: Task<Void, Never>?
+    private var developedThumbnailTask: Task<Void, Never>?
+    private var rollDevelopedThumbnailsTask: Task<Void, Never>?
     private var loupePreviewTask: Task<Void, Never>?
     private var loupePrefetchTask: Task<Void, Never>?
     private var compareLoadTask: Task<Void, Never>?
@@ -323,6 +332,10 @@ final class EditorViewModel: ObservableObject {
 
     var rejectedItems: [FilmFrame] {
         libraryItems.filter { $0.flag == .rejected }
+    }
+
+    func displayThumbnail(for url: URL) -> NSImage? {
+        developedThumbnails[url] ?? thumbnails[url]
     }
 
     var activeRoll: FilmRoll? {
@@ -573,7 +586,10 @@ final class EditorViewModel: ObservableObject {
             let urls = libraryItems.map(\.url)
             catalogStore.removeRecords(for: urls)
             proxyCache.remove(urls: urls)
-            for u in urls { thumbnails.removeValue(forKey: u) }
+            for u in urls {
+                thumbnails.removeValue(forKey: u)
+                developedThumbnails.removeValue(forKey: u)
+            }
         } else if let roll = rolls.first(where: { $0.id == id }), roll.isAvailable {
             let urls = LibraryScanner.scan(urls: [roll.folderURL], recursive: false)
             catalogStore.removeRecords(for: urls)
@@ -654,6 +670,7 @@ final class EditorViewModel: ObservableObject {
             libraryItems.removeAll { trashedSet.contains($0.url) }
             for u in trashedURLs {
                 thumbnails.removeValue(forKey: u)
+                developedThumbnails.removeValue(forKey: u)
             }
             if let sel = selectedItemURL, trashedSet.contains(sel) {
                 selectedItemURL = libraryItems.first?.url
@@ -696,6 +713,7 @@ final class EditorViewModel: ObservableObject {
 
     private func loadThumbnails(for items: [FilmFrame]) {
         thumbnailTask?.cancel()
+        rollDevelopedThumbnailsTask?.cancel()
         let loader = rawLoader
         thumbnailTask = Task.detached(priority: .utility) {
             for item in items {
@@ -711,6 +729,141 @@ final class EditorViewModel: ObservableObject {
                     }
                 }
             }
+            await MainActor.run {
+                self.loadPersistedDevelopedThumbnails(for: items)
+            }
+        }
+    }
+
+    /// Renders lightweight 360px developed thumbnails in the background for frames with saved edits
+    /// so Filmstrip & Contact Sheet match Darkroom edits immediately after switching rolls or relaunching.
+    private func loadPersistedDevelopedThumbnails(for items: [FilmFrame]) {
+        rollDevelopedThumbnailsTask?.cancel()
+        guard let engine = renderEngine else { return }
+        let editedURLs = items.filter { $0.hasEdits && developedThumbnails[$0.url] == nil }.map(\.url)
+        guard !editedURLs.isEmpty else { return }
+
+        var jobs: [(url: URL, edits: EditParameters, lut: LUT3D?)] = []
+        for url in editedURLs {
+            let edits = catalogStore.record(for: url).edits
+            if edits != EditParameters() {
+                jobs.append((url, edits, resolveLUT(for: edits.filmLUT)))
+            }
+        }
+        guard !jobs.isEmpty else { return }
+
+        let loader = rawLoader
+        let cache = proxyCache
+        let physics = settings.grainPhysics
+        rollDevelopedThumbnailsTask = Task.detached(priority: .utility) {
+            for job in jobs {
+                if Task.isCancelled { return }
+                do {
+                    let sourceTex: MTLTexture
+                    if let cached = cache.getProxy(for: job.url) {
+                        sourceTex = cached.texture
+                    } else {
+                        sourceTex = try loader.decodeToLinearTexture(
+                            url: job.url,
+                            maxLongEdge: 512,
+                            device: engine.device,
+                            ciContext: engine.backgroundCIContext,
+                            commandQueue: engine.backgroundCommandQueue
+                        )
+                    }
+                    if Task.isCancelled { return }
+                    guard let cgImage = Self.renderThumbnailCGImage(
+                        engine: engine,
+                        source: sourceTex,
+                        params: job.edits,
+                        lut: job.lut,
+                        grainPhysics: physics,
+                        grainSeed: RenderEngine.grainSeed(for: job.url)
+                    ) else { continue }
+                    if Task.isCancelled { return }
+                    let imgSize = NSSize(width: cgImage.width, height: cgImage.height)
+                    await MainActor.run {
+                        guard self.catalogStore.record(for: job.url).edits == job.edits else { return }
+                        self.developedThumbnails[job.url] = NSImage(cgImage: cgImage, size: imgSize)
+                    }
+                } catch {
+                    continue
+                }
+            }
+        }
+    }
+
+    nonisolated private static func renderThumbnailCGImage(
+        engine: RenderEngine,
+        source: MTLTexture,
+        params: EditParameters,
+        lut: LUT3D?,
+        grainPhysics: GrainPhysicsOptions,
+        grainSeed: UInt32
+    ) -> CGImage? {
+        guard let renderedTex = try? engine.render(
+            source: source,
+            params: params,
+            lut: lut,
+            targetMaxLongEdge: 360,
+            storageMode: .private,
+            grainPhysics: grainPhysics,
+            grainSeed: grainSeed
+        ),
+        let srgbSpace = CGColorSpace(name: CGColorSpace.sRGB),
+        let extSRGB = CGColorSpace(name: CGColorSpace.extendedSRGB),
+        var ciImage = CIImage(mtlTexture: renderedTex, options: [.colorSpace: extSRGB]) else {
+            return nil
+        }
+        let w = CGFloat(renderedTex.width)
+        let h = CGFloat(renderedTex.height)
+        ciImage = ciImage.transformed(by: CGAffineTransform(scaleX: 1, y: -1).translatedBy(x: 0, y: -h))
+        return engine.backgroundCIContext.createCGImage(
+            ciImage,
+            from: CGRect(x: 0, y: 0, width: w, height: h),
+            format: .RGBA8,
+            colorSpace: srgbSpace
+        )
+    }
+
+    private func scheduleDevelopedThumbnailUpdate(immediate: Bool = false) {
+        developedThumbnailTask?.cancel()
+        developedThumbnailTask = nil
+        guard let url = currentActiveURL else { return }
+
+        if params == EditParameters() {
+            developedThumbnails.removeValue(forKey: url)
+            return
+        }
+        guard let engine = renderEngine, let source = proxyTexture else { return }
+
+        let snapshotParams = params
+        let snapshotLUT = activeLUT
+        let snapshotPhysics = settings.grainPhysics
+        let grainSeed = RenderEngine.grainSeed(for: url)
+
+        let task = Task.detached(priority: .utility) {
+            if !immediate {
+                try? await Task.sleep(nanoseconds: 120_000_000)
+                if Task.isCancelled { return }
+            }
+            guard let cgImage = Self.renderThumbnailCGImage(
+                engine: engine,
+                source: source,
+                params: snapshotParams,
+                lut: snapshotLUT,
+                grainPhysics: snapshotPhysics,
+                grainSeed: grainSeed
+            ) else { return }
+            if !immediate && Task.isCancelled { return }
+            let imgSize = NSSize(width: cgImage.width, height: cgImage.height)
+            await MainActor.run {
+                guard self.catalogStore.record(for: url).edits == snapshotParams else { return }
+                self.developedThumbnails[url] = NSImage(cgImage: cgImage, size: imgSize)
+            }
+        }
+        if !immediate {
+            developedThumbnailTask = task
         }
     }
 
@@ -1514,7 +1667,12 @@ final class EditorViewModel: ObservableObject {
             height: CGFloat(savedEdits.geometry.cropHeight)
         )
         if draftCrop != targetDraft { draftCrop = targetDraft }
-        if isCropping { isCropping = false }
+        preCropGeometry = nil
+        if isCropping {
+            isCancelingCrop = true
+            isCropping = false
+            isCancelingCrop = false
+        }
         if isStraightening { isStraightening = false }
         if zoomScale != 1.0 { zoomScale = 1.0 }
         if panOffset != .zero { panOffset = .zero }
@@ -1522,6 +1680,9 @@ final class EditorViewModel: ObservableObject {
         isSuppressingPersist = false
 
         reprocess()
+        if savedEdits != EditParameters() && developedThumbnails[url] == nil {
+            scheduleDevelopedThumbnailUpdate(immediate: false)
+        }
         prefetchAdjacentProxies(around: url)
         startFullResDecode(for: url)
     }
@@ -1679,6 +1840,10 @@ final class EditorViewModel: ObservableObject {
     }
 
     private func flushPendingSaveIfNeeded() {
+        if developedThumbnailTask != nil {
+            // Ensure outgoing photo's filmstrip thumbnail still updates even if switched before debounce settles
+            scheduleDevelopedThumbnailUpdate(immediate: true)
+        }
         guard hasDirtyEdits || saveDebounceTask != nil else { return }
         saveDebounceTask?.cancel()
         saveDebounceTask = nil
@@ -1693,6 +1858,7 @@ final class EditorViewModel: ObservableObject {
         guard !isSuppressingPersist, let url = currentActiveURL else { return }
         catalogStore.update(url: url, edits: params)
         hasDirtyEdits = false
+        developedLoupeCache.removeValue(forKey: url)
         let edited = params != EditParameters()
         if let idx = libraryItems.firstIndex(where: { $0.url == url }) {
             if libraryItems[idx].hasEdits != edited || libraryItems[idx].isPrinted {
@@ -1700,6 +1866,7 @@ final class EditorViewModel: ObservableObject {
                 libraryItems[idx].isPrinted = false
             }
         }
+        scheduleDevelopedThumbnailUpdate(immediate: false)
         saveDebounceTask?.cancel()
         saveDebounceTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 300_000_000)
@@ -1773,11 +1940,47 @@ final class EditorViewModel: ObservableObject {
     func resetAll() {
         params = EditParameters()
         draftCrop = CGRect(x: 0, y: 0, width: 1, height: 1)
+        preCropGeometry = nil
         isCropping = false
         isStraightening = false
     }
 
+    func commitCrop() {
+        guard isCropping else { return }
+        isCropping = false
+        DarkroomFeedback.shared.play(.stampMark)
+    }
+
+    func cancelCrop() {
+        guard isCropping else { return }
+        let saved = preCropGeometry
+        preCropGeometry = nil
+        isCancelingCrop = true
+        if let saved {
+            draftCrop = CGRect(
+                x: CGFloat(saved.cropX),
+                y: CGFloat(saved.cropY),
+                width: CGFloat(saved.cropWidth),
+                height: CGFloat(saved.cropHeight)
+            )
+        }
+        isCropping = false
+        isCancelingCrop = false
+        if let saved, params.geometry != saved {
+            var next = params
+            next.geometry = saved
+            params = next
+        } else {
+            reprocess()
+        }
+        DarkroomFeedback.shared.play(.loupeClick)
+    }
+
     func applyAspectRatio(_ ratio: CropAspectRatio) {
+        if ratio != .original && !isCropping {
+            isCropping = true
+        }
+
         var next = params
         next.geometry.aspectRatio = ratio
 
@@ -1885,6 +2088,9 @@ final class EditorViewModel: ObservableObject {
         catalogStore.clearCache()
         proxyCache.clear()
         developedLoupeCache.removeAll()
+        developedThumbnails.removeAll()
+        developedThumbnailTask?.cancel()
+        rollDevelopedThumbnailsTask?.cancel()
         developedLoupeImage = nil
         loupeImageCache.removeAll()
         loupeImageLRU.removeAll()
@@ -2015,8 +2221,9 @@ final class EditorViewModel: ObservableObject {
         let currentLUT = activeLUT
         let currentPhysics = settings.grainPhysics
         // Each One-of-One print draws its own independent camera leak profile from its unique edition seed
+        let selectedProcess = CuratedFilmCatalog.stock(for: currentParams.filmLUT.selectedPresetID)?.process ?? .colorNegative
         let recipe: BlindDevelopRecipe? = spec.oneOfOnePrint
-            ? BlindDevelopRecipe.generate(editionNumber: settings.nextPrintEditionNumber(), roll: nil)
+            ? BlindDevelopRecipe.generate(editionNumber: settings.nextPrintEditionNumber(), roll: nil, process: selectedProcess)
             : nil
 
         isExporting = true

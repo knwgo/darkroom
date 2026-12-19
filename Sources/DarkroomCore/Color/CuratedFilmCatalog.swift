@@ -6,6 +6,7 @@ public enum FilmProcess: String, Codable, Hashable, Sendable {
     case bwNegative
     case slide
     case instant
+    case cinemaNegative
 
     /// Numeric process code passed to Metal shaders (0 = no film stock / Original RAW).
     public var shaderCode: Float {
@@ -14,6 +15,7 @@ public enum FilmProcess: String, Codable, Hashable, Sendable {
         case .bwNegative: return 2.0
         case .slide: return 3.0
         case .instant: return 4.0
+        case .cinemaNegative: return 5.0
         }
     }
 }
@@ -101,7 +103,31 @@ public final class CuratedFilmCatalog: @unchecked Sendable {
             fallbackBuiltinID: "darkroomSlide50"
         ),
 
-        // MARK: - Kodak (14)
+        // MARK: - Kodak (27)
+        CuratedFilmStock(
+            id: "kodakGold200",
+            code: "G200",
+            name: "Kodak Gold 200",
+            brand: "Kodak",
+            category: .color,
+            process: .colorNegative,
+            subtitleZh: "经典暖金日常负片，温润阳光感与明快红黄色彩",
+            subtitleEn: "Classic golden everyday warmth & vivid reds",
+            haldRelativePath: "",
+            fallbackBuiltinID: "gold200"
+        ),
+        CuratedFilmStock(
+            id: "kodakUltramax400",
+            code: "UM400",
+            name: "Kodak UltraMax 400",
+            brand: "Kodak",
+            category: .color,
+            process: .colorNegative,
+            subtitleZh: "鲜活街头日常卷，清澈蓝天与明快高饱和反差",
+            subtitleEn: "Punchy everyday 400 with crisp blues & rich contrast",
+            haldRelativePath: "",
+            fallbackBuiltinID: "gold200"
+        ),
         CuratedFilmStock(
             id: "portra400",
             code: "P400",
@@ -180,6 +206,126 @@ public final class CuratedFilmCatalog: @unchecked Sendable {
             fallbackBuiltinID: "gold200"
         ),
         CuratedFilmStock(
+            id: "kodakAerocolor125",
+            code: "AERO",
+            name: "Kodak Aerocolor IV 125",
+            brand: "Kodak",
+            category: .color,
+            process: .colorNegative,
+            subtitleZh: "无色罩航空负片，浓烈宝石红与深邃通透暗部",
+            subtitleEn: "Clear-base aerial negative with jewel reds & deep blacks",
+            haldRelativePath: "",
+            fallbackBuiltinID: "gold200"
+        ),
+        CuratedFilmStock(
+            id: "kodakVericolor160",
+            code: "VPS",
+            name: "Kodak Vericolor III 160",
+            brand: "Kodak",
+            category: .color,
+            process: .colorNegative,
+            subtitleZh: "80 年代传奇人像卷，柔美暖棕阴影与奶油肤色",
+            subtitleEn: "Vintage 1980s portrait classic with warm matte shadows",
+            haldRelativePath: "",
+            fallbackBuiltinID: "portra400"
+        ),
+        CuratedFilmStock(
+            id: "kodakVision3_50D",
+            code: "50D",
+            name: "Kodak Vision3 50D",
+            brand: "Kodak",
+            category: .color,
+            process: .cinemaNegative,
+            subtitleZh: "极细日光电影卷（2393 印片），深沉银黑与纯净高光",
+            subtitleEn: "Fine daylight cinema (2393 Premier) with deep blacks",
+            haldRelativePath: "",
+            fallbackBuiltinID: "portra400"
+        ),
+        CuratedFilmStock(
+            id: "kodakVision3_250D",
+            code: "250D",
+            name: "Kodak Vision3 250D",
+            brand: "Kodak",
+            category: .color,
+            process: .cinemaNegative,
+            subtitleZh: "现代好莱坞日光电影主力（2383 印片），宽容奶油高光",
+            subtitleEn: "Modern Hollywood daylight cinema (2383) & creamy highlights",
+            haldRelativePath: "",
+            fallbackBuiltinID: "portra400"
+        ),
+        CuratedFilmStock(
+            id: "kodakVision3_500T",
+            code: "500T",
+            name: "Kodak Vision3 500T",
+            brand: "Kodak",
+            category: .color,
+            process: .cinemaNegative,
+            subtitleZh: "经典灯光电影卷，清冷青蓝暗部与暖琥珀高光分离",
+            subtitleEn: "Iconic tungsten cinema with cool teal shadows & amber highlights",
+            haldRelativePath: "",
+            fallbackBuiltinID: "cinestill800t"
+        ),
+        CuratedFilmStock(
+            id: "kodakVerita200D",
+            code: "200D",
+            name: "Kodak Verita 200D",
+            brand: "Kodak",
+            category: .color,
+            process: .cinemaNegative,
+            subtitleZh: "全新复古电影卷（5206），深邃青绿暗部与浓郁反差",
+            subtitleEn: "Characterful 5206 cinema negative with deep emerald shadows",
+            haldRelativePath: "",
+            fallbackBuiltinID: "cinestill800t"
+        ),
+        CuratedFilmStock(
+            id: "kodakEastman5247",
+            code: "5247",
+            name: "Kodak Eastman 5247 II",
+            brand: "Kodak",
+            category: .color,
+            process: .cinemaNegative,
+            subtitleZh: "70/80 年代新好莱坞电影卷，醇厚酒红暗部与复古青天",
+            subtitleEn: "1970s/80s New Hollywood cinema with warm mahogany shadows",
+            haldRelativePath: "",
+            fallbackBuiltinID: "gold200"
+        ),
+        CuratedFilmStock(
+            id: "kodakEXR200T",
+            code: "EXR200",
+            name: "Kodak EXR 200T",
+            brand: "Kodak",
+            category: .color,
+            process: .cinemaNegative,
+            subtitleZh: "90 年代经典电影负片（5293），温润暖金橄榄影调",
+            subtitleEn: "1990s EXR cinema warmth with olive greens & gentle contrast",
+            haldRelativePath: "",
+            fallbackBuiltinID: "gold200"
+        ),
+        CuratedFilmStock(
+            id: "kodakVision320T",
+            code: "320T",
+            name: "Kodak Vision 320T",
+            brand: "Kodak",
+            category: .color,
+            process: .cinemaNegative,
+            subtitleZh: "经典低反差电影卷（5277），细腻粉彩中间调与柔和高光",
+            subtitleEn: "Low-contrast 5277 cinema negative with pastel midtones",
+            haldRelativePath: "",
+            fallbackBuiltinID: "portra400"
+        ),
+        CuratedFilmStock(
+            id: "kodakEktachromeE100",
+            code: "E100D",
+            name: "Kodak Ektachrome E100D",
+            brand: "Kodak",
+            category: .color,
+            process: .slide,
+            subtitleZh: "现代复刻专业正片，冰川蓝调、通透翠绿与纯净高光",
+            subtitleEn: "Modern E100 daylight slide with crystalline blues & crisp whites",
+            haldRelativePath: "",
+            fallbackBuiltinID: "cinestill800t"
+        ),
+        CuratedFilmStock(
             id: "ektachrome100",
             code: "E100",
             name: "Kodak Ektachrome 100",
@@ -229,6 +375,18 @@ public final class CuratedFilmCatalog: @unchecked Sendable {
             subtitleEn: "Legendary archival slide richness",
             haldRelativePath: "Color/Kodak/Kodak Kodachrome 25.png",
             fallbackBuiltinID: "gold200"
+        ),
+        CuratedFilmStock(
+            id: "kodakDoubleX5222",
+            code: "5222",
+            name: "Kodak Double-X 5222",
+            brand: "Kodak",
+            category: .blackAndWhite,
+            process: .bwNegative,
+            subtitleZh: "传奇黑白电影负片（2302 印片），丝滑银灰与克制高光",
+            subtitleEn: "Legendary 35mm cinema B&W with silky midtones & smooth highlights",
+            haldRelativePath: "",
+            fallbackBuiltinID: "ilfordHP5"
         ),
         CuratedFilmStock(
             id: "trix400",
@@ -282,7 +440,19 @@ public final class CuratedFilmCatalog: @unchecked Sendable {
             fallbackBuiltinID: "ilfordHP5"
         ),
 
-        // MARK: - Fuji (15)
+        // MARK: - Fuji (21)
+        CuratedFilmStock(
+            id: "fujiC200",
+            code: "C200",
+            name: "Fuji C200",
+            brand: "Fuji",
+            category: .color,
+            process: .colorNegative,
+            subtitleZh: "经典日系日常负片，通透暖绿草木与清澈青灰阴影",
+            subtitleEn: "Everyday Japanese negative with warm greens & cool shadows",
+            haldRelativePath: "",
+            fallbackBuiltinID: "superia400"
+        ),
         CuratedFilmStock(
             id: "pro400h",
             code: "400H",
@@ -307,6 +477,18 @@ public final class CuratedFilmCatalog: @unchecked Sendable {
             subtitleZh: "通透人像负片，柔和高光与干净肤色",
             subtitleEn: "Clean portrait negative & crisp greens",
             haldRelativePath: "Color/Fuji/Fuji 160C 2.png",
+            fallbackBuiltinID: "superia400"
+        ),
+        CuratedFilmStock(
+            id: "fujiPro160S",
+            code: "160S",
+            name: "Fuji Pro 160S",
+            brand: "Fuji",
+            category: .color,
+            process: .colorNegative,
+            subtitleZh: "柔美人像专业卷，清淡低反差粉彩与丝滑肤色",
+            subtitleEn: "Soft pastel portrait negative with gentle low contrast",
+            haldRelativePath: "",
             fallbackBuiltinID: "superia400"
         ),
         CuratedFilmStock(
@@ -360,6 +542,42 @@ public final class CuratedFilmCatalog: @unchecked Sendable {
             subtitleEn: "High-speed night film atmosphere",
             haldRelativePath: "Color/Fuji/Fuji Superia 1600 2.png",
             fallbackBuiltinID: "cinestill800t"
+        ),
+        CuratedFilmStock(
+            id: "fujiNatura1600",
+            code: "NT1600",
+            name: "Fuji Natura 1600",
+            brand: "Fuji",
+            category: .color,
+            process: .colorNegative,
+            subtitleZh: "传奇高感日系负片，幽深蓝紫氛围与柔润高光",
+            subtitleEn: "Cult Japanese high-speed negative with moody shadows & soft highlights",
+            haldRelativePath: "",
+            fallbackBuiltinID: "superia400"
+        ),
+        CuratedFilmStock(
+            id: "fujiEterna500T",
+            code: "ET500",
+            name: "Fuji Eterna 500T",
+            brand: "Fuji",
+            category: .color,
+            process: .cinemaNegative,
+            subtitleZh: "经典富士电影卷（3513DI），柔和低反差与诗意青绿暗部",
+            subtitleEn: "Iconic Fuji cinema negative with gentle contrast & serene teal shadows",
+            haldRelativePath: "",
+            fallbackBuiltinID: "superia400"
+        ),
+        CuratedFilmStock(
+            id: "fujiEternaVivid500T",
+            code: "ETV500",
+            name: "Fuji Eterna Vivid 500T",
+            brand: "Fuji",
+            category: .color,
+            process: .cinemaNegative,
+            subtitleZh: "浓郁富士电影卷（3523XD），饱满铜棕暗部与明快反差",
+            subtitleEn: "Vivid Fuji cinema print with rich bronze depth & crisp contrast",
+            haldRelativePath: "",
+            fallbackBuiltinID: "superia400"
         ),
         CuratedFilmStock(
             id: "velvia50",
@@ -435,6 +653,18 @@ public final class CuratedFilmCatalog: @unchecked Sendable {
             subtitleZh: "经典彩色撕拉片，怀旧浓郁氛围",
             subtitleEn: "Iconic instant peel-apart film look",
             haldRelativePath: "Color/Fuji/Fuji FP-100c 3.png",
+            fallbackBuiltinID: "portra400"
+        ),
+        CuratedFilmStock(
+            id: "fujiInstaxColor",
+            code: "INSTAX",
+            name: "Fuji Instax Color",
+            brand: "Fuji",
+            category: .color,
+            process: .instant,
+            subtitleZh: "现代富士拍立得色彩，清冷粉彩高光与复古紫调暗部",
+            subtitleEn: "Modern Fuji Instax instant film with pastel highlights & plum shadows",
+            haldRelativePath: "",
             fallbackBuiltinID: "portra400"
         ),
         CuratedFilmStock(
@@ -555,7 +785,19 @@ public final class CuratedFilmCatalog: @unchecked Sendable {
             fallbackBuiltinID: "ilfordHP5"
         ),
 
-        // MARK: - Agfa (4)
+        // MARK: - Agfa (5)
+        CuratedFilmStock(
+            id: "agfaVista100",
+            code: "AV100",
+            name: "Agfa Vista 100",
+            brand: "Agfa",
+            category: .color,
+            process: .colorNegative,
+            subtitleZh: "德系低感日常负片，炽热暖红表现与明朗通透反差",
+            subtitleEn: "Crisp ISO 100 German everyday film with fiery reds & punch",
+            haldRelativePath: "",
+            fallbackBuiltinID: "gold200"
+        ),
         CuratedFilmStock(
             id: "agfavista200",
             code: "AV200",

@@ -46,7 +46,7 @@ struct FilmstripView: View {
 
     private func filmFrame(_ item: FilmFrame) -> some View {
         let isSelected = viewModel.selectedItemURL == item.url
-        let thumb = viewModel.thumbnails[item.url]
+        let thumb = viewModel.displayThumbnail(for: item.url)
 
         return VStack(spacing: 3) {
             ZStack(alignment: .topTrailing) {

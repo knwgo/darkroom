@@ -69,6 +69,28 @@ struct VerifyRunner {
                 && abs(rotCropGeo.cropY - 0.20) < 1e-5,
             "rotate90 CW + CCW round-trips crop box"
         )
+
+        // CustomAspectRatio & backwards-compatible CropAspectRatio Codable round-trips
+        let xpan = CustomAspectRatio(width: 65, height: 24)
+        let scope = CustomAspectRatio(width: 2.39, height: 1)
+        try check(xpan.displayLabel == "65:24", "Integer custom aspect formats cleanly (got \(xpan.displayLabel))")
+        try check(scope.displayLabel == "2.39:1", "Decimal custom aspect formats cleanly (got \(scope.displayLabel))")
+        try check(abs((CropAspectRatio.custom(xpan).fixedRatio ?? 0) - 65.0 / 24.0) < 1e-5, "Custom fixedRatio matches W/H")
+        try check(CustomAspectRatio.isValid(width: 21, height: 9) && !CustomAspectRatio.isValid(width: 100, height: 1) && !CustomAspectRatio.isValid(width: -3, height: 2), "CustomAspectRatio validation bounds 1:10..10:1")
+
+        let legacyJSON = #"{"rotationSteps90":0,"straightenDegrees":0,"cropX":0,"cropY":0,"cropWidth":1,"cropHeight":1,"aspectRatio":"3:2"}"#.data(using: .utf8)!
+        let decodedLegacy = try JSONDecoder().decode(GeometrySettings.self, from: legacyJSON)
+        try check(decodedLegacy.aspectRatio == .ratio3x2, "Legacy JSON raw string decodes to .ratio3x2")
+
+        let customGeo = GeometrySettings(cropX: 0, cropY: 0.2, cropWidth: 1, cropHeight: 0.6, aspectRatio: .custom(scope))
+        let encodedCustom = try JSONEncoder().encode(customGeo)
+        let decodedCustom = try JSONDecoder().decode(GeometrySettings.self, from: encodedCustom)
+        try check(decodedCustom == customGeo && decodedCustom.aspectRatio == .custom(scope), "Custom aspect ratio GeometrySettings round-trips through JSON")
+
+        var customRotGeo = customGeo
+        customRotGeo.rotate90(clockwise: true)
+        try check(customRotGeo.aspectRatio == .free, "Rotating non-square custom crop transitions aspectRatio to .free")
+
         print("[PASS] 1. RAWLoader.isSupportedRAW, EXIF orientation & crop geometry math")
 
         // 2. SplineCurve
@@ -146,9 +168,13 @@ struct VerifyRunner {
         }
         print("[PASS] 4. BuiltinFilmLUTs (5 presets, 33^3)")
 
-        // 5. Curated 24-Stock Bundled .dlut Catalog & B&W Neutrality (zero HaldCLUT/ dependency)
+        // 5. Curated 69-Stock Bundled .dlut Catalog & B&W Neutrality (zero HaldCLUT/ dependency)
         let catalog = CuratedFilmCatalog()
-        try check(CuratedFilmCatalog.allStocks.count == 49, "CuratedFilmCatalog has 49 stocks")
+        try check(CuratedFilmCatalog.allStocks.count == 69, "CuratedFilmCatalog has 69 stocks")
+        let uniqueIDs = Set(CuratedFilmCatalog.allStocks.map(\.id))
+        let uniqueCodes = Set(CuratedFilmCatalog.allStocks.map(\.code))
+        try check(uniqueIDs.count == CuratedFilmCatalog.allStocks.count, "All stock IDs must be unique")
+        try check(uniqueCodes.count == CuratedFilmCatalog.allStocks.count, "All stock codes must be unique")
         for stock in CuratedFilmCatalog.allStocks {
             let lut = catalog.loadLUT(for: stock.id)
             try check(lut != nil && (lut?.size ?? 0) == 48, "Curated bundled .dlut \(stock.code) (\(stock.name)) size 48")
@@ -168,16 +194,18 @@ struct VerifyRunner {
             }
         }
         let processCounts = Dictionary(grouping: CuratedFilmCatalog.allStocks, by: \.process).mapValues(\.count)
-        try check(processCounts[.colorNegative] == 18, "Expected 18 color negative stocks, got \(processCounts[.colorNegative] ?? 0)")
-        try check(processCounts[.bwNegative] == 15, "Expected 15 B&W negative stocks, got \(processCounts[.bwNegative] ?? 0)")
-        try check(processCounts[.slide] == 11, "Expected 11 slide stocks, got \(processCounts[.slide] ?? 0)")
-        try check(processCounts[.instant] == 5, "Expected 5 instant stocks, got \(processCounts[.instant] ?? 0)")
-        print("[PASS] 5. CuratedFilmCatalog (49 stocks: 18 C-41, 15 B&W neg, 11 slide, 5 instant; size 48)")
+        try check(processCounts[.colorNegative] == 26, "Expected 26 C-41 color negative stocks, got \(processCounts[.colorNegative] ?? 0)")
+        try check(processCounts[.cinemaNegative] == 9, "Expected 9 ECN-2 cinema negative stocks, got \(processCounts[.cinemaNegative] ?? 0)")
+        try check(processCounts[.bwNegative] == 16, "Expected 16 B&W negative stocks, got \(processCounts[.bwNegative] ?? 0)")
+        try check(processCounts[.slide] == 12, "Expected 12 slide stocks, got \(processCounts[.slide] ?? 0)")
+        try check(processCounts[.instant] == 6, "Expected 6 instant stocks, got \(processCounts[.instant] ?? 0)")
+        print("[PASS] 5. CuratedFilmCatalog (69 stocks: 26 C-41, 9 ECN-2 cine, 16 B&W neg, 12 slide, 6 instant; size 48)")
 
         // 6. Orthogonal BlindDevelopRecipe Probabilities
         var sawLeakOnly = false, sawDustOnly = false, sawUnevenOnly = false, sawClean = false
         for i in 1...200 {
             let r = BlindDevelopRecipe.generate(editionNumber: i, seed: UInt32(i * 7919))
+            try check(r.remjetStrength == 0 && !r.isCinemaGateScratch, "Non-cinema C-41 must never generate ECN-2 remjet or cinema gate scratches")
             let hasLeak = r.leakIntensity > 0.001
             let hasDust = r.dustCount > 0
             let hasFiber = r.fiberCount > 0
@@ -196,7 +224,25 @@ struct VerifyRunner {
                 && sampleStamp.hasSuffix(" | Seed 7F3A-9C1B"),
             "EXIF stamp formatting: \(sampleStamp)"
         )
-        print("[PASS] 6. BlindDevelopRecipe orthogonal probabilities & EXIF stamp (\(sampleStamp))")
+
+        // 6b. ECN-2 Cinema BlindDevelopRecipe probabilities (rare remjet + cinema gate scratch)
+        var cineRemjetHits = 0
+        var cineGateScratchHits = 0
+        for i in 1...400 {
+            let rc = BlindDevelopRecipe.generate(editionNumber: i, seed: UInt32(i * 104729), process: .cinemaNegative)
+            if rc.remjetStrength > 0.001 { cineRemjetHits += 1 }
+            if rc.isCinemaGateScratch { cineGateScratchHits += 1 }
+        }
+        try check(cineRemjetHits >= 25 && cineRemjetHits <= 95,
+                  "ECN-2 edge remjet residue must remain rare (~14%, got \(cineRemjetHits)/400)")
+        try check(cineGateScratchHits >= 50 && cineGateScratchHits <= 135,
+                  "ECN-2 cinema gate scratch rate must stay restrained (~22%, got \(cineGateScratchHits)/400)")
+        let remjetSample = BlindDevelopRecipe(editionNumber: 7, seed: 0x5219BEEF, scratchCount: 1, scratchIntensity: 0.5, scratchHorizontal: true, isCinemaGateScratch: true, remjetStrength: 0.35, remjetEdge: 2, remjetSpan: 0.36)
+        try check(remjetSample.summary(isChinese: true).contains("边缘碳粉残迹") && remjetSample.summary(isChinese: true).contains("电影片门过片划痕"),
+                  "ECN-2 recipe Chinese summary includes remjet & cinema gate labels")
+        try check(remjetSample.exifNotes.contains("Edge Remjet Residue") && remjetSample.exifNotes.contains("Cinema Gate Scratch"),
+                  "ECN-2 recipe EXIF notes include remjet & cinema gate labels")
+        print("[PASS] 6. BlindDevelopRecipe orthogonal probabilities & EXIF stamp (\(sampleStamp); ECN-2 remjet=\(cineRemjetHits)/400, gateScratch=\(cineGateScratchHits)/400)")
 
         // 7. HDR Highlight Recovery (monotonicity & detail preservation above 1.0)
         do {
@@ -1257,9 +1303,42 @@ struct VerifyRunner {
             try check(slideScratchBright > slideScratchDark,
                       "Slide renders positive scratches predominantly bright (Velvia \(slideScratchBright):\(slideScratchDark))")
 
+            // 8y-2. ECN-2 Edge Remjet Residue: strictly localized to outer margin (leaves frame center 100% untouched)
+            let cineLUT = catalog.loadLUT(for: "kodakVision3_500T")
+            var cineParams = EditParameters()
+            cineParams.filmLUT.selectedPresetID = "kodakVision3_500T"
+            let darkCineFrame = makeSolidTex(0.06, 0.06, 0.06)
+            let remjetOnly = BlindDevelopRecipe(
+                editionNumber: 1,
+                seed: 0x52190001,
+                remjetStrength: 0.42,
+                remjetEdge: 2, // top edge
+                remjetSpan: 0.45
+            )
+            let cineBaseTex = try engine.render(source: darkCineFrame, params: cineParams, lut: cineLUT)
+            let cineRemjetTex = try engine.render(source: darkCineFrame, params: cineParams, lut: cineLUT, blindRecipe: remjetOnly)
+            var cbPx = [UInt16](repeating: 0, count: w * h * 4)
+            var crPx = [UInt16](repeating: 0, count: w * h * 4)
+            cineBaseTex.getBytes(&cbPx, bytesPerRow: w * 8, from: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0)
+            cineRemjetTex.getBytes(&crPx, bytesPerRow: w * 8, from: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0)
+            var topEdgeMaxDiff: Float = 0
+            var centerMaxDiff: Float = 0
+            for y in 0..<h {
+                for x in 0..<w {
+                    let i = (y * w + x) * 4
+                    let d = abs(Float(Float16(bitPattern: crPx[i])) - Float(Float16(bitPattern: cbPx[i])))
+                    if y < 5 { topEdgeMaxDiff = max(topEdgeMaxDiff, d) }
+                    if y >= h / 4 && y <= (3 * h) / 4 { centerMaxDiff = max(centerMaxDiff, d) }
+                }
+            }
+            try check(topEdgeMaxDiff > 0.015 && topEdgeMaxDiff < 0.40,
+                      "ECN-2 edge remjet residue must render subtly along chosen outer edge (maxDiff=\(topEdgeMaxDiff))")
+            try check(centerMaxDiff < 1e-4,
+                      "ECN-2 edge remjet residue must leave frame center completely untouched (centerDiff=\(centerMaxDiff))")
+
             // 8z. Film Pipeline Calibration Regressions:
             //     (1) Finite-white shoulder & luma-driven bright saturated color protection;
-            //     (2) 49-stock 18% middle-gray exposure normalization (including Agfa APX 100 & Rollei Retro 80s);
+            //     (2) 69-stock 18% middle-gray exposure normalization (including Agfa APX 100 & Rollei Retro 80s);
             //     (3) Soft 2-tap dye-cloud chroma grain (anti-aliased Selwyn parity & softer acutance than silver luma);
             //     (4) Scanner base+fog shadow grain floor + perceptual-flat mode when crowdedEmulsions=false;
             //     (5) Linear-energy halation point-lamp vs broad-window differentiation;
@@ -1522,7 +1601,7 @@ struct VerifyRunner {
                           "Uneven development style \(uStyle) retains organic midtone modulation (span=\(maxG - minG))")
             }
 
-            print("[PASS] 8. GPU Color Pipeline (Shadows, Temp/Tint, Contrast, Split Toning, Fade, Vignette, Optics, Latitude, 49-Stock Calibration, Dye-Cloud Grain, Linear Halation, Process Polarity, Grain std=\(String(format: "%.3f", stdR)))")
+            print("[PASS] 8. GPU Color Pipeline (Shadows, Temp/Tint, Contrast, Split Toning, Fade, Vignette, Optics, Latitude, 69-Stock Calibration, Dye-Cloud Grain, Linear Halation, Process Polarity, Grain std=\(String(format: "%.3f", stdR)))")
         }
 
         // 9. RollStore Session Persistence & CatalogStore.removeRecords
@@ -1817,7 +1896,7 @@ struct VerifyRunner {
             try checkEqual(c111.z, 1, accuracy: 0.02, "Identity (1,1,1) B")
 
             let catalog = CuratedFilmCatalog()
-            try check(CuratedFilmCatalog.allStocks.count == 49, "CuratedFilmCatalog has 49 stocks")
+            try check(CuratedFilmCatalog.allStocks.count == 69, "CuratedFilmCatalog has 69 stocks")
             for stock in CuratedFilmCatalog.allStocks {
                 let lut = catalog.loadLUT(for: stock.id)
                 try check(lut != nil && (lut?.size ?? 0) == 48, "Curated bundled .dlut \(stock.code) (\(stock.name)) size 48")

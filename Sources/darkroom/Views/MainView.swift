@@ -245,7 +245,9 @@ struct MainView: View {
                                     sourceWidth: proxy.width,
                                     sourceHeight: proxy.height,
                                     isStraightening: viewModel.isStraightening,
-                                    straightenDegrees: viewModel.params.geometry.straightenDegrees
+                                    straightenDegrees: viewModel.params.geometry.straightenDegrees,
+                                    onCommit: { viewModel.commitCrop() },
+                                    onCancel: { viewModel.cancelCrop() }
                                 )
                             } else if viewModel.isStraightening, let tex = viewModel.displayTexture {
                                 StraightenGridOverlay(

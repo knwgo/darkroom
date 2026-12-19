@@ -974,7 +974,7 @@ public final class RenderEngine: @unchecked Sendable {
         if params.halation.intensity > 0.001 { activePasses.append(.halation) }
         if grainActive && hasOpticalPostPasses { activePasses.append(.grain) }
         if let r = blindRecipe,
-           (r.unevenStrength > 0.001 || r.dustCount > 0 || r.fiberCount > 0 || r.scratchCount > 0) {
+           (r.unevenStrength > 0.001 || r.dustCount > 0 || r.fiberCount > 0 || r.scratchCount > 0 || r.remjetStrength > 0.001) {
             activePasses.append(.blind)
         }
 
@@ -1139,13 +1139,13 @@ public final class RenderEngine: @unchecked Sendable {
                     let seedFloat = Float(recipe.seed % 65521) + 1.0
                     var blindUniforms = BlindUniforms(
                         meta: SIMD4<Float>(seedFloat, Float(dims.width), Float(dims.height), isBWStock ? 1.0 : 0.0),
-                        leak0: SIMD4<Float>(recipe.leakIntensity, 0, 0, 0),
+                        leak0: SIMD4<Float>(recipe.leakIntensity, recipe.remjetStrength, Float(recipe.remjetEdge), recipe.remjetSpan),
                         leak1: SIMD4<Float>(0, 0, recipe.dustScale, recipe.dustOpacity),
                         leakColor: SIMD4<Float>(0, 0, 0, recipe.unevenStrength),
                         leakColor2: SIMD4<Float>(0, 0, 0, recipe.dustBrightRatio),
                         uneven0: SIMD4<Float>(Float(recipe.unevenStyle), recipe.unevenFreq, recipe.unevenAngle, recipe.fiberLengthScale),
                         misc: SIMD4<Float>(Float(recipe.dustCount), Float(recipe.fiberCount), recipe.fiberOpacity, Float(recipe.scratchCount)),
-                        scratch0: SIMD4<Float>(recipe.scratchIntensity, recipe.scratchHorizontal ? 1.0 : 0.0, processCode, 0)
+                        scratch0: SIMD4<Float>(recipe.scratchIntensity, recipe.scratchHorizontal ? 1.0 : 0.0, processCode, recipe.isCinemaGateScratch ? 1.0 : 0.0)
                     )
                     let blindDispatch = Self.dispatchSizes(for: blindDevelopPipeline, width: dims.width, height: dims.height)
                     encoder.setComputePipelineState(blindDevelopPipeline)

@@ -49,6 +49,7 @@ struct ExportSheetView: View {
         switch process {
         case .bwNegative: return 38.0
         case .colorNegative: return 42.0
+        case .cinemaNegative: return 45.0
         case .slide: return 44.0
         case .instant: return 38.0
         }
@@ -376,6 +377,7 @@ struct ExportSheetView: View {
         switch process {
         case .bwNegative: return settings.t(.processBadgeBW)
         case .colorNegative: return settings.t(.processBadgeC41)
+        case .cinemaNegative: return settings.t(.processBadgeECN2)
         case .slide: return settings.t(.processBadgeE6)
         case .instant: return settings.t(.processBadgeInstant)
         }
@@ -424,6 +426,35 @@ struct ExportSheetView: View {
                 stageTitle: title,
                 processBadge: badge,
                 indicatorColor: elapsed >= 34.0 ? DarkroomTheme.safelightAmber : Color(red: 0.84, green: 0.44, blue: 0.14),
+                slipOpacity: slipOpacity
+            )
+
+        case .cinemaNegative:
+            let stage: Int
+            let title: String
+            let indicator: Color
+            if elapsed >= 37.0 {
+                stage = 3
+                title = settings.t(.ecn2Phase4)
+                indicator = DarkroomTheme.safelightAmber
+            } else if elapsed >= 24.5 {
+                stage = 2
+                title = settings.t(.ecn2Phase3)
+                indicator = Color(red: 0.86, green: 0.48, blue: 0.18)
+            } else if elapsed >= 11.0 {
+                stage = 1
+                title = settings.t(.ecn2Phase2)
+                indicator = Color(red: 0.82, green: 0.44, blue: 0.16)
+            } else {
+                stage = 0
+                title = settings.t(.ecn2Phase1)
+                indicator = Color(red: 0.42, green: 0.68, blue: 0.74)
+            }
+            return TrayStageMeta(
+                stageIndex: stage,
+                stageTitle: title,
+                processBadge: badge,
+                indicatorColor: indicator,
                 slipOpacity: slipOpacity
             )
 
@@ -515,6 +546,31 @@ struct ExportSheetView: View {
                 DarkroomFeedback.shared.play(.lightSwitch)
 
                 try? await Task.sleep(nanoseconds: 6_500_000_000)  // 40.5s: Edition stamp lands
+                guard !Task.isCancelled else { return }
+                finishTrayReveal()
+            }
+
+        case .cinemaNegative:
+            // 45.0s ECN-2 Cinema darkroom audio timeline (Alkaline Remjet Pre-Bath -> CD-3 -> Bleach-Fix -> 5000K)
+            DarkroomFeedback.shared.play(.trayDip)
+            trayTimelineTask = Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 5_500_000_000)  // 5.5s: pre-bath agitation washing off carbon Remjet
+                guard !Task.isCancelled else { return }
+                DarkroomFeedback.shared.play(.trayAgitate)
+
+                try? await Task.sleep(nanoseconds: 5_500_000_000)  // 11.0s: transfer to CD-3 cinema color developer
+                guard !Task.isCancelled else { return }
+                DarkroomFeedback.shared.play(.trayDip)
+
+                try? await Task.sleep(nanoseconds: 13_500_000_000) // 24.5s: enter Bleach-Fix
+                guard !Task.isCancelled else { return }
+                DarkroomFeedback.shared.play(.trayDip)
+
+                try? await Task.sleep(nanoseconds: 12_500_000_000) // 37.0s: 5000K cinema inspection light on
+                guard !Task.isCancelled else { return }
+                DarkroomFeedback.shared.play(.lightSwitch)
+
+                try? await Task.sleep(nanoseconds: 6_500_000_000)  // 43.5s: Edition stamp lands
                 guard !Task.isCancelled else { return }
                 finishTrayReveal()
             }

@@ -1,4 +1,5 @@
 import SwiftUI
+import AppKit
 import DarkroomCore
 
 struct CropOverlayView: View {
@@ -9,6 +10,8 @@ struct CropOverlayView: View {
     let sourceHeight: Int
     let isStraightening: Bool
     let straightenDegrees: Float
+    let onCommit: () -> Void
+    let onCancel: () -> Void
 
     @State private var dragStartCrop: CGRect?
     @State private var activeHandle: Handle?
@@ -164,6 +167,12 @@ struct CropOverlayView: View {
                         .allowsHitTesting(false)
                 }
             }
+            .background(
+                CropKeyboardMonitorView(
+                    onCommit: onCommit,
+                    onCancel: onCancel
+                )
+            )
         }
     }
 
@@ -244,6 +253,16 @@ struct CropOverlayView: View {
         }
     }
 
+    private func lockedMinWidth(normRatio: CGFloat, maxFitW: CGFloat, minSize: CGFloat) -> CGFloat {
+        let desiredMinW: CGFloat
+        if normRatio >= 1.0 {
+            desiredMinW = max(minSize, min(0.5, minSize * normRatio))
+        } else {
+            desiredMinW = min(minSize, 0.5 * normRatio)
+        }
+        return min(maxFitW, max(0.01, desiredMinW))
+    }
+
     private func applyCornerDrag(handle: Handle, start: CGRect, translation: CGSize, imgRect: CGRect) {
         let dx = translation.width / max(1, imgRect.width)
         let dy = translation.height / max(1, imgRect.height)
@@ -263,27 +282,17 @@ struct CropOverlayView: View {
 
         if let ratio = targetAspectRatio() {
             let normRatio = CGFloat(ratio / Double(rotatedAspect))
-            let minW = max(minSize, minSize * normRatio)
-            let minH = max(minSize, minSize / normRatio)
+            let maxFitW = min(availW, availH * normRatio)
+            let effMinW = lockedMinWidth(normRatio: normRatio, maxFitW: maxFitW, minSize: minSize)
 
             // Drive size by whichever axis moved further proportionally
             if abs(dx) >= abs(dy) * normRatio {
-                w = max(minW, min(availW, w))
-                h = w / normRatio
-                if h > availH {
-                    h = availH
-                    w = h * normRatio
-                }
+                w = max(effMinW, min(maxFitW, w))
             } else {
-                h = max(minH, min(availH, h))
-                w = h * normRatio
-                if w > availW {
-                    w = availW
-                    h = w / normRatio
-                }
+                let targetH = max(effMinW / normRatio, min(maxFitW / normRatio, h))
+                w = max(effMinW, min(maxFitW, targetH * normRatio))
             }
-            w = max(minW, min(availW, w))
-            h = max(minH, min(availH, h))
+            h = w / normRatio
         } else {
             w = max(minSize, min(availW, w))
             h = max(minSize, min(availH, h))
@@ -301,8 +310,6 @@ struct CropOverlayView: View {
 
         if let ratio = targetAspectRatio() {
             let normRatio = CGFloat(ratio / Double(rotatedAspect))
-            let minW = max(minSize, minSize * normRatio)
-            let minH = max(minSize, minSize / normRatio)
 
             switch handle {
             case .left, .right:
@@ -311,9 +318,10 @@ struct CropOverlayView: View {
                 let availW = isLeft ? anchorX : (1.0 - anchorX)
                 let midY = start.midY
                 let maxHalfH = min(midY, 1.0 - midY)
-                let maxWFromY = maxHalfH * 2.0 * normRatio
+                let maxFitW = min(availW, maxHalfH * 2.0 * normRatio)
+                let effMinW = lockedMinWidth(normRatio: normRatio, maxFitW: maxFitW, minSize: minSize)
                 var w = isLeft ? (start.width - dx) : (start.width + dx)
-                w = max(minW, min(min(availW, maxWFromY), w))
+                w = max(effMinW, min(maxFitW, w))
                 let h = w / normRatio
                 let x = isLeft ? (anchorX - w) : anchorX
                 let y = midY - h * 0.5
@@ -325,9 +333,11 @@ struct CropOverlayView: View {
                 let availH = isTop ? anchorY : (1.0 - anchorY)
                 let midX = start.midX
                 let maxHalfW = min(midX, 1.0 - midX)
-                let maxHFromX = (maxHalfW * 2.0) / normRatio
+                let maxFitH = min(availH, (maxHalfW * 2.0) / normRatio)
+                let maxFitW = maxFitH * normRatio
+                let effMinH = lockedMinWidth(normRatio: normRatio, maxFitW: maxFitW, minSize: minSize) / normRatio
                 var h = isTop ? (start.height - dy) : (start.height + dy)
-                h = max(minH, min(min(availH, maxHFromX), h))
+                h = max(effMinH, min(maxFitH, h))
                 let w = h * normRatio
                 let x = midX - w * 0.5
                 let y = isTop ? (anchorY - h) : anchorY
@@ -440,5 +450,95 @@ struct StraightenGridOverlay: View {
             }
         }
         .allowsHitTesting(false)
+    }
+}
+
+// MARK: - Window-Scoped Return / Escape Keyboard Monitor for Active Crop Session
+
+private struct CropKeyboardMonitorView: NSViewRepresentable {
+    let onCommit: () -> Void
+    let onCancel: () -> Void
+
+    func makeCoordinator() -> Coordinator {
+        Coordinator(onCommit: onCommit, onCancel: onCancel)
+    }
+
+    func makeNSView(context: Context) -> PassThroughNSView {
+        let view = PassThroughNSView()
+        context.coordinator.hostView = view
+        context.coordinator.installIfNeeded()
+        return view
+    }
+
+    func updateNSView(_ nsView: PassThroughNSView, context: Context) {
+        context.coordinator.hostView = nsView
+        context.coordinator.onCommit = onCommit
+        context.coordinator.onCancel = onCancel
+        context.coordinator.installIfNeeded()
+    }
+
+    static func dismantleNSView(_ nsView: PassThroughNSView, coordinator: Coordinator) {
+        coordinator.teardown()
+    }
+
+    final class PassThroughNSView: NSView {
+        override func hitTest(_ point: NSPoint) -> NSView? { nil }
+    }
+
+    @MainActor
+    final class Coordinator {
+        weak var hostView: NSView?
+        var onCommit: () -> Void
+        var onCancel: () -> Void
+        private var monitor: Any?
+
+        init(onCommit: @escaping () -> Void, onCancel: @escaping () -> Void) {
+            self.onCommit = onCommit
+            self.onCancel = onCancel
+        }
+
+        func installIfNeeded() {
+            guard monitor == nil else { return }
+            monitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                guard let self,
+                      let view = self.hostView,
+                      let win = view.window,
+                      event.window === win,
+                      win.isKeyWindow,
+                      win.attachedSheet == nil,
+                      NSApp.modalWindow == nil else {
+                    return event
+                }
+                if win.firstResponder is NSText {
+                    return event
+                }
+                let modifiers = event.modifierFlags.intersection([.command, .control, .option])
+                guard modifiers.isEmpty else { return event }
+
+                switch event.keyCode {
+                case 36, 76: // Return or Numpad Enter
+                    self.onCommit()
+                    return nil
+                case 53: // Escape
+                    self.onCancel()
+                    return nil
+                default:
+                    return event
+                }
+            }
+        }
+
+        func teardown() {
+            if let monitor {
+                NSEvent.removeMonitor(monitor)
+                self.monitor = nil
+            }
+        }
+
+        deinit {
+            if let monitor {
+                NSEvent.removeMonitor(monitor)
+            }
+        }
     }
 }

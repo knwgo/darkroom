@@ -75,6 +75,7 @@ final class AppSettings: ObservableObject {
         static let physicsPush = "darkroom.settings.physicsPush"
         static let enableSoundEffects = "darkroom.settings.enableSoundEffects"
         static let enableHaptics = "darkroom.settings.enableHaptics"
+        static let customAspectRatios = "darkroom.settings.customAspectRatios"
     }
 
     @Published var language: AppLanguage {
@@ -185,6 +186,14 @@ final class AppSettings: ObservableObject {
         }
     }
 
+    @Published var customAspectRatios: [CustomAspectRatio] {
+        didSet {
+            if let data = try? JSONEncoder().encode(customAspectRatios) {
+                UserDefaults.standard.set(data, forKey: Keys.customAspectRatios)
+            }
+        }
+    }
+
     var grainPhysics: GrainPhysicsOptions {
         GrainPhysicsOptions(
             enableMultiLayerNPS: enableMultiLayerNPS,
@@ -275,6 +284,13 @@ final class AppSettings: ObservableObject {
         self.enableHaptics = hapticsOn
         DarkroomFeedback.shared.soundEnabled = soundOn
         DarkroomFeedback.shared.hapticsEnabled = hapticsOn
+
+        if let data = ud.data(forKey: Keys.customAspectRatios),
+           let decoded = try? JSONDecoder().decode([CustomAspectRatio].self, from: data) {
+            self.customAspectRatios = decoded.filter { CustomAspectRatio.isValid(width: $0.width, height: $0.height) }
+        } else {
+            self.customAspectRatios = []
+        }
     }
 
     func t(_ key: L10n.Key) -> String {
@@ -294,6 +310,34 @@ final class AppSettings: ObservableObject {
         let next = current + 1
         UserDefaults.standard.set(next, forKey: Keys.printEditionCounter)
         return next
+    }
+
+    enum AddCustomAspectRatioResult: Equatable {
+        case added(CustomAspectRatio)
+        case invalidInput
+        case outOfRange
+        case alreadyExists
+    }
+
+    @discardableResult
+    func addCustomAspectRatio(width: Double, height: Double) -> AddCustomAspectRatioResult {
+        guard width.isFinite, height.isFinite, width >= 0.05, height >= 0.05, width <= 9999, height <= 9999 else {
+            return .invalidInput
+        }
+        guard CustomAspectRatio.isValid(width: width, height: height) else {
+            return .outOfRange
+        }
+        let candidate = CustomAspectRatio(width: width, height: height)
+        if CropAspectRatio.builtInFixedLabels.contains(candidate.id)
+            || customAspectRatios.contains(where: { $0.id == candidate.id }) {
+            return .alreadyExists
+        }
+        customAspectRatios.append(candidate)
+        return .added(candidate)
+    }
+
+    func removeCustomAspectRatio(_ ratio: CustomAspectRatio) {
+        customAspectRatios.removeAll { $0.id == ratio.id }
     }
 
     func rollbackPrintEditionNumber(ifCurrentEquals expected: Int) {

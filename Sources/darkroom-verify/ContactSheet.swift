@@ -12,12 +12,13 @@ import DarkroomCore
 /// Not invoked during default `swift run darkroom-verify` CI/test runs.
 enum ContactSheetRunner {
     enum Mode: String, CaseIterable {
-        case leak, roll, fiber, dust, uneven, scratch, grain, all
+        case leak, roll, fiber, dust, uneven, scratch, ecn2, grain, all
     }
 
     struct Options {
         var rawPath = ""
         var mode: Mode = .leak
+        var stockID: String? = nil
         var outPath = "contact-sheet.jpg"
         var count = 24
         var tile = 640
@@ -41,6 +42,8 @@ enum ContactSheetRunner {
                 if i + 1 < args.count, let m = Mode(rawValue: args[i + 1].lowercased()) {
                     o.mode = m; i += 1
                 }
+            case "--stock":
+                if i + 1 < args.count { o.stockID = args[i + 1]; i += 1 }
             case "--out":
                 if i + 1 < args.count { o.outPath = args[i + 1]; i += 1 }
             case "--count":
@@ -69,7 +72,12 @@ enum ContactSheetRunner {
 
         let rawURL = URL(fileURLWithPath: o.rawPath).standardizedFileURL
         let catalog = CatalogStore(storeURL: URL(fileURLWithPath: o.catalogPath))
-        let baseParams = catalog.record(for: rawURL).edits
+        var baseParams = catalog.record(for: rawURL).edits
+        if let sid = o.stockID {
+            baseParams.filmLUT.selectedPresetID = sid
+        } else if o.mode == .ecn2, baseParams.filmLUT.selectedPresetID == nil {
+            baseParams.filmLUT.selectedPresetID = "kodakVision3_500T"
+        }
         let lut = CuratedFilmCatalog().loadLUT(for: baseParams.filmLUT.selectedPresetID)
         print("[contact-sheet] mode=\(o.mode.rawValue) stock=\(baseParams.filmLUT.selectedPresetID ?? "none") lut=\(lut?.title ?? "-")")
 
@@ -243,6 +251,57 @@ enum ContactSheetRunner {
             let horiz = (index % 4 != 3)
             let recipe = BlindDevelopRecipe(editionNumber: index + 1, seed: seed, scratchCount: count, scratchIntensity: intensity, scratchHorizontal: horiz)
             return (params, recipe, String(format: "#%02d Scratch x%d int=%.2f", index + 1, count, intensity))
+
+        case .ecn2:
+            // Showcase ECN-2 cinema flavor: edge remjet residue, cinema gate scratches, and subtle combinations
+            let sub = index % 3
+            if sub == 0 {
+                // Edge remjet residue only
+                let strength = randFloat(seed, salt: 11, 0.26, 0.48)
+                let edges = [2, 3, 0, 1]
+                let edge = edges[(index / 3) % edges.count]
+                let span = randFloat(seed, salt: 12, 0.26, 0.48)
+                let edgeNames = ["Left", "Right", "Top", "Bottom"]
+                let recipe = BlindDevelopRecipe(
+                    editionNumber: index + 1,
+                    seed: seed,
+                    remjetStrength: strength,
+                    remjetEdge: edge,
+                    remjetSpan: span
+                )
+                return (params, recipe, String(format: "#%02d Remjet(%@) str=%.2f", index + 1, edgeNames[edge], strength))
+            } else if sub == 1 {
+                // Cinema gate transport scratch only
+                let count = 1 + ((index / 3) % 2)
+                let intensity = randFloat(seed, salt: 13, 0.36, 0.72)
+                let recipe = BlindDevelopRecipe(
+                    editionNumber: index + 1,
+                    seed: seed,
+                    scratchCount: count,
+                    scratchIntensity: intensity,
+                    scratchHorizontal: true,
+                    isCinemaGateScratch: true
+                )
+                return (params, recipe, String(format: "#%02d GateScratch x%d int=%.2f", index + 1, count, intensity))
+            } else {
+                // Combined restrained ECN-2 remjet + gate scratch
+                let strength = randFloat(seed, salt: 14, 0.24, 0.44)
+                let edge = ((index / 3) % 2 == 0) ? 2 : 3
+                let span = randFloat(seed, salt: 15, 0.24, 0.46)
+                let intensity = randFloat(seed, salt: 16, 0.34, 0.64)
+                let recipe = BlindDevelopRecipe(
+                    editionNumber: index + 1,
+                    seed: seed,
+                    scratchCount: 1,
+                    scratchIntensity: intensity,
+                    scratchHorizontal: true,
+                    isCinemaGateScratch: true,
+                    remjetStrength: strength,
+                    remjetEdge: edge,
+                    remjetSpan: span
+                )
+                return (params, recipe, String(format: "#%02d ECN-2 Remjet+Gate", index + 1))
+            }
 
         case .grain:
             let presets: [(String, GrainProfile, Float)] = [
